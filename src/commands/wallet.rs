@@ -17,6 +17,7 @@ pub(crate) mod import_ufvk;
 pub(crate) mod init;
 pub(crate) mod init_fvk;
 pub(crate) mod init_sapling_extsk;
+pub(crate) mod inspect;
 pub(crate) mod list_accounts;
 pub(crate) mod list_addresses;
 pub(crate) mod list_tx;
@@ -123,6 +124,10 @@ pub(crate) enum Command {
     /// also omits the transparent coins of unmined transactions, immature coinbase coins, and
     /// PQ coins before NU8.
     ListUnspent(list_unspent::Command),
+
+    /// Inspect a transaction the wallet holds, reporting both its structure and
+    /// what the wallet's own viewing keys can decrypt
+    Inspect(inspect::Command),
 
     /// Shield transparent funds received by the wallet
     Shield(shield::Command),

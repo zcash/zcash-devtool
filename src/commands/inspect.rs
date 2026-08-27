@@ -217,6 +217,43 @@ where
     res.ok().filter(|_| cursor.position() >= bytes.len() as u64)
 }
 
+/// Prints the structural report of a transaction that the caller holds.
+///
+/// - Preconditions: None.
+/// - Inputs: `tx` is the transaction. `network` is the network of `tx`. `mined_height` is the
+///   height of the block that contains `tx`, if it is known. `held_transaction` gets another
+///   transaction that the caller holds, or `None` if the caller does not hold it. The report
+///   uses it to find the coins that the transparent inputs of `tx` spend.
+/// - Outputs: `Ok(())` when the report is complete, or the first error of `held_transaction`.
+/// - Side effects: writes the report to the standard error stream. Calls `held_transaction`
+///   one time for each transaction whose coins `tx` spends.
+pub(crate) fn inspect_held_transaction<E>(
+    tx: Transaction,
+    network: Network,
+    mined_height: Option<BlockHeight>,
+    held_transaction: impl Fn(TxId) -> Result<Option<Transaction>, E>,
+) -> Result<(), E> {
+    let previous = transaction::missing_previous_transactions(
+        &tx,
+        None,
+        &transaction::PreviousTransactions::new(),
+    )
+    .into_iter()
+    .filter_map(|txid| {
+        held_transaction(txid)
+            .map(|found| found.map(|tx| (txid, tx)))
+            .transpose()
+    })
+    .collect::<Result<transaction::PreviousTransactions, E>>()?;
+    transaction::inspect(
+        tx,
+        Some(Context::with_network(None, network)),
+        mined_height.map(|height| (network.name(), height)),
+        &previous,
+    );
+    Ok(())
+}
+
 async fn inspect_bytes(
     bytes: Vec<u8>,
     context: Option<Context>,

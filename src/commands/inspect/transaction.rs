@@ -61,7 +61,7 @@ pub fn extract_height_from_coinbase(tx: &Transaction) -> Option<BlockHeight> {
         })
 }
 
-fn render_value(value: u64) -> String {
+pub(crate) fn render_value(value: u64) -> String {
     format!(
         "{} zatoshis ({} ZEC)",
         value,
@@ -69,7 +69,7 @@ fn render_value(value: u64) -> String {
     )
 }
 
-fn render_memo(memo_bytes: MemoBytes) -> String {
+pub(crate) fn render_memo(memo_bytes: MemoBytes) -> String {
     match Memo::try_from(memo_bytes) {
         Ok(Memo::Empty) => "No memo".to_string(),
         Ok(Memo::Text(memo)) => format!("Text memo: '{}'", String::from(memo)),
