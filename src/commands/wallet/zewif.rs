@@ -132,17 +132,27 @@ pub(crate) struct AccountEnrichment {
 /// (wallet index, account index) within the source document.
 pub(crate) type BirthdayEnrichments = HashMap<(usize, usize), AccountEnrichment>;
 
+/// Server-derived data with which to enrich a document before import.
+#[derive(Default)]
+pub(crate) struct DocumentEnrichments {
+    /// Birthday chain states for accounts that lack them.
+    pub(crate) birthdays: BirthdayEnrichments,
+    /// Mined heights resolved for transactions that record none, keyed by
+    /// txid.
+    pub(crate) tx_mined_heights: HashMap<::zewif::TxId, BlockHeight>,
+}
+
 /// Rebuilds `document` for a view-only import.
 ///
 /// The result carries no secret store (an encrypted store is dropped without
 /// being decrypted), and every account's purpose is set to `ViewOnly`, so the
 /// importer cannot record spending capability the wallet does not hold.
-/// Accounts with an entry in `enrichments` additionally receive the fetched
-/// birthday chain state and recover-until height. Wallets, address books,
-/// extensions, and the full transaction table are carried through unchanged.
+/// Accounts and transactions with entries in `enrichments` additionally
+/// receive the fetched birthday chain states and resolved mined heights.
+/// Address books and extensions are carried through unchanged.
 pub(crate) fn prepare_document(
     document: &::zewif::Zewif,
-    enrichments: &BirthdayEnrichments,
+    enrichments: &DocumentEnrichments,
 ) -> ::zewif::Zewif {
     let mut out = ::zewif::Zewif::new(
         document.export_height(),
@@ -154,7 +164,7 @@ pub(crate) fn prepare_document(
         for (a, account) in wallet.accounts().iter().enumerate() {
             let mut account = account.clone();
             account.set_purpose(::zewif::AccountPurpose::ViewOnly);
-            if let Some(enrichment) = enrichments.get(&(w, a)) {
+            if let Some(enrichment) = enrichments.birthdays.get(&(w, a)) {
                 account.set_birthday_chain_state(enrichment.chain_state.clone());
                 account.set_recover_until_height(::zewif::BlockHeight::from(u32::from(
                     enrichment.recover_until,
@@ -169,7 +179,21 @@ pub(crate) fn prepare_document(
         out.add_wallet(out_wallet);
     }
 
-    out.set_transactions(document.transactions().clone());
+    let transactions = document
+        .transactions()
+        .iter()
+        .map(|(txid, tx)| {
+            let mut tx = tx.clone();
+            if tx.mined_height().is_none()
+                && let Some(height) = enrichments.tx_mined_heights.get(txid)
+            {
+                tx.set_mined_height(::zewif::BlockHeight::from(u32::from(*height)));
+            }
+            (*txid, tx)
+        })
+        .collect();
+    out.set_transactions(transactions);
+
     if let Some(export_id) = document.export_id() {
         out.set_export_id(*export_id);
     }
@@ -280,23 +304,32 @@ fn to_zewif_chain_state(chain_state: &ChainState) -> ::zewif::ChainState {
     out
 }
 
-/// Fetches birthday chain states for every account in `document` that lacks
-/// one, from the connected lightwalletd server.
+/// Fetches, from the connected lightwalletd server, the mined heights of
+/// transactions that record none and birthday chain states for accounts that
+/// lack them.
 ///
-/// The birthday is the account's recorded birthday height where present, and
-/// otherwise a conservative estimate from the document's transactions (see
-/// [`estimate_birthday_height`]). The tree state is fetched as of the block
-/// prior to the birthday. An account whose birthday does not exceed Sapling
-/// activation is left for the importer's own fallback (the server cannot
-/// serve tree states below Sapling activation). The recover-until height is
-/// the current chain tip.
+/// zcashd records a mined height only for transactions that touched the
+/// Orchard commitment tree, so most of a document's transactions arrive
+/// without one; each such transaction is resolved by txid. A transaction the
+/// server does not know (never mined, or mined on a non-main-chain block)
+/// stays unresolved; so does one the server fails to serve, counted and
+/// reported as a warning rather than failing the import.
 ///
-/// NOTE: THIS APPROACH LEAKS THE ACCOUNT BIRTHDAYS TO THE SERVER!
-pub(crate) async fn fetch_birthday_enrichments<P: Parameters>(
+/// For accounts, the birthday is the account's recorded birthday height where
+/// present, and otherwise a conservative estimate from the document's
+/// transactions (see [`estimate_birthday_height`]). The tree state is fetched
+/// as of the block prior to the birthday. An account whose birthday does not
+/// exceed Sapling activation is left for the importer's own fallback (the
+/// server cannot serve tree states below Sapling activation). The
+/// recover-until height is the current chain tip.
+///
+/// NOTE: THIS APPROACH LEAKS THE WALLET'S TRANSACTION IDS AND ACCOUNT
+/// BIRTHDAYS TO THE SERVER!
+pub(crate) async fn fetch_enrichments<P: Parameters>(
     client: &mut CompactTxStreamerClient<Channel>,
     params: &P,
     document: &::zewif::Zewif,
-) -> Result<BirthdayEnrichments, ZewifCommandError> {
+) -> Result<DocumentEnrichments, ZewifCommandError> {
     let sapling_activation = params
         .activation_height(NetworkUpgrade::Sapling)
         .ok_or(ZewifCommandError::SaplingActivationUnknown)?;
@@ -308,6 +341,41 @@ pub(crate) async fn fetch_birthday_enrichments<P: Parameters>(
         .height
         .try_into()
         .expect("block heights must fit into u32");
+
+    let mut tx_mined_heights = HashMap::new();
+    let mut tx_lookup_failures = 0usize;
+    for (txid, tx) in document.transactions() {
+        if tx.mined_height().is_some() {
+            continue;
+        }
+        let filter = service::TxFilter {
+            hash: txid.as_bytes().to_vec(),
+            ..Default::default()
+        };
+        match client.get_transaction(filter).await {
+            Ok(response) => {
+                let raw = response.into_inner();
+                // A zero or negative height means the transaction is known
+                // but not mined in the main chain.
+                if let Ok(height) = u32::try_from(raw.height)
+                    && height > 0
+                {
+                    tx_mined_heights.insert(*txid, BlockHeight::from_u32(height));
+                }
+            }
+            Err(status) if status.code() == tonic::Code::NotFound => {}
+            // Servers are inconsistent in how they report unknown
+            // transactions; treat any other failure as unresolved rather
+            // than failing the whole import.
+            Err(_) => tx_lookup_failures += 1,
+        }
+    }
+    if tx_lookup_failures > 0 {
+        println!(
+            "WARNING: the server failed to answer {tx_lookup_failures} transaction lookup(s); \
+             the affected transactions are treated as unmined",
+        );
+    }
 
     let mut enrichments = BirthdayEnrichments::new();
     for (w, wallet) in document.wallets().iter().enumerate() {
@@ -344,7 +412,10 @@ pub(crate) async fn fetch_birthday_enrichments<P: Parameters>(
             );
         }
     }
-    Ok(enrichments)
+    Ok(DocumentEnrichments {
+        birthdays: enrichments,
+        tx_mined_heights,
+    })
 }
 
 /// Prints a human-readable summary of an import report on stdout, including a
@@ -494,7 +565,7 @@ mod tests {
         let mut doc = document(vec![ufvk_account("plain")]);
         doc.set_secrets(plain_secrets());
 
-        let prepared = prepare_document(&doc, &HashMap::new());
+        let prepared = prepare_document(&doc, &DocumentEnrichments::default());
         assert!(prepared.secrets().is_none());
         // Everything else is carried through.
         assert_eq!(prepared.wallets().len(), 1);
@@ -509,7 +580,7 @@ mod tests {
             ::zewif::Data::from_vec(vec![0u8; 16]),
         )));
 
-        let prepared = prepare_document(&doc, &HashMap::new());
+        let prepared = prepare_document(&doc, &DocumentEnrichments::default());
         assert!(prepared.secrets().is_none());
     }
 
@@ -519,7 +590,7 @@ mod tests {
         account.set_purpose(::zewif::AccountPurpose::Spending);
         let doc = document(vec![account]);
 
-        let prepared = prepare_document(&doc, &HashMap::new());
+        let prepared = prepare_document(&doc, &DocumentEnrichments::default());
         assert_eq!(
             prepared.wallets()[0].accounts()[0].purpose(),
             Some(::zewif::AccountPurpose::ViewOnly),
@@ -534,13 +605,16 @@ mod tests {
         chain_state.set_block_hash(::zewif::BlockHash::from_bytes([0xBB; 32]));
         chain_state.set_sapling_tree(::zewif::Frontier::Empty);
         chain_state.set_orchard_tree(::zewif::Frontier::Empty);
-        let enrichments = HashMap::from([(
-            (0, 0),
-            AccountEnrichment {
-                chain_state,
-                recover_until: BlockHeight::from_u32(3_000_000),
-            },
-        )]);
+        let enrichments = DocumentEnrichments {
+            birthdays: HashMap::from([(
+                (0, 0),
+                AccountEnrichment {
+                    chain_state,
+                    recover_until: BlockHeight::from_u32(3_000_000),
+                },
+            )]),
+            tx_mined_heights: HashMap::new(),
+        };
 
         let prepared = prepare_document(&doc, &enrichments);
         let account = &prepared.wallets()[0].accounts()[0];
@@ -554,6 +628,90 @@ mod tests {
             account.recover_until_height().map(u32::from),
             Some(3_000_000)
         );
+    }
+
+    #[test]
+    fn prepare_backfills_resolved_mined_heights() {
+        let mut doc = document(vec![ufvk_account("backfill")]);
+        let mut tx = ::zewif::Transaction::new(::zewif::TxId::from_bytes([7; 32]));
+        tx.set_expiry_height(::zewif::BlockHeight::from(0u32));
+        let txid = tx.txid();
+        doc.add_transaction(txid, tx);
+
+        let enrichments = DocumentEnrichments {
+            birthdays: HashMap::new(),
+            tx_mined_heights: HashMap::from([(txid, BlockHeight::from_u32(1_500_000))]),
+        };
+        let prepared = prepare_document(&doc, &enrichments);
+        assert_eq!(
+            prepared
+                .get_transaction(txid)
+                .and_then(|tx| tx.mined_height())
+                .map(u32::from),
+            Some(1_500_000),
+        );
+    }
+
+    /// An unmined transaction that pays the default transparent address of
+    /// [`test_ufvk`] and never expires.
+    fn unmined_transaction_without_expiry() -> ::zewif::Transaction {
+        use transparent::{
+            address::Script,
+            bundle::{Authorized, Bundle, OutPoint, TxIn, TxOut},
+        };
+        use zcash_client_backend::keys::transparent::IncomingViewingKey;
+        use zcash_primitives::transaction::{TransactionData, TxVersion};
+        use zcash_protocol::{consensus::BranchId, value::Zatoshis};
+
+        let (address, _) = test_ufvk()
+            .p2pkh()
+            .unwrap()
+            .derive_external_ivk()
+            .unwrap()
+            .default_address();
+        let bundle = Bundle::from_legacy_parts(
+            vec![TxIn::from_parts(OutPoint::fake(), Script::default(), 0)],
+            vec![TxOut::new(
+                Zatoshis::const_from_u64(100_000),
+                address.script().into(),
+            )],
+            Authorized,
+        );
+        let tx = TransactionData::from_parts(
+            TxVersion::V5,
+            BranchId::Nu5,
+            0,
+            BlockHeight::from_u32(0),
+            Some(bundle),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .freeze()
+        .unwrap();
+        let mut bytes = vec![];
+        tx.write(&mut bytes).unwrap();
+
+        let mut out = ::zewif::Transaction::new(::zewif::TxId::from_bytes(*tx.txid().as_ref()));
+        out.set_tx_data(::zewif::TransactionData::Raw(::zewif::RawTxData::new(
+            ::zewif::Data::from_vec(bytes),
+        )));
+        out
+    }
+
+    #[test]
+    fn a_transaction_without_mined_or_expiry_height_is_imported() {
+        let (dir, mut db) = test_wallet_db("no-heights");
+        let mut doc = document(vec![ufvk_account("no-heights")]);
+        let tx = unmined_transaction_without_expiry();
+        doc.add_transaction(tx.txid(), tx);
+
+        let prepared = prepare_document(&doc, &DocumentEnrichments::default());
+        let report = import_prepared(&mut db, &prepared).unwrap();
+        assert_eq!(report.transactions_stored, 1);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -643,7 +801,7 @@ mod tests {
         let (dir, mut db) = test_wallet_db("view-only");
         let doc = document(vec![ufvk_account("primary")]);
 
-        let prepared = prepare_document(&doc, &HashMap::new());
+        let prepared = prepare_document(&doc, &DocumentEnrichments::default());
         let report = import_prepared(&mut db, &prepared).unwrap();
         assert_eq!(report.imported_accounts.len(), 1);
 
@@ -670,7 +828,7 @@ mod tests {
         let mut doc = document(vec![account]);
         doc.set_secrets(plain_secrets());
 
-        let prepared = prepare_document(&doc, &HashMap::new());
+        let prepared = prepare_document(&doc, &DocumentEnrichments::default());
         let report = import_prepared(&mut db, &prepared).unwrap();
         assert_eq!(report.imported_accounts.len(), 1);
 
@@ -692,7 +850,7 @@ mod tests {
         let (dir, mut db) = test_wallet_db("no-accounts");
         let doc = document(vec![]);
 
-        let prepared = prepare_document(&doc, &HashMap::new());
+        let prepared = prepare_document(&doc, &DocumentEnrichments::default());
         assert!(matches!(
             import_prepared(&mut db, &prepared),
             Err(ZewifCommandError::NoAccounts),
@@ -710,7 +868,7 @@ mod tests {
         account.set_name("taddrs-only");
         let doc = document(vec![account]);
 
-        let prepared = prepare_document(&doc, &HashMap::new());
+        let prepared = prepare_document(&doc, &DocumentEnrichments::default());
         assert!(matches!(
             import_prepared(&mut db, &prepared),
             Err(ZewifCommandError::NothingImported {
@@ -730,7 +888,7 @@ mod tests {
         std::fs::write(&path, doc.to_bytes().unwrap()).unwrap();
 
         let document = read_zewif_file(&path).unwrap();
-        let prepared = prepare_document(&document, &HashMap::new());
+        let prepared = prepare_document(&document, &DocumentEnrichments::default());
         let report = import_prepared(&mut db, &prepared).unwrap();
         assert_eq!(report.imported_accounts.len(), 1);
         assert_eq!(

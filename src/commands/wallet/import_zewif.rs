@@ -7,8 +7,7 @@ use zcash_client_sqlite::util::SystemClock;
 use crate::{config::WalletConfig, remote::ConnectionArgs, wallet_db::open_wallet_db};
 
 use super::zewif::{
-    BirthdayEnrichments, fetch_birthday_enrichments, import_prepared, prepare_document,
-    read_zewif_file,
+    DocumentEnrichments, fetch_enrichments, import_prepared, prepare_document, read_zewif_file,
 };
 
 // Options accepted for the `import-zewif` command
@@ -45,10 +44,10 @@ impl Command {
         let document = read_zewif_file(&self.path)?;
 
         let enrichments = if self.offline {
-            BirthdayEnrichments::new()
+            DocumentEnrichments::default()
         } else {
             let mut client = self.connection.connect(params, wallet_dir.as_ref()).await?;
-            fetch_birthday_enrichments(&mut client, &params, &document).await?
+            fetch_enrichments(&mut client, &params, &document).await?
         };
         let prepared = prepare_document(&document, &enrichments);
 
