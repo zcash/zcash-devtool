@@ -153,6 +153,7 @@ fn main() -> Result<(), anyhow::Error> {
                 commands::wallet::Command::InitSaplingExtsk(command) => {
                     command.run(wallet_dir).await
                 }
+                commands::wallet::Command::InitZewif(command) => command.run(wallet_dir).await,
                 commands::wallet::Command::RestoreMnemonic(command) => {
                     command.run(wallet_dir).await
                 }

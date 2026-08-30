@@ -17,6 +17,7 @@ pub(crate) mod import_ufvk;
 pub(crate) mod init;
 pub(crate) mod init_fvk;
 pub(crate) mod init_sapling_extsk;
+pub(crate) mod init_zewif;
 pub(crate) mod inspect;
 pub(crate) mod list_accounts;
 pub(crate) mod list_addresses;
@@ -51,6 +52,9 @@ pub(crate) enum Command {
     /// The command prompts for the key, or reads one line from stdin when stdin is not a
     /// terminal.
     InitSaplingExtsk(init_sapling_extsk::Command),
+
+    /// Initialise a new view-only light wallet from a ZeWIF interchange file
+    InitZewif(init_zewif::Command),
 
     /// Restore a wallet from an existing mnemonic phrase
     RestoreMnemonic(restore_mnemonic::Command),
