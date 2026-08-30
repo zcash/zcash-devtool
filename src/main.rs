@@ -163,6 +163,7 @@ fn main() -> Result<(), anyhow::Error> {
                 commands::wallet::Command::ImportSaplingExtsk(command) => {
                     command.run(wallet_dir).await
                 }
+                commands::wallet::Command::ImportZewif(command) => command.run(wallet_dir).await,
                 commands::wallet::Command::Upgrade(command) => command.run(wallet_dir),
                 commands::wallet::Command::Sync(command) => {
                     command

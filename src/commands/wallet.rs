@@ -14,6 +14,7 @@ pub(crate) mod gen_addr;
 pub(crate) mod get_info;
 pub(crate) mod import_sapling_extsk;
 pub(crate) mod import_ufvk;
+pub(crate) mod import_zewif;
 pub(crate) mod init;
 pub(crate) mod init_fvk;
 pub(crate) mod init_sapling_extsk;
@@ -77,6 +78,9 @@ pub(crate) enum Command {
     /// The command prompts for the key, or reads one line from stdin when stdin is not a
     /// terminal.
     ImportSaplingExtsk(import_sapling_extsk::Command),
+
+    /// Import accounts from a ZeWIF interchange file into an existing wallet
+    ImportZewif(import_zewif::Command),
 
     /// Upgrade an existing light wallet
     Upgrade(upgrade::Command),
