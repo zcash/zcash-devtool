@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::Write;
+use std::path::Path;
 
 use age::secrecy::ExposeSecret;
 
@@ -14,8 +15,9 @@ use super::private_file::create_private_file;
 ///   encrypts, for the message that tells the operator about a new identity.
 /// - Outputs: the recipients that correspond to the identities in the file, or an error if
 ///   the file cannot be read, parsed or created.
-/// - Side effects: if the file does not exist, creates it with a new post-quantum
-///   identity as [`create_private_file`] does, and prints a message on standard error.
+/// - Side effects: if the file does not exist, creates its missing parent directories,
+///   creates the file with a new post-quantum identity as [`create_private_file`] does, and
+///   prints a message on standard error.
 pub(crate) fn recipients_for_identity_file(
     identity: String,
     secret: &str,
@@ -29,7 +31,12 @@ pub(crate) fn recipients_for_identity_file(
     let recipient = new_identity.to_public();
     let created = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
-    let mut f = create_private_file(identity.as_ref())?;
+    // The path may be inside the wallet directory, which the callers create later.
+    let path = Path::new(&identity);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut f = create_private_file(path)?;
     writeln!(f, "# created: {created}")?;
     writeln!(f, "# public key: {recipient}")?;
     writeln!(f, "{}", new_identity.to_string().expose_secret())?;
