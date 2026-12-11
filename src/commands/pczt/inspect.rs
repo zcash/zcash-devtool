@@ -2,7 +2,10 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 use anyhow::anyhow;
 use clap::Args;
-use pczt::{Pczt, roles::verifier::Verifier};
+use pczt::{
+    Pczt,
+    roles::{signer::Signer, verifier::Verifier},
+};
 use secrecy::ExposeSecret;
 use tokio::{
     fs::File,
@@ -16,7 +19,10 @@ use zcash_primitives::transaction::{
     sighash::{PrecomputedSighashData, SignableInput},
     txid::{TxIdDigester, to_txid},
 };
-use zcash_protocol::consensus::{NetworkConstants, Parameters};
+use zcash_protocol::{
+    consensus::{NetworkConstants, Parameters},
+    constants::V7_TX_VERSION,
+};
 use zcash_script::solver;
 use zip32::fingerprint::SeedFingerprint;
 
@@ -357,6 +363,9 @@ impl Command {
         print_orchard_style_actions("Orchard", &orchard_actions);
         print_orchard_style_actions("Ironwood", &ironwood_actions);
 
+        let v7_signer = (*pczt.global().tx_version() == V7_TX_VERSION
+            && !transparent_inputs.is_empty())
+        .then(|| Signer::new(pczt.clone()));
         let signing_context = pczt.transparent_signing_context();
         match pczt.into_effects() {
             Err(e) => println!(
@@ -378,8 +387,23 @@ impl Command {
                 }
                 println!("Version: {:?}", tx_data.version());
 
-                // The signature hashes are shown for a version 5 or later transaction.
-                if let Ok(context) = signing_context
+                // V7 uses a separate digest for each input.
+                if let Some(signer) = v7_signer {
+                    match signer {
+                        Ok(signer) => {
+                            println!("Sighashes for each transparent input:");
+                            for index in 0..transparent_inputs.len() {
+                                match signer.transparent_sighash(index) {
+                                    Ok(sighash) => println!("- {index}: {}", hex::encode(sighash)),
+                                    Err(error) => println!("- {index}: unavailable ({error:?})"),
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            println!("Could not compute v7 transparent sighashes: {error:?}")
+                        }
+                    }
+                } else if let Ok(context) = signing_context
                     && let Ok(sighash_data) =
                         PrecomputedSighashData::new_zip244_with_context(tx_data, &(), &context)
                 {

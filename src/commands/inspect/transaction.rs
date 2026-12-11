@@ -163,8 +163,13 @@ pub(crate) fn inspect(
         (false, None) => Some(vec![]),
     };
 
+    let is_v7 = tx.version() == TxVersion::V7;
+    let missing_transparent_coins = !is_v7 && transparent_coins.is_none();
+    if is_v7 {
+        eprintln!("  🔎 Raw transaction signature checks currently support pre-v7 transactions.");
+    }
     let sighash_data = transparent_coins.as_ref().and_then(|coins| {
-        if tx.version() == TxVersion::V7 {
+        if is_v7 {
             return None;
         }
         let f_transparent = MapTransparent {
@@ -370,9 +375,7 @@ pub(crate) fn inspect(
                     }
                 }
             } else {
-                if tx.version() == TxVersion::V7 {
-                    eprintln!("  🔎 Signature checks here support pre-v7 transactions.");
-                } else if transparent_coins.is_none() {
+                if missing_transparent_coins {
                     eprintln!(
                         "  🔎 To check transparent inputs, add \"transparentcoins\" array to context."
                     );
@@ -413,7 +416,7 @@ pub(crate) fn inspect(
                     ) {
                         eprintln!("  ⚠️  joinsplitSig is invalid: {e}");
                     }
-                } else {
+                } else if missing_transparent_coins {
                     eprintln!(
                         "  🔎 To check Sprout JoinSplit(s), add \"transparentcoins\" array to context"
                     );
@@ -445,7 +448,7 @@ pub(crate) fn inspect(
                         eprintln!("  ⚠️  Spend {i} is invalid");
                     }
                 }
-            } else {
+            } else if missing_transparent_coins {
                 eprintln!(
                     "  🔎 To check Sapling Spend(s), add \"transparentcoins\" array to context"
                 );
@@ -511,7 +514,7 @@ pub(crate) fn inspect(
             ) {
                 eprintln!("⚠️  Sapling bindingSig is invalid");
             }
-        } else {
+        } else if missing_transparent_coins {
             eprintln!("🔎 To check Sapling bindingSig, add \"transparentcoins\" array to context");
         }
     }
@@ -587,7 +590,7 @@ pub(crate) fn inspect(
                     eprintln!("  ⚠️  Action {i} spendAuthSig is invalid: {e}");
                 }
             }
-        } else {
+        } else if missing_transparent_coins {
             eprintln!(
                 "🔎 To check Orchard Action signatures, add \"transparentcoins\" array to context"
             );

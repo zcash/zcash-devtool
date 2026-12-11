@@ -47,6 +47,7 @@ use crate::{
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
     /// Derive the Testnet or regtest Bonsai-only Unified Address at a ZIP 333 key index.
+    /// Reusing an index for the same account links payments to that receiver publicly.
     Address(KeyArgs),
     /// Sweep one wallet-owned legacy P2PKH output to the wallet's Bonsai address, minus the fee.
     Fund(Fund),
@@ -192,7 +193,7 @@ impl Fund {
             .and_then(|bundle| bundle.vout().get(self.transfer.output_index as usize))
             .context("The selected output is not a legacy transparent output")?;
         let outpoint = OutPoint::new(*previous.txid().as_ref(), self.transfer.output_index);
-        let commitment = pq::Commitment::from_body(&pq_pubkey.single_key_body());
+        let receiver = pq_receiver(&pq_pubkey);
         self.transfer.build(
             network,
             coin.value(),
@@ -202,8 +203,8 @@ impl Fund {
                 builder.add_transparent_p2pkh_input(pubkey, outpoint.clone(), coin.clone())?;
                 builder.add_transparent_pq_output(pq::Output::new(
                     value,
-                    pq::Scheme::BONSAI,
-                    commitment,
+                    pq::Scheme::from_byte(receiver.scheme().to_u8()),
+                    pq::Commitment::from_bytes(*receiver.commitment()),
                 ));
                 Ok(())
             },
@@ -217,11 +218,27 @@ impl Spend {
         let destination = TransparentAddress::decode(&network, &self.address)
             .map_err(|error| anyhow!("Invalid legacy transparent recipient: {error}"))?;
         let origin = self.transfer.key.origin(network, account)?;
-        let mut signer = SeedPqSigner::new(seed)?;
+        let previous = read_transaction(&self.transfer.previous_transaction)?;
+        self.build(
+            network,
+            destination,
+            SeedPqSigner::new(seed)?,
+            origin,
+            &previous,
+        )
+    }
+
+    fn build(
+        &self,
+        network: Network,
+        destination: TransparentAddress,
+        mut signer: SeedPqSigner,
+        origin: PqKeyOrigin,
+        previous: &Transaction,
+    ) -> anyhow::Result<()> {
         let key = signer.public_key(&origin)?;
         let body = script::Code(key.single_key_body().to_vec());
         signer.register(origin, key);
-        let previous = read_transaction(&self.transfer.previous_transaction)?;
         let coin = previous
             .transparent_bundle()
             .and_then(|bundle| {
@@ -266,18 +283,7 @@ impl Transfer {
             "NU8 is not active at the requested target height"
         );
         let prepare = |value| -> anyhow::Result<_> {
-            let mut builder = Builder::new(
-                network,
-                target,
-                BuildConfig::Standard {
-                    sapling_anchor: None,
-                    orchard_anchor: None,
-                    ironwood_anchor: None,
-                    orchard_padding: BundlePadding::DEFAULT,
-                    ironwood_padding: BundlePadding::DEFAULT,
-                },
-            );
-            builder.propose_version::<zip317::FeeError>(TxVersion::V7)?;
+            let mut builder = transparent_builder(network, target)?;
             configure(&mut builder, value)?;
             Ok(builder)
         };
@@ -300,12 +306,7 @@ impl Transfer {
             &rule,
         )?;
         let tx = result.transaction();
-        let mut output = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&self.output)
-            .with_context(|| format!("Opening {}", self.output.display()))?;
-        tx.write(&mut output)?;
+        export_transaction(tx, &self.output)?;
         println!(
             "Transaction ID: {}\nOutput: {} zatoshis\nFee: {} zatoshis",
             tx.txid(),
@@ -334,25 +335,7 @@ impl Broadcast {
             .get_lightd_info(service::Empty {})
             .await?
             .into_inner();
-        ensure!(
-            info.chain_name == network.name(),
-            "The server reports a different network"
-        );
-        let next_height = BlockHeight::try_from(
-            info.block_height
-                .checked_add(1)
-                .context("Invalid server block height")?,
-        )?;
-        ensure!(
-            info.consensus_branch_id
-                .eq_ignore_ascii_case(&format!("{:08x}", u32::from(BranchId::Nu8)))
-                && network.is_nu_active(NetworkUpgrade::Nu8, next_height),
-            "The server does not report the NU8 branch"
-        );
-        ensure!(
-            tx.expiry_height() >= next_height,
-            "The transaction has expired"
-        );
+        check_broadcast_target(network, &info, tx.expiry_height())?;
         let mut data = Vec::new();
         tx.write(&mut data)?;
         let response = client
@@ -368,6 +351,69 @@ impl Broadcast {
         println!("{}", tx.txid());
         Ok(())
     }
+}
+
+fn transparent_builder(
+    network: Network,
+    target: BlockHeight,
+) -> anyhow::Result<Builder<Network, ()>> {
+    let mut builder = Builder::new(
+        network,
+        target,
+        BuildConfig::Standard {
+            sapling_anchor: None,
+            orchard_anchor: None,
+            ironwood_anchor: None,
+            orchard_padding: BundlePadding::DEFAULT,
+            ironwood_padding: BundlePadding::DEFAULT,
+        },
+    );
+    builder.propose_version::<zip317::FeeError>(TxVersion::V7)?;
+    Ok(builder)
+}
+
+fn check_broadcast_target(
+    network: Network,
+    info: &service::LightdInfo,
+    expiry_height: BlockHeight,
+) -> anyhow::Result<()> {
+    ensure!(
+        info.chain_name == network.name(),
+        "The server reports a different network"
+    );
+    let next_height = BlockHeight::try_from(
+        info.block_height
+            .checked_add(1)
+            .context("Invalid server block height")?,
+    )?;
+    ensure!(
+        info.consensus_branch_id
+            .eq_ignore_ascii_case(&format!("{:08x}", u32::from(BranchId::Nu8)))
+            && network.is_nu_active(NetworkUpgrade::Nu8, next_height),
+        "The server does not report the NU8 branch"
+    );
+    ensure!(
+        expiry_height == BlockHeight::from_u32(0) || expiry_height >= next_height,
+        "The transaction has expired"
+    );
+    Ok(())
+}
+
+fn export_transaction(tx: &Transaction, path: &Path) -> anyhow::Result<()> {
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    // A named temporary file is owner-only on Unix. Keeping it beside the
+    // destination lets us publish the complete file without replacing an existing one.
+    let mut output = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("Creating a temporary export in {}", dir.display()))?;
+    tx.write(output.as_file_mut())?;
+    output.as_file().sync_all()?;
+    output
+        .persist_noclobber(path)
+        .with_context(|| format!("Publishing {}", path.display()))?;
+    Ok(())
 }
 
 fn read_transaction(path: &Path) -> anyhow::Result<Transaction> {
@@ -387,4 +433,128 @@ fn ensure_test_network(network: Network) -> anyhow::Result<()> {
         "The experimental Bonsai commands require Testnet or regtest"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use transparent::bundle::TxOut;
+
+    #[test]
+    fn broadcast_checks_the_next_block_and_accepts_disabled_expiry() {
+        let mut info = service::LightdInfo {
+            chain_name: "test".into(),
+            consensus_branch_id: "42e13092".into(),
+            block_height: 4_726_000,
+            ..Default::default()
+        };
+        let expiry = BlockHeight::from_u32(4_726_001);
+        assert!(check_broadcast_target(Network::Test, &info, expiry).is_ok());
+        info.block_height += 1;
+        assert!(check_broadcast_target(Network::Test, &info, expiry).is_err());
+        assert!(check_broadcast_target(Network::Test, &info, BlockHeight::from_u32(0)).is_ok());
+        info.consensus_branch_id = "77190ad9".into();
+        assert!(check_broadcast_target(Network::Test, &info, BlockHeight::from_u32(0)).is_err());
+    }
+
+    #[test]
+    fn spends_the_bonsai_output_at_its_transaction_wide_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spend = Spend {
+            transfer: Transfer {
+                key: KeyArgs {
+                    account: None,
+                    identity: String::new(),
+                    key_index: 0,
+                },
+                previous_transaction: dir.path().join("fund.bin"),
+                output_index: 0,
+                target_height: 4_726_000,
+                output: dir.path().join("spend.bin"),
+            },
+            address: String::new(),
+        };
+        let seed = || SeedPqSigner::new(SecretVec::new(vec![7; 32])).unwrap();
+        let origin = spend
+            .transfer
+            .key
+            .origin(Network::Test, AccountId::ZERO)
+            .unwrap();
+        let public_key = seed().public_key(&origin).unwrap();
+        let receiver = pq_receiver(&public_key);
+        let mut signing_set = TransparentSigningSet::new();
+        let legacy_key =
+            signing_set.add_key(secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap());
+        let legacy = TransparentAddress::from_pubkey(&legacy_key);
+        let value = |n| Zatoshis::from_u64(n).unwrap();
+        let target = BlockHeight::from_u32(spend.transfer.target_height);
+        let rule = zip317::FeeRule::standard();
+        let mut builder = transparent_builder(Network::Test, target).unwrap();
+        builder
+            .add_transparent_p2pkh_input(
+                legacy_key,
+                OutPoint::new([1; 32], 0),
+                TxOut::new(value(203_000), legacy.script().into()),
+            )
+            .unwrap();
+        builder
+            .add_transparent_output(&legacy, value(100_000))
+            .unwrap();
+        builder.add_transparent_pq_output(pq::Output::new(
+            value(100_000),
+            pq::Scheme::from_byte(receiver.scheme().to_u8()),
+            pq::Commitment::from_bytes(*receiver.commitment()),
+        ));
+        let prover = LocalTxProver::bundled();
+        let previous = builder
+            .build(
+                &signing_set,
+                &seed(),
+                &[],
+                &[],
+                UnwrapErr(SysRng),
+                &prover,
+                &prover,
+                &rule,
+            )
+            .unwrap();
+        let previous = previous.transaction();
+
+        let error = spend
+            .build(Network::Test, legacy, seed(), origin, previous)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("not a post-quantum transparent output")
+        );
+        assert!(!spend.transfer.output.exists());
+        spend.transfer.output_index = 1;
+        spend
+            .build(Network::Test, legacy, seed(), origin, previous)
+            .unwrap();
+        let signed = read_transaction(&spend.transfer.output).unwrap();
+        let outpoint = signed.transparent_bundle().unwrap().pq_inputs()[0].prevout();
+        assert_eq!(outpoint.hash(), previous.txid().as_ref());
+        assert_eq!(outpoint.n(), 1);
+
+        // Re-exporting to the same path preserves the first complete transaction.
+        assert!(export_transaction(previous, &spend.transfer.output).is_err());
+        assert_eq!(
+            read_transaction(&spend.transfer.output).unwrap().txid(),
+            signed.txid()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&spend.transfer.output)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o077,
+                0
+            );
+        }
+    }
 }

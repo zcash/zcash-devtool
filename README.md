@@ -69,7 +69,7 @@ RUST_LOG=debug cargo run --release -- wallet -w <wallet_dir> <command>
 ```
 ### Bonsai on NU8 Testnet and regtest
 
-Use `wallet bonsai` with a seed-derived wallet and the age identity used when creating or restoring it. The commands derive a Bonsai-only Unified Address, fund it from a wallet-owned legacy P2PKH output, and sweep a Bonsai output back to a legacy transparent address. NU8 activates at block 4,726,000 on public Testnet. On regtest, set `nu8` in the wallet’s activation heights file to match the node.
+Use `wallet bonsai` with a seed-derived wallet and the age identity used when creating or restoring it. The commands derive a Bonsai-only Unified Address, fund it from a wallet-owned legacy P2PKH output, and sweep a Bonsai output back to a legacy transparent address. NU8 activates at block 4,726,000 on public Testnet. For a new regtest wallet, set `nu8` in the file passed to `wallet init --activation-heights`. For an existing wallet, update `nu8` in the `[activation_heights]` table of its `keys.toml`. The node and wallet must use the same activation height.
 
 ```sh
 zcash-devtool wallet -w "$wallet" bonsai address -i "$identity" --key-index 0
@@ -85,6 +85,8 @@ zcash-devtool wallet -w "$wallet" bonsai broadcast --transaction bonsai-spend.bi
 ```
 
 `--previous-transaction` takes raw binary transaction bytes. Use the actual output index returned by your node. The index counts legacy outputs first, followed by the Bonsai outputs. `--transparent-index` is the BIP 44 external address index, independent of the transaction output index. `fund` and `spend` spend the entire selected output minus the calculated fee. Confirm the fee printed before broadcasting. Record the ZIP 333 key index so you can rederive the address and spend its output. Bonsai amounts and transactions are public.
+
+The same seed, network, account, and ZIP 333 key index derive the same receiver. Reusing a receiver publicly links its payments. This manual workflow leaves address issuance and reuse decisions to the operator. Record each issued index, use separate receivers for independent payments, and track distinct signing digests per key across copies and restores. Count alternatives signed for the same outpoint too. Regular Bonsai keys must stay within their lifetime limit of 2^21 signatures.
 
 Select Bonsai outputs by outpoint. Automatic discovery, balance reporting, and ordinary note selection depend on upstream Bonsai wallet support. This workflow requires an NU8 server for `broadcast`, and the key derivation is available only on Testnet and regtest.
 

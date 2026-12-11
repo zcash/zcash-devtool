@@ -70,7 +70,8 @@ impl Network {
 /// explicit set (see [`Network::default_regtest`]). Wallets created by
 /// `init` do NOT use this — they carry the heights from the required
 /// `--activation-heights` file. These defaults match the `zcash_local_net`
-/// wallet-funding zebrad fixture (pre-NU5 at 1, everything NU5+ at 2).
+/// wallet-funding zebrad fixture through NU7 (pre-NU5 at 1 and NU5 through NU7
+/// at 2). NU8 is inactive in the fallback schedule.
 ///
 /// Transaction construction picks the consensus branch ID from the active
 /// heights, so any drift between a wallet's heights and the launched
