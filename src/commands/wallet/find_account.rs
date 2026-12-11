@@ -175,7 +175,8 @@ mod tests {
         let transparent_address = Address::Transparent(
             *address
                 .transparent()
-                .expect("the address has a transparent receiver"),
+                .and_then(|receiver| receiver.legacy())
+                .expect("the address has a legacy transparent receiver"),
         );
 
         assert_eq!(
@@ -198,7 +199,8 @@ mod tests {
             .expect("the wallet contains the account");
         let TransparentAddress::PublicKeyHash(pubkey_hash) = address
             .transparent()
-            .expect("the address has a transparent receiver")
+            .and_then(|receiver| receiver.legacy())
+            .expect("the address has a legacy transparent receiver")
         else {
             panic!("the transparent receiver must be a P2PKH address");
         };
@@ -248,8 +250,12 @@ mod tests {
             .default_address(UnifiedAddressRequest::AllAvailableKeys)
             .unwrap();
         let sapling_address = Address::from(*address.sapling().expect("has a Sapling receiver"));
-        let transparent_address =
-            Address::Transparent(*address.transparent().expect("has a transparent receiver"));
+        let transparent_address = Address::Transparent(
+            *address
+                .transparent()
+                .and_then(|receiver| receiver.legacy())
+                .expect("has a legacy transparent receiver"),
+        );
 
         for encoded_address in [
             address.encode(&TEST_NETWORK),

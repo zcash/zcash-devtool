@@ -1,0 +1,390 @@
+use std::{
+    fs,
+    io::Cursor,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, anyhow, ensure};
+use clap::{Args, Subcommand};
+use rand::{rand_core::UnwrapErr, rngs::SysRng};
+use secrecy::{ExposeSecret, SecretVec};
+use transparent::{
+    address::TransparentAddress,
+    builder::{PqInputInfo, TransparentSigningSet},
+    bundle::{OutPoint, pq},
+};
+use uuid::Uuid;
+use zcash_client_backend::{data_api::Account, proto::service};
+use zcash_client_sqlite::{WalletDb, util::SystemClock};
+use zcash_keys::{
+    address::UnifiedAddress,
+    encoding::AddressCodec,
+    keys::transparent::{
+        AccountPrivKey, NonHardenedChildIndex,
+        pq::{PqKeyIndex, PqKeyOrigin, SeedPqSigner, pq_receiver},
+    },
+};
+use zcash_primitives::transaction::{
+    Transaction, TxVersion,
+    builder::{BuildConfig, Builder, BundlePadding},
+    fees::zip317,
+};
+use zcash_proofs::prover::LocalTxProver;
+use zcash_protocol::{
+    consensus::{BlockHeight, BranchId, NetworkType, NetworkUpgrade, Parameters},
+    value::Zatoshis,
+};
+use zcash_script::script;
+use zip32::{AccountId, Scope, fingerprint::SeedFingerprint};
+
+use crate::{
+    commands::select_account,
+    config::WalletConfig,
+    data::{Network, get_db_paths},
+    remote::ConnectionArgs,
+};
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum Command {
+    /// Derive the Testnet or regtest Bonsai-only Unified Address at a ZIP 333 key index.
+    Address(KeyArgs),
+    /// Sweep one wallet-owned legacy P2PKH output to the wallet's Bonsai address, minus the fee.
+    Fund(Fund),
+    /// Sweep one wallet-owned Bonsai output to a legacy transparent address, minus the fee.
+    Spend(Spend),
+    /// Submit a raw Bonsai v7 transaction to a Testnet or regtest lightwallet server.
+    Broadcast(Broadcast),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct KeyArgs {
+    /// The UUID of the account, required if the wallet has more than one account.
+    #[arg(long)]
+    account: Option<Uuid>,
+    /// The age identity file used with this wallet.
+    #[arg(short, long)]
+    identity: String,
+    /// The external ZIP 333 key index. Record this index so you can recover the output.
+    #[arg(long, default_value_t = 0)]
+    key_index: u32,
+}
+
+#[derive(Debug, Args)]
+struct Transfer {
+    #[command(flatten)]
+    key: KeyArgs,
+    /// The binary-encoded transaction containing the unspent output.
+    #[arg(long)]
+    previous_transaction: PathBuf,
+    /// The output's transaction-wide index. Legacy outputs come before Bonsai outputs.
+    #[arg(long)]
+    output_index: u32,
+    /// The next block height on the chain where the transaction will be submitted.
+    #[arg(long)]
+    target_height: u32,
+    /// Write the signed binary transaction to a new file for inspection or broadcast.
+    #[arg(long)]
+    output: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct Fund {
+    #[command(flatten)]
+    transfer: Transfer,
+    /// The external BIP 44 address index of the selected P2PKH output.
+    #[arg(long, default_value_t = 0)]
+    transparent_index: u32,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct Spend {
+    #[command(flatten)]
+    transfer: Transfer,
+    /// The recipient's legacy transparent address on the wallet's network.
+    #[arg(long)]
+    address: String,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct Broadcast {
+    /// The signed binary transaction to submit.
+    #[arg(long)]
+    transaction: PathBuf,
+    #[command(flatten)]
+    connection: ConnectionArgs,
+}
+
+impl KeyArgs {
+    fn load(
+        &self,
+        wallet_dir: Option<&String>,
+    ) -> anyhow::Result<(Network, AccountId, SecretVec<u8>)> {
+        let mut config = WalletConfig::read(wallet_dir)?;
+        let network = config.network();
+        ensure_test_network(network)?;
+        let (_, path) = get_db_paths(wallet_dir);
+        let wallet = WalletDb::for_path(path, network, SystemClock, UnwrapErr(SysRng))?;
+        let account = select_account(&wallet, self.account)?;
+        let derivation = account
+            .source()
+            .key_derivation()
+            .context("Bonsai commands require a seed-derived account")?;
+        let identities = age::IdentityFile::from_file(self.identity.clone())?.into_identities()?;
+        let seed = config
+            .decrypt_seed(identities.iter().map(|identity| identity.as_ref() as _))?
+            .context("Wallet has no seed")?;
+        ensure!(
+            SeedFingerprint::from_seed(seed.expose_secret()).as_ref()
+                == Some(derivation.seed_fingerprint()),
+            "The wallet seed does not match the selected account"
+        );
+        Ok((network, derivation.account_index(), seed))
+    }
+
+    fn origin(&self, network: Network, account: AccountId) -> anyhow::Result<PqKeyOrigin> {
+        Ok(PqKeyOrigin::new(
+            network.network_type(),
+            account,
+            Scope::External,
+            PqKeyIndex::from_u32(self.key_index)
+                .context("ZIP 333 key index must be smaller than 2^31")?,
+            pq::Scheme::BONSAI,
+            pq::bonsai::KeyMode::default(),
+        ))
+    }
+}
+
+impl Command {
+    pub(crate) async fn run(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
+        match self {
+            Self::Address(key) => {
+                let (network, account, seed) = key.load(wallet_dir.as_ref())?;
+                let key = SeedPqSigner::new(seed)?.public_key(&key.origin(network, account)?)?;
+                println!(
+                    "{}",
+                    UnifiedAddress::from_pq_p2sh_receiver(None, pq_receiver(&key), None, None)
+                        .encode(&network)
+                );
+                Ok(())
+            }
+            Self::Fund(command) => command.run(wallet_dir.as_ref()),
+            Self::Spend(command) => command.run(wallet_dir.as_ref()),
+            Self::Broadcast(command) => command.run(wallet_dir.as_ref()).await,
+        }
+    }
+}
+
+impl Fund {
+    fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
+        let (network, account, seed) = self.transfer.key.load(wallet_dir)?;
+        let address_index = NonHardenedChildIndex::from_index(self.transparent_index)
+            .context("Transparent address index must be smaller than 2^31")?;
+        let account_key = AccountPrivKey::from_seed(&network, seed.expose_secret(), account)?;
+        let key = account_key.derive_external_secret_key(address_index)?;
+        let mut signing_set = TransparentSigningSet::new();
+        let pubkey = signing_set.add_key(key);
+        let origin = self.transfer.key.origin(network, account)?;
+        let signer = SeedPqSigner::new(seed)?;
+        let pq_pubkey = signer.public_key(&origin)?;
+        let previous = read_transaction(&self.transfer.previous_transaction)?;
+        let coin = previous
+            .transparent_bundle()
+            .and_then(|bundle| bundle.vout().get(self.transfer.output_index as usize))
+            .context("The selected output is not a legacy transparent output")?;
+        let outpoint = OutPoint::new(*previous.txid().as_ref(), self.transfer.output_index);
+        let commitment = pq::Commitment::from_body(&pq_pubkey.single_key_body());
+        self.transfer.build(
+            network,
+            coin.value(),
+            &signing_set,
+            &signer,
+            |builder, value| {
+                builder.add_transparent_p2pkh_input(pubkey, outpoint.clone(), coin.clone())?;
+                builder.add_transparent_pq_output(pq::Output::new(
+                    value,
+                    pq::Scheme::BONSAI,
+                    commitment,
+                ));
+                Ok(())
+            },
+        )
+    }
+}
+
+impl Spend {
+    fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
+        let (network, account, seed) = self.transfer.key.load(wallet_dir)?;
+        let destination = TransparentAddress::decode(&network, &self.address)
+            .map_err(|error| anyhow!("Invalid legacy transparent recipient: {error}"))?;
+        let origin = self.transfer.key.origin(network, account)?;
+        let mut signer = SeedPqSigner::new(seed)?;
+        let key = signer.public_key(&origin)?;
+        let body = script::Code(key.single_key_body().to_vec());
+        signer.register(origin, key);
+        let previous = read_transaction(&self.transfer.previous_transaction)?;
+        let coin = previous
+            .transparent_bundle()
+            .and_then(|bundle| {
+                let index =
+                    (self.transfer.output_index as usize).checked_sub(bundle.vout().len())?;
+                bundle.pq_outputs().get(index)
+            })
+            .context("The selected output is not a post-quantum transparent output")?;
+        ensure!(
+            coin.scheme() == pq::Scheme::BONSAI,
+            "The selected output is not a format-0 Bonsai coin"
+        );
+        let outpoint = OutPoint::new(*previous.txid().as_ref(), self.transfer.output_index);
+        let input = PqInputInfo::from_parts(outpoint, coin.clone(), body)
+            .context("The selected output does not match the derived Bonsai key")?;
+        self.transfer.build(
+            network,
+            coin.value(),
+            &TransparentSigningSet::new(),
+            &signer,
+            |builder, value| {
+                builder.add_transparent_pq_input(input.clone());
+                builder.add_transparent_output(&destination, value)?;
+                Ok(())
+            },
+        )
+    }
+}
+
+impl Transfer {
+    fn build(
+        &self,
+        network: Network,
+        input_value: Zatoshis,
+        signing_set: &TransparentSigningSet,
+        signer: &SeedPqSigner,
+        configure: impl Fn(&mut Builder<Network, ()>, Zatoshis) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let target = BlockHeight::from_u32(self.target_height);
+        ensure!(
+            network.is_nu_active(NetworkUpgrade::Nu8, target),
+            "NU8 is not active at the requested target height"
+        );
+        let prepare = |value| -> anyhow::Result<_> {
+            let mut builder = Builder::new(
+                network,
+                target,
+                BuildConfig::Standard {
+                    sapling_anchor: None,
+                    orchard_anchor: None,
+                    ironwood_anchor: None,
+                    orchard_padding: BundlePadding::DEFAULT,
+                    ironwood_padding: BundlePadding::DEFAULT,
+                },
+            );
+            builder.propose_version::<zip317::FeeError>(TxVersion::V7)?;
+            configure(&mut builder, value)?;
+            Ok(builder)
+        };
+        let rule = zip317::FeeRule::standard();
+        let fee = prepare(Zatoshis::ZERO)?
+            .get_fee(&rule)
+            .map_err(|error| anyhow!("{error}"))?;
+        let value = (input_value - fee)
+            .filter(|amount| *amount > Zatoshis::ZERO)
+            .context("The selected output cannot pay the fee and leave a positive payment")?;
+        let prover = LocalTxProver::bundled();
+        let result = prepare(value)?.build(
+            signing_set,
+            signer,
+            &[],
+            &[],
+            UnwrapErr(SysRng),
+            &prover,
+            &prover,
+            &rule,
+        )?;
+        let tx = result.transaction();
+        let mut output = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&self.output)
+            .with_context(|| format!("Opening {}", self.output.display()))?;
+        tx.write(&mut output)?;
+        println!(
+            "Transaction ID: {}\nOutput: {} zatoshis\nFee: {} zatoshis",
+            tx.txid(),
+            value.into_u64(),
+            fee.into_u64()
+        );
+        Ok(())
+    }
+}
+
+impl Broadcast {
+    async fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
+        let network = WalletConfig::read(wallet_dir)?.network();
+        ensure_test_network(network)?;
+        let tx = read_transaction(&self.transaction)?;
+        ensure!(
+            tx.version() == TxVersion::V7
+                && tx.consensus_branch_id() == BranchId::Nu8
+                && tx
+                    .transparent_bundle()
+                    .is_some_and(|bundle| bundle.has_pq()),
+            "Expected a Bonsai v7 transaction on the NU8 branch"
+        );
+        let mut client = self.connection.connect(network, wallet_dir).await?;
+        let info = client
+            .get_lightd_info(service::Empty {})
+            .await?
+            .into_inner();
+        ensure!(
+            info.chain_name == network.name(),
+            "The server reports a different network"
+        );
+        let next_height = BlockHeight::try_from(
+            info.block_height
+                .checked_add(1)
+                .context("Invalid server block height")?,
+        )?;
+        ensure!(
+            info.consensus_branch_id
+                .eq_ignore_ascii_case(&format!("{:08x}", u32::from(BranchId::Nu8)))
+                && network.is_nu_active(NetworkUpgrade::Nu8, next_height),
+            "The server does not report the NU8 branch"
+        );
+        ensure!(
+            tx.expiry_height() >= next_height,
+            "The transaction has expired"
+        );
+        let mut data = Vec::new();
+        tx.write(&mut data)?;
+        let response = client
+            .send_transaction(service::RawTransaction { data, height: 0 })
+            .await?
+            .into_inner();
+        ensure!(
+            response.error_code == 0,
+            "Broadcast failed ({}): {}",
+            response.error_code,
+            response.error_message
+        );
+        println!("{}", tx.txid());
+        Ok(())
+    }
+}
+
+fn read_transaction(path: &Path) -> anyhow::Result<Transaction> {
+    let data = fs::read(path).with_context(|| format!("Reading {}", path.display()))?;
+    let mut reader = Cursor::new(&data);
+    let tx = Transaction::read(&mut reader, BranchId::Nu8)?;
+    ensure!(
+        reader.position() == data.len() as u64,
+        "Unexpected bytes after the transaction"
+    );
+    Ok(tx)
+}
+
+fn ensure_test_network(network: Network) -> anyhow::Result<()> {
+    ensure!(
+        network.network_type() != NetworkType::Main,
+        "The experimental Bonsai commands require Testnet or regtest"
+    );
+    Ok(())
+}

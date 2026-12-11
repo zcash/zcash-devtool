@@ -238,7 +238,9 @@ impl Block {
         )
     }
 
-    fn build_auth_data_root(&self) -> [u8; 32] {
+    fn build_auth_data_root(
+        &self,
+    ) -> Result<[u8; 32], zcash_primitives::transaction::zip248::V7DigestError> {
         fn next_pow2(x: u64) -> u64 {
             // Fails if `x` is greater than `1u64 << 63`, but this can't occur because a
             // block can't feasibly contain that many transactions.
@@ -252,7 +254,7 @@ impl Block {
 
         // Add the leaves to the tree. v1-v4 transactions will append empty leaves.
         for tx in &self.txs {
-            tree.push(<[u8; 32]>::try_from(tx.auth_commitment().as_bytes()).unwrap());
+            tree.push(<[u8; 32]>::try_from(tx.auth_commitment(&())?.as_bytes()).unwrap());
         }
         // Append empty leaves until we get a perfect tree.
         tree.resize(perfect_size, [0; 32]);
@@ -283,7 +285,7 @@ impl Block {
         }
 
         assert_eq!(tree.len(), expected_size);
-        tree.last().copied().unwrap_or([0; 32])
+        Ok(tree.last().copied().unwrap_or([0; 32]))
     }
 }
 
@@ -403,7 +405,13 @@ pub(crate) fn inspect(block: &Block, context: Option<Context>) {
         }
 
         if let Some(chain_history_root) = context.and_then(|c| c.chainhistoryroot) {
-            let auth_data_root = block.build_auth_data_root();
+            let auth_data_root = match block.build_auth_data_root() {
+                Ok(root) => root,
+                Err(error) => {
+                    eprintln!("Could not check header.blockcommitments: {error}");
+                    return;
+                }
+            };
             let block_commitments_hash =
                 derive_block_commitments_hash(chain_history_root.0, auth_data_root);
 

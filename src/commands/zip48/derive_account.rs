@@ -1,7 +1,7 @@
 use anyhow::anyhow;
 use clap::Args;
 use secrecy::ExposeSecret;
-use transparent::zip48;
+use zcash_keys::keys::transparent::zip48;
 
 use crate::config::WalletConfig;
 

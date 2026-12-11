@@ -2,7 +2,7 @@
 name = "zcash-devtool"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.91"
 license = "MIT OR Apache-2.0"
 publish = false
 
@@ -34,23 +34,23 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = "1"
 
 # Zcash
-orchard = { version = "0.16", default-features = false }
-pczt = { version = "0.10", features = ["io-finalizer", "orchard", "prover", "signer", "spend-finalizer", "transparent", "tx-extractor"] }
-sapling = { package = "sapling-crypto", version = "0.9" }
-transparent = { package = "zcash_transparent", version = "0.11", features = ["test-dependencies", "transparent-inputs"] }
-zcash_address = "0.14"
+orchard = { version = "=0.17.0-pre.0", default-features = false }
+pczt = { version = "0.10", features = ["io-finalizer", "orchard", "prover", "signer", "spend-finalizer", "transparent", "tx-extractor", "zip-48"] }
+sapling = { package = "sapling-crypto", version = "=0.10.0-pre.0" }
+transparent = { package = "zcash_transparent", version = "=0.13.0-pre.0", features = ["test-dependencies", "transparent-inputs"] }
+zcash_address = "=0.15.0-pre.0"
 zcash_client_backend = { version = "0.25", features = ["lightwalletd-tonic-tls-webpki-roots", "orchard", "pczt", "tor", "unstable"] }
 # `transparent-inputs` is enabled unconditionally: `zcash_client_backend`'s `pczt`
 # feature (always on here) already forces `zcash_client_backend/transparent-inputs`,
 # so `zcash_client_sqlite` must match or its `WalletRead`/`WalletWrite` impls fail to
 # cover the trait's transparent methods.
 zcash_client_sqlite = { version = "0.23", features = ["transparent-inputs", "unstable", "orchard", "serde", "test-dependencies"] }
-zcash_keys = { version = "0.17", features = ["orchard", "sapling", "unstable", "unstable-frost"] }
+zcash_keys = { version = "=0.18.0-pre.0", features = ["orchard", "sapling", "unstable", "unstable-frost", "pq-transparent"] }
 zcash_pool_migration = { version = "0.2", features = ["wallet"] }
-zcash_primitives = "0.31"
-zcash_proofs = { version = "0.31", features = ["bundled-prover"] }
-zcash_protocol = { version = "0.11", features = ["local-consensus"] }
-zcash_script = "0.6"
+zcash_primitives = "=0.32.0-pre.0"
+zcash_proofs = { version = "=0.32.0-pre.0", features = ["bundled-prover"] }
+zcash_protocol = { version = "=0.12.0-pre.1", features = ["local-consensus"] }
+zcash_script = "=0.7.0-pre.0"
 zip32 = "0.3"
 zip321 = "0.10"
 
@@ -84,7 +84,7 @@ serde_json = "1"
 sha2 = "0.10"
 sha3 = "0.10"
 uint = "0.10"
-zcash_encoding = "0.5"
+zcash_encoding = "=0.6.0-pre.0"
 zcash_note_encryption = "0.5.1"
 
 # PCZT QR codes
@@ -126,16 +126,16 @@ tui = [
 ## Pinned to a revision so that a checkout builds against what was tested.
 ## Remove this once these crates are next published.
 [patch.crates-io]
-equihash = { git = "https://github.com/zcash/librustzcash.git", rev = "e5915cc157198d5eaa22a71222129a1eca3645bf" }
-pczt = { git = "https://github.com/zcash/librustzcash.git", rev = "e5915cc157198d5eaa22a71222129a1eca3645bf" }
-zcash_address = { git = "https://github.com/zcash/librustzcash.git", rev = "e5915cc157198d5eaa22a71222129a1eca3645bf" }
-zcash_client_backend = { git = "https://github.com/zcash/librustzcash.git", rev = "e5915cc157198d5eaa22a71222129a1eca3645bf" }
-zcash_client_sqlite = { git = "https://github.com/zcash/librustzcash.git", rev = "e5915cc157198d5eaa22a71222129a1eca3645bf" }
-zcash_encoding = { git = "https://github.com/zcash/librustzcash.git", rev = "e5915cc157198d5eaa22a71222129a1eca3645bf" }
-zcash_keys = { git = "https://github.com/zcash/librustzcash.git", rev = "e5915cc157198d5eaa22a71222129a1eca3645bf" }
-zcash_pool_migration = { git = "https://github.com/zcash/librustzcash.git", rev = "e5915cc157198d5eaa22a71222129a1eca3645bf" }
-zcash_primitives = { git = "https://github.com/zcash/librustzcash.git", rev = "e5915cc157198d5eaa22a71222129a1eca3645bf" }
-zcash_proofs = { git = "https://github.com/zcash/librustzcash.git", rev = "e5915cc157198d5eaa22a71222129a1eca3645bf" }
-zcash_protocol = { git = "https://github.com/zcash/librustzcash.git", rev = "e5915cc157198d5eaa22a71222129a1eca3645bf" }
-zcash_transparent = { git = "https://github.com/zcash/librustzcash.git", rev = "e5915cc157198d5eaa22a71222129a1eca3645bf" }
-zip321 = { git = "https://github.com/zcash/librustzcash.git", rev = "e5915cc157198d5eaa22a71222129a1eca3645bf" }
+equihash = { git = "https://github.com/zcash/librustzcash.git", rev = "5cb957bc6fef32b598d94a0736d990c6788935c6" }
+pczt = { git = "https://github.com/zcash/librustzcash.git", rev = "5cb957bc6fef32b598d94a0736d990c6788935c6" }
+zcash_address = { git = "https://github.com/zcash/librustzcash.git", rev = "5cb957bc6fef32b598d94a0736d990c6788935c6" }
+zcash_client_backend = { git = "https://github.com/zcash/librustzcash.git", rev = "5cb957bc6fef32b598d94a0736d990c6788935c6" }
+zcash_client_sqlite = { git = "https://github.com/zcash/librustzcash.git", rev = "5cb957bc6fef32b598d94a0736d990c6788935c6" }
+zcash_encoding = { git = "https://github.com/zcash/librustzcash.git", rev = "5cb957bc6fef32b598d94a0736d990c6788935c6" }
+zcash_keys = { git = "https://github.com/zcash/librustzcash.git", rev = "5cb957bc6fef32b598d94a0736d990c6788935c6" }
+zcash_pool_migration = { git = "https://github.com/zcash/librustzcash.git", rev = "5cb957bc6fef32b598d94a0736d990c6788935c6" }
+zcash_primitives = { git = "https://github.com/zcash/librustzcash.git", rev = "5cb957bc6fef32b598d94a0736d990c6788935c6" }
+zcash_proofs = { git = "https://github.com/zcash/librustzcash.git", rev = "5cb957bc6fef32b598d94a0736d990c6788935c6" }
+zcash_protocol = { git = "https://github.com/zcash/librustzcash.git", rev = "5cb957bc6fef32b598d94a0736d990c6788935c6" }
+zcash_transparent = { git = "https://github.com/zcash/librustzcash.git", rev = "5cb957bc6fef32b598d94a0736d990c6788935c6" }
+zip321 = { git = "https://github.com/zcash/librustzcash.git", rev = "5cb957bc6fef32b598d94a0736d990c6788935c6" }

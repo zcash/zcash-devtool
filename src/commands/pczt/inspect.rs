@@ -357,6 +357,7 @@ impl Command {
         print_orchard_style_actions("Orchard", &orchard_actions);
         print_orchard_style_actions("Ironwood", &ironwood_actions);
 
+        let signing_context = pczt.transparent_signing_context();
         match pczt.into_effects() {
             Err(e) => println!(
                 "Not enough information to build the transaction's effects: {:?}",
@@ -365,7 +366,7 @@ impl Command {
             Ok(tx_data) => {
                 println!();
 
-                let txid_parts = tx_data.digest(TxIdDigester);
+                let txid_parts = tx_data.digest(TxIdDigester, &())?;
 
                 match to_txid(
                     tx_data.version(),
@@ -378,14 +379,17 @@ impl Command {
                 println!("Version: {:?}", tx_data.version());
 
                 // The signature hashes are shown for a version 5 or later transaction.
-                if let Ok(sighash_data) = PrecomputedSighashData::new_zip244(tx_data) {
+                if let Ok(context) = signing_context
+                    && let Ok(sighash_data) =
+                        PrecomputedSighashData::new_zip244_with_context(tx_data, &(), &context)
+                {
                     let tx_data = sighash_data.tx();
                     if tx_data.sapling_bundle().is_some()
                         || tx_data.orchard_bundle().is_some()
                         || tx_data.ironwood_bundle().is_some()
                     {
                         let shielded_sighash =
-                            sighash_data.signature_hash(&SignableInput::Shielded);
+                            sighash_data.signature_hash(&SignableInput::Shielded)?;
                         println!(
                             "Sighash for shielded components: {}",
                             hex::encode(shielded_sighash.as_ref())
@@ -397,17 +401,18 @@ impl Command {
                         for (index, (hash_type, redeem_script, script_pubkey, value, _, _)) in
                             transparent_inputs.into_iter().enumerate()
                         {
-                            let sighash = sighash_data.signature_hash(&SignableInput::Transparent(
-                                transparent::sighash::SignableInput::from_parts(
-                                    transparent_bundle,
-                                    hash_type,
-                                    index,
-                                    &redeem_script.as_ref().unwrap_or(&script_pubkey).into(), // for p2pkh, always the same as script_pubkey
-                                    &script_pubkey.into(),
-                                    value,
-                                )
-                                .expect("input index is within bundle bounds"),
-                            ));
+                            let sighash =
+                                sighash_data.signature_hash(&SignableInput::Transparent(
+                                    transparent::sighash::SignableInput::from_parts(
+                                        transparent_bundle,
+                                        hash_type,
+                                        index,
+                                        &redeem_script.as_ref().unwrap_or(&script_pubkey).into(), // for p2pkh, always the same as script_pubkey
+                                        &script_pubkey.into(),
+                                        value,
+                                    )
+                                    .expect("input index is within bundle bounds"),
+                                ))?;
 
                             println!("- {index}: {}", hex::encode(sighash.as_ref()));
                         }

@@ -139,7 +139,7 @@ impl Command {
 
                 if let Some(bundle) = tx.transparent_bundle() {
                     bundle
-                        .vout
+                        .vout()
                         .get(usize::try_from(input.out_index)?)
                         .cloned()
                         .ok_or_else(|| anyhow!("Coin is invalid"))
@@ -420,9 +420,17 @@ fn change_receivers(change_address: &Address) -> ChangeReceivers {
         Address::Unified(ua) => (
             ua.sapling().is_some(),
             ua.orchard().is_some(),
-            ua.transparent().map(|addr| match addr {
-                TransparentAddress::PublicKeyHash(_) => TransparentChangeKind::P2pkh,
-                TransparentAddress::ScriptHash(_) => TransparentChangeKind::P2sh,
+            ua.transparent().and_then(|receiver| {
+                use zcash_keys::address::TransparentReceiver;
+                match receiver {
+                    TransparentReceiver::Legacy(TransparentAddress::PublicKeyHash(_)) => {
+                        Some(TransparentChangeKind::P2pkh)
+                    }
+                    TransparentReceiver::Legacy(TransparentAddress::ScriptHash(_)) => {
+                        Some(TransparentChangeKind::P2sh)
+                    }
+                    TransparentReceiver::PqP2sh(_) => None,
+                }
             }),
         ),
     };

@@ -89,6 +89,7 @@ const DEFAULT_REGTEST: ActivationHeights = ActivationHeights {
     nu6_2: Some(HeightSetting::At(2)),
     nu6_3: Some(HeightSetting::At(2)),
     nu7: Some(HeightSetting::At(2)),
+    nu8: Some(HeightSetting::Never),
 };
 
 /// One entry in the activation-heights schema: activate at a block height, or
@@ -154,6 +155,7 @@ pub(crate) struct ActivationHeights {
     pub(crate) nu6_2: Option<HeightSetting>,
     pub(crate) nu6_3: Option<HeightSetting>,
     pub(crate) nu7: Option<HeightSetting>,
+    pub(crate) nu8: Option<HeightSetting>,
 }
 
 #[cfg(feature = "regtest_support")]
@@ -179,6 +181,7 @@ impl ActivationHeights {
             nu6_2: h(self.nu6_2),
             nu6_3: h(self.nu6_3),
             nu7: h(self.nu7),
+            nu8: h(self.nu8),
         }
     }
 
@@ -198,6 +201,7 @@ impl ActivationHeights {
             ("nu6_2", self.nu6_2),
             ("nu6_3", self.nu6_3),
             ("nu7", self.nu7),
+            ("nu8", self.nu8),
         ]
         .iter()
         .filter(|(_, setting)| setting.is_none())
@@ -326,6 +330,7 @@ nu5 = 2
 nu6 = 2
 nu6_1 = 2
 nu6_2 = \"never\"
+nu8 = 10
 ";
         let heights: ActivationHeights = toml::from_str(toml).unwrap();
         let net = Network::Regtest(heights);
@@ -340,6 +345,10 @@ nu6_2 = \"never\"
         );
         assert_eq!(net.activation_height(NetworkUpgrade::Nu6_2), None);
         assert_eq!(net.activation_height(NetworkUpgrade::Nu6_3), None);
+        assert_eq!(
+            net.activation_height(NetworkUpgrade::Nu8),
+            Some(BlockHeight::from_u32(10))
+        );
     }
 
     #[test]

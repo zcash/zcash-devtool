@@ -95,6 +95,12 @@ pub(crate) fn inspect_uivk(uivk: unified::Uivk, network: NetworkType) {
                 eprintln!("   - Transparent P2SH multisig");
                 eprintln!("     - Payload: {}", hex::encode(data));
             }
+            unified::Ivk::PqP2sh(receivers) => {
+                eprintln!(
+                    "   - Post-quantum P2SH receivers ({})",
+                    receivers.receivers().count()
+                );
+            }
             unified::Ivk::Unknown { typecode, data } => {
                 eprintln!("   - Unknown");
                 eprintln!("     - Typecode: {typecode}");
@@ -141,6 +147,7 @@ pub(crate) fn inspect_sapling_extfvk(data: Vec<u8>, network: NetworkType) {
                         nu6_2: None,
                         nu6_3: None,
                         nu7: None,
+                        nu8: None,
                     }),
                 };
                 match encoded_ufvk {
@@ -166,6 +173,7 @@ pub(crate) fn inspect_sapling_extfvk(data: Vec<u8>, network: NetworkType) {
                         nu6_2: None,
                         nu6_3: None,
                         nu7: None,
+                        nu8: None,
                     }),
                 };
                 eprintln!("  - Default address: {encoded_ua}");

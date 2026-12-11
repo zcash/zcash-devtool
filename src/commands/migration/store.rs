@@ -66,6 +66,7 @@ impl From<Option<MigrationState>> for InMemoryStore {
 
 impl PoolMigrationRead for InMemoryStore {
     type Error = ScratchStoreError;
+    type Crossing = zcash_pool_migration::pools::crossing::OrchardToIronwood;
 
     fn get_migration(&self) -> Result<Option<MigrationState>, Self::Error> {
         Ok(self.state.clone())

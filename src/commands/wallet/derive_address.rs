@@ -52,7 +52,7 @@ impl Command {
             .map_err(|e| anyhow!("failed to derive default address: {e}"))?;
 
         println!("Unified Address: {}", ua.encode(&params));
-        if let Some(taddr) = ua.transparent() {
+        if let Some(zcash_keys::address::TransparentReceiver::Legacy(taddr)) = ua.transparent() {
             println!("Transparent Address: {}", taddr.encode(&params));
         }
 

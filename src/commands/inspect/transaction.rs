@@ -36,14 +36,15 @@ use super::{
 };
 
 pub fn is_coinbase(tx: &Transaction) -> bool {
-    tx.transparent_bundle()
-        .map(|b| b.is_coinbase())
-        .unwrap_or(false)
+    zcash_primitives::transaction::coinbase::is_coinbase(tx)
 }
 
 pub fn extract_height_from_coinbase(tx: &Transaction) -> Option<BlockHeight> {
+    if let Some(coinbase) = tx.coinbase_bundle() {
+        return Some(coinbase.block_height());
+    }
     tx.transparent_bundle()
-        .and_then(|bundle| bundle.vin.first())
+        .and_then(|bundle| bundle.vin().first())
         .and_then(|input| script::Sig::parse(&input.script_sig().0).ok())
         .as_ref()
         .and_then(|script_sig| script_sig.0.first())
@@ -75,26 +76,23 @@ fn render_memo(memo_bytes: MemoBytes) -> String {
 
 #[derive(Clone, Debug)]
 pub(crate) struct TransparentAuth {
-    all_prev_outputs: Vec<transparent::TxOut>,
+    all_prev_outputs: Vec<(transparent::OutPoint, transparent::TxOut<Zatoshis>)>,
 }
 
 impl transparent::Authorization for TransparentAuth {
     type ScriptSig = Script;
 }
 
-impl TransparentAuthorizingContext for TransparentAuth {
-    fn input_amounts(&self) -> Vec<Zatoshis> {
+impl TransparentAuthorizingContext<Zatoshis> for TransparentAuth {
+    fn spent_outputs<'a>(
+        &'a self,
+    ) -> impl ExactSizeIterator<Item = (&'a transparent::OutPoint, &'a transparent::TxOut<Zatoshis>)>
+    where
+        Zatoshis: 'a,
+    {
         self.all_prev_outputs
             .iter()
-            .map(|prevout| prevout.value())
-            .collect()
-    }
-
-    fn input_scriptpubkeys(&self) -> Vec<Script> {
-        self.all_prev_outputs
-            .iter()
-            .map(|prevout| prevout.script_pubkey().clone())
-            .collect()
+            .map(|(outpoint, coin)| (outpoint, coin))
     }
 }
 
@@ -138,7 +136,7 @@ pub(crate) fn inspect(
     match tx.version() {
         // TODO: If pre-v5 and no branch ID provided in context, disable signature checks.
         TxVersion::Sprout(_) | TxVersion::V3 | TxVersion::V4 => (),
-        TxVersion::V5 | TxVersion::V6 => {
+        TxVersion::V5 | TxVersion::V6 | TxVersion::V7 => {
             eprintln!(" - Consensus branch ID: {:?}", tx.consensus_branch_id());
         }
     }
@@ -152,7 +150,7 @@ pub(crate) fn inspect(
     };
 
     let transparent_coins = match (
-        tx.transparent_bundle().is_some_and(|b| !b.vin.is_empty()),
+        tx.transparent_bundle().is_some_and(|b| !b.vin().is_empty()),
         context.as_ref().and_then(|ctx| ctx.transparent_coins()),
     ) {
         (true, coins) => coins,
@@ -165,10 +163,19 @@ pub(crate) fn inspect(
         (false, None) => Some(vec![]),
     };
 
-    let sighash_data = transparent_coins.as_ref().map(|coins| {
+    let sighash_data = transparent_coins.as_ref().and_then(|coins| {
+        if tx.version() == TxVersion::V7 {
+            return None;
+        }
         let f_transparent = MapTransparent {
             auth: TransparentAuth {
-                all_prev_outputs: coins.clone(),
+                all_prev_outputs: tx
+                    .transparent_bundle()
+                    .into_iter()
+                    .flat_map(|bundle| bundle.vin())
+                    .zip(coins.iter())
+                    .map(|(input, coin)| (input.prevout().clone(), coin.clone()))
+                    .collect(),
             },
         };
 
@@ -179,12 +186,18 @@ pub(crate) fn inspect(
 
         let tx: TransactionData<PrecomputedAuth> =
             tx.into_data().map_authorization(f_transparent, (), ());
-        PrecomputedSighashData::new(tx)
+        match PrecomputedSighashData::new(tx, &()) {
+            Ok(data) => Some(data),
+            Err(error) => {
+                eprintln!("  ⚠️  Could not compute signature hashes: {error}");
+                None
+            }
+        }
     });
 
     let common_sighash = sighash_data
         .as_ref()
-        .map(|sighash_data| sighash_data.signature_hash(&SignableInput::Shielded));
+        .and_then(|sighash_data| sighash_data.signature_hash(&SignableInput::Shielded).ok());
     if let Some(sighash) = &common_sighash
         && (tx.sprout_bundle().is_some()
             || tx.sapling_bundle().is_some()
@@ -196,17 +209,50 @@ pub(crate) fn inspect(
         );
     }
 
+    if let Some(fee) = tx.fee_amount() {
+        eprintln!(" - Explicit fee: {}", render_value(fee.into_u64()));
+    }
+    if tx.zip233_amount() > Zatoshis::ZERO {
+        eprintln!(
+            " - ZIP 233 removal: {}",
+            render_value(tx.zip233_amount().into_u64())
+        );
+    }
     if let Some(bundle) = tx.transparent_bundle() {
-        assert!(!(bundle.vin.is_empty() && bundle.vout.is_empty()));
-        if !(bundle.vin.is_empty() || is_coinbase) {
-            eprintln!(" - {} transparent input(s)", bundle.vin.len());
-            if let Some(coins) = &transparent_coins {
-                if bundle.vin.len() != coins.len() {
+        if bundle.has_pq() {
+            eprintln!(
+                " - {} post-quantum transparent input(s)",
+                bundle.pq_inputs().len()
+            );
+            for input in bundle.pq_inputs() {
+                eprintln!(
+                    "   - prevout: txid {}, index {}",
+                    TxId::from_bytes(*input.prevout().hash()),
+                    input.prevout().n()
+                );
+            }
+            eprintln!(
+                " - {} post-quantum transparent output(s)",
+                bundle.pq_outputs().len()
+            );
+            for (index, output) in bundle.pq_outputs().iter().enumerate() {
+                eprintln!(
+                    "   - output {}: {} zatoshis, scheme {}, commitment {}",
+                    bundle.vout().len() + index,
+                    output.value().into_u64(),
+                    output.scheme().to_byte(),
+                    hex::encode(output.commitment().as_bytes())
+                );
+            }
+        }
+        if !(bundle.vin().is_empty() || is_coinbase) {
+            eprintln!(" - {} transparent input(s)", bundle.vin().len());
+            if let (Some(coins), Some(sighash_data)) = (&transparent_coins, &sighash_data) {
+                if bundle.vin().len() != coins.len() {
                     eprintln!("  ⚠️  \"transparentcoins\" has length {}", coins.len());
                 }
 
-                let sighash_data = sighash_data.as_ref().unwrap();
-                for (i, (txin, coin)) in bundle.vin.iter().zip(coins).enumerate() {
+                for (i, (txin, coin)) in bundle.vin().iter().zip(coins).enumerate() {
                     eprintln!(
                         "   - prevout: txid {}, index {}",
                         TxId::from_bytes(*txin.prevout().hash()),
@@ -274,6 +320,15 @@ pub(crate) fn inspect(
                                             )
                                             .expect("input index is within bundle bounds"),
                                         ));
+                                    let sighash = match sighash {
+                                        Ok(sighash) => sighash,
+                                        Err(error) => {
+                                            eprintln!(
+                                                "    ⚠️  Could not compute input {i} signature hash: {error}"
+                                            );
+                                            continue;
+                                        }
+                                    };
                                     let msg = secp256k1::Message::from_digest(*sighash.as_ref());
 
                                     if let Err(e) = secp256k1::ecdsa::verify(&sig, msg, &pubkey) {
@@ -315,11 +370,15 @@ pub(crate) fn inspect(
                     }
                 }
             } else {
-                eprintln!(
-                    "  🔎 To check transparent inputs, add \"transparentcoins\" array to context."
-                );
+                if tx.version() == TxVersion::V7 {
+                    eprintln!("  🔎 Signature checks here support pre-v7 transactions.");
+                } else if transparent_coins.is_none() {
+                    eprintln!(
+                        "  🔎 To check transparent inputs, add \"transparentcoins\" array to context."
+                    );
+                }
                 eprintln!("     The following transparent inputs are required: ");
-                for txin in &bundle.vin {
+                for txin in bundle.vin() {
                     eprintln!(
                         "     - txid {}, index {}",
                         TxId::from_bytes(*txin.prevout().hash()),
@@ -328,9 +387,9 @@ pub(crate) fn inspect(
                 }
             }
         }
-        if !bundle.vout.is_empty() {
-            eprintln!(" - {} transparent output(s)", bundle.vout.len());
-            for txout in &bundle.vout {
+        if !bundle.vout().is_empty() {
+            eprintln!(" - {} transparent output(s)", bundle.vout().len());
+            for txout in bundle.vout() {
                 eprintln!(
                     "     - {}",
                     serde_json::to_string(&ZTxOut::from(txout.clone())).unwrap()

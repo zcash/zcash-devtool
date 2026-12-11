@@ -272,8 +272,8 @@ pub(crate) struct ZTxOut {
     script_pubkey: ZScript,
 }
 
-impl From<TxOut> for ZTxOut {
-    fn from(out: TxOut) -> Self {
+impl From<TxOut<Zatoshis>> for ZTxOut {
+    fn from(out: TxOut<Zatoshis>) -> Self {
         ZTxOut {
             value: ZOutputValue(out.value()),
             script_pubkey: ZScript(out.script_pubkey().clone()),
@@ -315,7 +315,7 @@ impl Context {
             .map(|accounts| accounts.iter().map(|id| id.0).collect())
     }
 
-    pub(crate) fn transparent_coins(&self) -> Option<Vec<transparent::TxOut>> {
+    pub(crate) fn transparent_coins(&self) -> Option<Vec<transparent::TxOut<Zatoshis>>> {
         self.transparentcoins.as_ref().map(|coins| {
             coins
                 .iter()

@@ -41,8 +41,9 @@ where
     W: WalletRead + InputSource,
 {
     type Error = anyhow::Error;
+    type Crossing = zcash_pool_migration::pools::crossing::OrchardToIronwood;
 
-    fn spendable_orchard_note_values(&self) -> Result<Vec<Zatoshis>, Self::Error> {
+    fn spendable_source_note_values(&self) -> Result<Vec<Zatoshis>, Self::Error> {
         let tip = self
             .wallet
             .chain_height()

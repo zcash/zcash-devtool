@@ -10,8 +10,9 @@ use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncWriteExt, stdin, stdout},
 };
-use transparent::{address::TransparentAddress, pczt::Bip32Derivation, zip48};
+use transparent::{address::TransparentAddress, pczt::Bip32Derivation};
 use zcash_keys::keys::UnifiedSpendingKey;
+use zcash_keys::keys::transparent::{extract_bip_44_fields, extract_zip_48_fields, zip48};
 use zcash_protocol::{
     PoolType,
     consensus::{self, NetworkConstants, Parameters},
@@ -81,7 +82,7 @@ impl Command {
                     bip32::ChildNumber(params.coin_type() | bip32::ChildNumber::HARDENED_FLAG);
 
                 if let Some((account, scope, address_index)) =
-                    derivation.extract_bip_44_fields(&seed_fp, expected_coin_type)
+                    extract_bip_44_fields(&derivation, &seed_fp, expected_coin_type)
                 {
                     let pubkey =
                         UnifiedSpendingKey::from_seed(&params, seed.expose_secret(), account)?
@@ -93,7 +94,7 @@ impl Command {
 
                     add_transparent(updater, pubkey, derivation)
                 } else if let Some((account, scope, address_index)) =
-                    derivation.extract_zip_48_fields(&seed_fp, expected_coin_type)
+                    extract_zip_48_fields(&derivation, &seed_fp, expected_coin_type)
                 {
                     let prefix = match params.network_type() {
                         consensus::NetworkType::Main => Prefix::XPUB,

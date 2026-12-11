@@ -2,8 +2,8 @@ use std::{fs, num::NonZeroU8, path::PathBuf};
 
 use anyhow::anyhow;
 use clap::Args;
-use transparent::{keys::NonHardenedChildIndex, zip48};
 use zcash_keys::encoding::AddressCodec;
+use zcash_keys::keys::transparent::{NonHardenedChildIndex, zip48};
 use zcash_script::script::Evaluable;
 
 use crate::config::WalletConfig;

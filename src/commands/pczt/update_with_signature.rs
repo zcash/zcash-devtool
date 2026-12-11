@@ -31,9 +31,12 @@ impl Command {
 
         let pczt = Pczt::parse(&buf).map_err(|e| anyhow!("Failed to read PCZT: {:?}", e))?;
 
+        let context = pczt
+            .transparent_signing_context()
+            .map_err(|error| anyhow!("{error:?}"))?;
         let tx_data = pczt.clone().into_effects().map_err(|e| anyhow!("{e:?}"))?;
-        let sighash_data =
-            PrecomputedSighashData::new_zip244(tx_data).map_err(|e| anyhow!("{e}"))?;
+        let sighash_data = PrecomputedSighashData::new_zip244_with_context(tx_data, &(), &context)
+            .map_err(|e| anyhow!("{e}"))?;
 
         let signer = low_level_signer::Signer::new(pczt);
 
@@ -93,14 +96,16 @@ fn add_transparent(
                         transparent::pczt::ParseError::InvalidSighashType,
                     ));
                 }
-                input.append_signature(
+                input.try_append_signature_with_sighash_policy(
                     index,
                     |input| {
-                        *sighash_data
+                        sighash_data
                             .signature_hash(&SignableInput::Transparent(input))
-                            .as_ref()
+                            .map(|digest| *digest.as_ref())
+                            .map_err(TempError::Sighash)
                     },
                     sig,
+                    transparent::sighash::SighashPolicy::ALL_ONLY,
                 )?;
             }
             Ok::<_, TempError>(())
@@ -119,6 +124,7 @@ fn add_transparent(
 enum TempError {
     Parser(transparent::pczt::ParseError),
     Signer(transparent::pczt::SignerError),
+    Sighash(zcash_primitives::transaction::sighash::SighashError),
 }
 
 impl From<transparent::pczt::ParseError> for TempError {

@@ -138,7 +138,7 @@ impl Command {
 
                 if let Some(bundle) = tx.transparent_bundle() {
                     bundle
-                        .vout
+                        .vout()
                         .get(usize::try_from(input.out_index)?)
                         .cloned()
                         .ok_or_else(|| anyhow!("Coin is invalid"))
@@ -147,13 +147,13 @@ impl Command {
                 }?
             };
 
-            value_in = (value_in + coin.value).ok_or_else(|| anyhow!("Balance overflow"))?;
+            value_in = (value_in + coin.value()).ok_or_else(|| anyhow!("Balance overflow"))?;
             let input = TransparentInputInfo::from_parts(utxo, coin, spend_info)
                 .map_err(|e| anyhow!("Invalid transparent input data: {}", e))?;
             transparent_inputs.push(input);
         }
 
-        let prepare_builder = |transparent_inputs: Vec<TransparentInputInfo>,
+        let prepare_builder = |transparent_inputs: Vec<TransparentInputInfo<Zatoshis>>,
                                recipient: Address,
                                value: Zatoshis,
                                memo: Option<MemoBytes>|
