@@ -102,6 +102,40 @@ python3 tests/bonsai_regtest.py --devtool target/debug/zcash-devtool \
   --zebrad /path/to/zebrad --lightwalletd /path/to/lightwalletd
 ```
 
+### Post-quantum threshold wallets on NU8 Testnet and regtest
+
+`wallet bonsai multisig` sets up a k-of-n threshold wallet of Bonsai keys, as the draft Revision 1 of ZIP 48 specifies it, and shows its `tu` addresses.
+
+**This version sets up the wallet and shows addresses only. It cannot spend.** Do not send funds to these addresses that you need back before spending is implemented.
+
+Terms: a *cosigner* is one of the n parties. The *coordinator* is the cosigner who collects the key batches and makes the policy. A *multisig account* is the account number in the key path below; it is not the devtool wallet account.
+
+Each cosigner uses a new multisig account for each threshold wallet. The wallet database records the multisig accounts, so no multisig account serves two threshold wallets. This holds only while the wallet database is kept: a restore from the seed alone loses the record. The key at index `i` of a multisig account is at `m_pq / 48' / coin_type' / account' / 133273' / 0' / (i', [01, 00])`, where 01 is the Bonsai scheme and 00 is the regular key mode. The address at index `i` requires k signatures from the cosigners' keys at `i`. The script type 133273 and the derivation are provisional.
+
+The example sets up a 2-of-3 threshold wallet of Alice, Bob and Carol. Alice is the coordinator.
+
+```sh
+# 1. Each cosigner issues a key batch and sends it to the coordinator. Here each batch has
+#    3 keys, so the threshold wallet has 3 addresses. This version cannot add keys later,
+#    and the cosigner with the fewest keys sets the number of addresses.
+zcash-devtool wallet -w "$wallet" bonsai multisig key-batch -i "$identity" --name Alice --count 3 --out alice.batch
+# 2. The coordinator makes the policy from all key batches and sends it to every cosigner.
+zcash-devtool wallet bonsai multisig create --name Treasury --required 2 \
+  alice.batch bob.batch carol.batch --out treasury.policy
+# 3. Each cosigner (the coordinator too) runs accept. It checks the cosigner's own keys and
+#    prints the policy ID. The cosigners compare the policy ID over a second channel. Each
+#    cosigner then sends its confirmation to every other cosigner.
+zcash-devtool wallet -w "$wallet" bonsai multisig accept -i "$identity" treasury.policy --out alice.confirm
+# 4. Each cosigner stores a backup copy of the policy file. Then, in its own wallet, it gives
+#    the policy and the confirmations of all three cosigners to show the address at an index.
+zcash-devtool wallet -w "$wallet" bonsai multisig address treasury.policy \
+  alice.confirm bob.confirm carol.confirm --index 0 --policy-backed-up
+# List the accepted policies and the addresses that this wallet showed.
+zcash-devtool wallet -w "$wallet" bonsai multisig list
+```
+
+The messages are files or text blocks (`--format text`, the default), so a chat or an email can carry them. A key batch holds the cosigner's seed fingerprint and account, as ZIP 48 requires. Every cosigner must keep the policy with the seed backup: the seed alone does not recover any address. Spending needs post-quantum threshold spends in PCZTs, which librustzcash does not support yet.
+
 ### Video tutorial of Zcash Devtool
 Kris Nuttycombe (@nuttycom) presented this tool during ZconVI. The session is available
 on Youtube [here](https://www.youtube.com/watch?v=5gvQF5oFT8E)

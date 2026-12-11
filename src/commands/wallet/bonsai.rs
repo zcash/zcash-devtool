@@ -44,6 +44,8 @@ use crate::{
     remote::ConnectionArgs,
 };
 
+mod multisig;
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
     /// Derive the Testnet or regtest Bonsai-only Unified Address at a ZIP 333 key index.
@@ -55,6 +57,10 @@ pub(crate) enum Command {
     Spend(Spend),
     /// Submit a raw Bonsai v7 transaction to a Testnet or regtest lightwallet server.
     Broadcast(Broadcast),
+    /// Set up a k-of-n post-quantum threshold wallet of Bonsai keys on Testnet or regtest, and
+    /// show its addresses (setup and addresses only: no spending yet).
+    #[command(subcommand)]
+    Multisig(multisig::Command),
 }
 
 #[derive(Debug, Args)]
@@ -171,6 +177,7 @@ impl Command {
             Self::Fund(command) => command.run(wallet_dir.as_ref()),
             Self::Spend(command) => command.run(wallet_dir.as_ref()),
             Self::Broadcast(command) => command.run(wallet_dir.as_ref()).await,
+            Self::Multisig(command) => command.run(wallet_dir).await,
         }
     }
 }
