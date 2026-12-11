@@ -86,6 +86,8 @@ zcash-devtool wallet -w "$wallet" bonsai broadcast --transaction bonsai-spend.bi
 
 `--previous-transaction` takes raw binary transaction bytes. Use the actual output index returned by your node. The index counts legacy outputs first, followed by the Bonsai outputs. `--transparent-index` is the BIP 44 external address index, independent of the transaction output index. `fund` and `spend` spend the entire selected output minus the calculated fee. Confirm the fee printed before broadcasting. Record the ZIP 333 key index so you can rederive the address and spend its output. Bonsai amounts and transactions are public.
 
+Bonsai funding exports a raw transaction outside the wallet database, so ordinary sends can still select the source coin. Wait for the funding transaction to be mined, then run `wallet sync` before making another payment from the same wallet.
+
 The same seed, network, account, and ZIP 333 key index derive the same receiver. Reusing a receiver publicly links its payments. This manual workflow leaves address issuance and reuse decisions to the operator. Record each issued index, use separate receivers for independent payments, and track distinct signing digests per key across copies and restores. Count alternatives signed for the same outpoint too. Regular Bonsai keys must stay within their lifetime limit of 2^21 signatures.
 
 Select Bonsai outputs by outpoint. Automatic discovery, balance reporting, and ordinary note selection depend on upstream Bonsai wallet support. This workflow requires an NU8 server for `broadcast`, and the key derivation is available only on Testnet and regtest.

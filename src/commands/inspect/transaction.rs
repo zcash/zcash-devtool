@@ -380,10 +380,12 @@ pub(crate) fn inspect(
                         "  🔎 To check transparent inputs, add \"transparentcoins\" array to context."
                     );
                 }
-                eprintln!("     The following transparent inputs are required: ");
+                if !is_v7 {
+                    eprintln!("     The following transparent inputs are required:");
+                }
                 for txin in bundle.vin() {
                     eprintln!(
-                        "     - txid {}, index {}",
+                        "   - prevout: txid {}, index {}",
                         TxId::from_bytes(*txin.prevout().hash()),
                         txin.prevout().n()
                     )
