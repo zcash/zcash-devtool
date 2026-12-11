@@ -144,6 +144,7 @@ fn main() -> Result<(), anyhow::Error> {
                 wallet_dir,
                 command,
             }) => match command {
+                commands::wallet::Command::Bonsai(command) => command.run(wallet_dir).await,
                 commands::wallet::Command::Init(command) => command.run(wallet_dir).await,
                 commands::wallet::Command::InitFvk(command) => command.run(wallet_dir).await,
                 commands::wallet::Command::RestoreMnemonic(command) => {

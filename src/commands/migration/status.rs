@@ -73,6 +73,7 @@ impl Command {
                 MigrationTxKind::Transfer { crossing } => format!("transfer crossing={crossing}"),
             };
             let state_str = match tx.state() {
+                MigrationTxState::Planned => "planned".to_string(),
                 MigrationTxState::AwaitingSignature => "awaiting_signature".to_string(),
                 MigrationTxState::Signed => "signed".to_string(),
                 MigrationTxState::Proved => "proved".to_string(),

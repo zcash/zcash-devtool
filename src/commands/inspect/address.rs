@@ -150,6 +150,13 @@ pub(crate) fn inspect(addr: ZcashAddress) {
                                     ZcashAddress::from_transparent_p2sh(addr.net, data)
                                 );
                             }
+                            unified::Receiver::PqP2sh(receiver) => {
+                                eprintln!(
+                                    "   - Post-quantum P2SH (scheme {}, commitment {})",
+                                    receiver.scheme().to_u8(),
+                                    hex::encode(receiver.commitment())
+                                );
+                            }
                             unified::Receiver::Unknown { typecode, data } => {
                                 eprintln!("   - Unknown");
                                 eprintln!("     - Typecode: {typecode}");

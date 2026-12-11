@@ -13,11 +13,10 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, stdin, stdout},
 };
 
-use ::transparent::{
-    keys::{NonHardenedChildIndex, TransparentKeyScope},
-    zip48,
-};
 use zcash_keys::keys::UnifiedSpendingKey;
+use zcash_keys::keys::transparent::{
+    NonHardenedChildIndex, TransparentKeyScope, extract_bip_44_fields, extract_zip_48_fields, zip48,
+};
 use zcash_protocol::{
     PoolType,
     consensus::{NetworkConstants, Parameters},
@@ -131,7 +130,7 @@ impl Command {
                 for (index, input) in bundle.inputs().iter().enumerate() {
                     for derivation in input.bip32_derivation().values() {
                         if let Some((account_index, scope, address_index)) =
-                            derivation.extract_bip_44_fields(&seed_fp, expected_coin_type)
+                            extract_bip_44_fields(derivation, &seed_fp, expected_coin_type)
                         {
                             keys.entry(account_index)
                                 .or_default()
@@ -141,7 +140,7 @@ impl Command {
                                     address_index,
                                 });
                         } else if let Some((account_index, scope, address_index)) =
-                            derivation.extract_zip_48_fields(&seed_fp, expected_coin_type)
+                            extract_zip_48_fields(derivation, &seed_fp, expected_coin_type)
                         {
                             keys.entry(account_index).or_default().push(
                                 KeyRef::TransparentMultisig {

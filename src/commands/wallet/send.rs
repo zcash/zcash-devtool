@@ -73,7 +73,7 @@ pub(crate) struct Command {
     #[arg(default_value_t = 10000000)]
     min_split_output_value: u64,
 
-    /// The transaction version to use (4 or 5). Defaults to the version selected
+    /// The transaction version to use (4, 5, 6 or 7). Defaults to the version selected
     /// by the wallet based on the consensus rules at the current chain height.
     #[arg(long)]
     #[arg(value_parser = crate::commands::wallet::send::parse_tx_version)]
@@ -149,8 +149,9 @@ pub(crate) fn parse_tx_version(s: &str) -> anyhow::Result<TxVersion> {
         4 => Ok(TxVersion::V4),
         5 => Ok(TxVersion::V5),
         6 => Ok(TxVersion::V6),
+        7 => Ok(TxVersion::V7),
         other => Err(anyhow!(
-            "Unsupported transaction version {}; expected 4, 5 or 6",
+            "Unsupported transaction version {}; expected 4, 5, 6 or 7",
             other
         )),
     }

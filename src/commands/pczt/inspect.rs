@@ -2,18 +2,21 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 use anyhow::anyhow;
 use clap::Args;
-use pczt::{Pczt, roles::verifier::Verifier};
+use pczt::{
+    Pczt,
+    roles::{signer::Signer, verifier::Verifier},
+};
 use secrecy::ExposeSecret;
 use tokio::{
     fs::File,
     io::{AsyncReadExt, stdin},
 };
 
-use ::transparent::sighash::SighashType;
+use ::transparent::sighash::{SighashPolicy, SighashType};
 use transparent::address::TransparentAddress;
 use zcash_keys::encoding::AddressCodec;
 use zcash_primitives::transaction::{
-    sighash::{PrecomputedSighashData, SignableInput},
+    TxVersion,
     txid::{TxIdDigester, to_txid},
 };
 use zcash_protocol::consensus::{NetworkConstants, Parameters};
@@ -357,67 +360,59 @@ impl Command {
         print_orchard_style_actions("Orchard", &orchard_actions);
         print_orchard_style_actions("Ironwood", &ironwood_actions);
 
-        match pczt.into_effects() {
-            Err(e) => println!(
-                "Not enough information to build the transaction's effects: {:?}",
-                e
-            ),
-            Ok(tx_data) => {
-                println!();
+        print_transaction_digests(pczt, transparent_inputs.len())
+    }
+}
 
-                let txid_parts = tx_data.digest(TxIdDigester);
+fn print_transaction_digests(pczt: Pczt, transparent_input_count: usize) -> anyhow::Result<()> {
+    let tx_data = match pczt.clone().into_effects() {
+        Ok(tx_data) => tx_data,
+        Err(error) => {
+            println!("Not enough information to build the transaction's effects: {error:?}");
+            return Ok(());
+        }
+    };
+    let version = tx_data.version();
+    let digests = tx_data.digest(TxIdDigester, &())?;
+    println!();
+    match to_txid(version, tx_data.consensus_branch_id(), &digests) {
+        Some(txid) => println!("TxID: {txid}"),
+        None => println!("TxID: not available for this transaction version"),
+    }
+    println!("Version: {version:?}");
 
-                match to_txid(
-                    tx_data.version(),
-                    tx_data.consensus_branch_id(),
-                    &txid_parts,
-                ) {
-                    Some(txid) => println!("TxID: {txid}"),
-                    None => println!("TxID: not available for this transaction version"),
-                }
-                println!("Version: {:?}", tx_data.version());
-
-                // The signature hashes are shown for a version 5 or later transaction.
-                if let Ok(sighash_data) = PrecomputedSighashData::new_zip244(tx_data) {
-                    let tx_data = sighash_data.tx();
-                    if tx_data.sapling_bundle().is_some()
-                        || tx_data.orchard_bundle().is_some()
-                        || tx_data.ironwood_bundle().is_some()
-                    {
-                        let shielded_sighash =
-                            sighash_data.signature_hash(&SignableInput::Shielded);
-                        println!(
-                            "Sighash for shielded components: {}",
-                            hex::encode(shielded_sighash.as_ref())
-                        );
-                    }
-
-                    if let Some(transparent_bundle) = tx_data.transparent_bundle() {
-                        println!("Sighashes for each transparent input:");
-                        for (index, (hash_type, redeem_script, script_pubkey, value, _, _)) in
-                            transparent_inputs.into_iter().enumerate()
-                        {
-                            let sighash = sighash_data.signature_hash(&SignableInput::Transparent(
-                                transparent::sighash::SignableInput::from_parts(
-                                    transparent_bundle,
-                                    hash_type,
-                                    index,
-                                    &redeem_script.as_ref().unwrap_or(&script_pubkey).into(), // for p2pkh, always the same as script_pubkey
-                                    &script_pubkey.into(),
-                                    value,
-                                )
-                                .expect("input index is within bundle bounds"),
-                            ));
-
-                            println!("- {index}: {}", hex::encode(sighash.as_ref()));
-                        }
-                    }
-                }
+    let has_shared_shielded_sighash = matches!(version, TxVersion::V5 | TxVersion::V6)
+        && (tx_data.sapling_bundle().is_some()
+            || tx_data.orchard_bundle().is_some()
+            || tx_data.ironwood_bundle().is_some());
+    if !has_shared_shielded_sighash && transparent_input_count == 0 {
+        return Ok(());
+    }
+    let signer = match Signer::new(pczt) {
+        // Inspection can display all supported legacy hash types. The signer still
+        // enforces SIGHASH_ALL for v7, and signature import keeps its stricter policy.
+        Ok(signer) => signer.with_transparent_sighash_policy(SighashPolicy::ANY),
+        Err(error) => {
+            println!("Could not compute signature hashes: {error:?}");
+            return Ok(());
+        }
+    };
+    if has_shared_shielded_sighash {
+        let sighash = signer
+            .shielded_sighash()
+            .map_err(|error| anyhow!("{error:?}"))?;
+        println!("Sighash for shielded components: {}", hex::encode(sighash));
+    }
+    if transparent_input_count != 0 {
+        println!("Sighashes for each transparent input:");
+        for index in 0..transparent_input_count {
+            match signer.transparent_sighash(index) {
+                Ok(sighash) => println!("- {index}: {}", hex::encode(sighash)),
+                Err(error) => println!("- {index}: unavailable ({error:?})"),
             }
         }
-
-        Ok(())
     }
+    Ok(())
 }
 
 /// A summary of one Orchard-shaped action: `(spend value, output user address, output

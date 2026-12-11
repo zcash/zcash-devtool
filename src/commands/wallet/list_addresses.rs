@@ -86,10 +86,18 @@ impl Command {
                     let addr = ua
                         .transparent()
                         .ok_or_else(|| anyhow!("Account address has no transparent receiver"))?;
-                    println!(
-                        "Receiver(transparent): {}",
-                        Address::from(*addr).encode(&params)
-                    );
+                    let receiver = match addr {
+                        zcash_keys::address::TransparentReceiver::Legacy(addr) => {
+                            Address::from(*addr).encode(&params)
+                        }
+                        zcash_keys::address::TransparentReceiver::PqP2sh(receiver) => {
+                            zcash_keys::address::UnifiedAddress::from_pq_p2sh_receiver(
+                                None, *receiver, None, None,
+                            )
+                            .encode(&params)
+                        }
+                    };
+                    println!("Receiver(transparent): {receiver}");
                 }
                 Receiver::Sapling => {
                     let addr = ua

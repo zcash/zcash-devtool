@@ -1,24 +1,21 @@
-use anyhow::anyhow;
+use anyhow::{Context, anyhow, ensure};
 use clap::Args;
-use pczt::{
-    Pczt,
-    roles::{low_level_signer, signer::EffectsOnly},
-};
+use pczt::{Pczt, roles::signer::Signer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, stdin, stdout};
-use zcash_primitives::transaction::sighash::{PrecomputedSighashData, SignableInput};
+use transparent::sighash::SighashType;
 use zcash_protocol::PoolType;
 
 // Options accepted for the `pczt update-with-signature` command
 #[derive(Debug, Args)]
 pub(crate) struct Command {
-    /// The pool that the signature is for.
+    /// The pool that the signature is for. External signature import supports `transparent`.
     #[arg(value_parser = parse_pool_type)]
     pool: PoolType,
 
-    /// The index of the transparent input or shielded spend that the signature is for.
+    /// The zero-based index of the transparent input.
     index: usize,
 
-    /// The hex-encoded signature.
+    /// The hex-encoded DER signature followed by the SIGHASH_ALL byte (01).
     signature: String,
 }
 
@@ -31,23 +28,11 @@ impl Command {
 
         let pczt = Pczt::parse(&buf).map_err(|e| anyhow!("Failed to read PCZT: {:?}", e))?;
 
-        let tx_data = pczt.clone().into_effects().map_err(|e| anyhow!("{e:?}"))?;
-        let sighash_data =
-            PrecomputedSighashData::new_zip244(tx_data).map_err(|e| anyhow!("{e}"))?;
-
-        let signer = low_level_signer::Signer::new(pczt);
-
-        let signer = match self.pool {
-            PoolType::Transparent => add_transparent(signer, &sighash_data, self.index, sig_bytes),
-            PoolType::SAPLING => Err(anyhow!("TODO: Maybe support this")),
-            PoolType::ORCHARD => Err(anyhow!("TODO: Maybe support this")),
-            // Ironwood spends are Orchard-shaped; signing support here is stubbed for
-            // both, pending shielded-signing support in general.
-            PoolType::IRONWOOD => Err(anyhow!("TODO: Maybe support this")),
-        }
-        .map_err(|e| anyhow!("{e:?}"))?;
-
-        let pczt = signer.finish();
+        ensure!(
+            self.pool == PoolType::Transparent,
+            "External signature import supports transparent inputs"
+        );
+        let pczt = add_transparent(pczt, self.index, &sig_bytes)?;
 
         let pczt_bytes = pczt
             .serialize()
@@ -69,66 +54,103 @@ fn parse_pool_type(s: &str) -> anyhow::Result<PoolType> {
     }
 }
 
-fn add_transparent(
-    signer: low_level_signer::Signer,
-    sighash_data: &PrecomputedSighashData<EffectsOnly>,
-    index: usize,
-    sig_bytes: Vec<u8>,
-) -> anyhow::Result<low_level_signer::Signer> {
-    // Signature has to have the SighashType appended to it.
-    let (sighash_type, sig_der) = sig_bytes
-        .split_last()
-        .ok_or_else(|| anyhow!("Invalid signature bytes"))?;
-    let sig = secp256k1::ecdsa::Signature::from_der(sig_der)
-        .map_err(|_| anyhow!("Invalid signature bytes"))?;
-
-    let mut found = false;
-
-    let signer = signer
-        .sign_transparent_with(|_, bundle, _| {
-            if let Some(input) = bundle.inputs_mut().get_mut(index) {
-                found = true;
-                if *sighash_type != input.sighash_type().encode() {
-                    return Err(TempError::Parser(
-                        transparent::pczt::ParseError::InvalidSighashType,
-                    ));
-                }
-                input.append_signature(
-                    index,
-                    |input| {
-                        *sighash_data
-                            .signature_hash(&SignableInput::Transparent(input))
-                            .as_ref()
-                    },
-                    sig,
-                )?;
-            }
-            Ok::<_, TempError>(())
-        })
-        .map_err(|e| anyhow!("{e:?}"))?;
-
-    if found {
-        Ok(signer)
-    } else {
-        Err(anyhow!("No inputs matched the given derivation path"))
-    }
+fn add_transparent(pczt: Pczt, index: usize, sig_bytes: &[u8]) -> anyhow::Result<Pczt> {
+    let (sighash_type, sig_der) = sig_bytes.split_last().context("Invalid signature bytes")?;
+    ensure!(
+        *sighash_type == SighashType::ALL.encode(),
+        "Expected a SIGHASH_ALL signature suffix"
+    );
+    let signature =
+        secp256k1::ecdsa::Signature::from_der(sig_der).context("Invalid DER signature")?;
+    // The signer's default policy also requires SIGHASH_ALL on the input itself.
+    let mut signer = Signer::new(pczt).map_err(|error| anyhow!("{error:?}"))?;
+    signer
+        .append_transparent_signature(index, signature)
+        .map_err(|error| anyhow!("{error:?}"))?;
+    Ok(signer.finish())
 }
 
-#[allow(unused)]
-#[derive(Debug)]
-enum TempError {
-    Parser(transparent::pczt::ParseError),
-    Signer(transparent::pczt::SignerError),
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pczt::roles::{
+        creator::Creator, io_finalizer::IoFinalizer, spend_finalizer::SpendFinalizer,
+        updater::Updater,
+    };
+    use rand::{rand_core::UnwrapErr, rngs::SysRng};
+    use transparent::{
+        address::TransparentAddress,
+        bundle::{OutPoint, TxOut},
+    };
+    use zcash_primitives::transaction::{
+        TxVersion,
+        builder::{BuildConfig, Builder, BundlePadding},
+        fees::zip317,
+    };
+    use zcash_protocol::{
+        consensus::{BlockHeight, TEST_NETWORK},
+        value::Zatoshis,
+    };
 
-impl From<transparent::pczt::ParseError> for TempError {
-    fn from(e: transparent::pczt::ParseError) -> Self {
-        Self::Parser(e)
-    }
-}
-
-impl From<transparent::pczt::SignerError> for TempError {
-    fn from(e: transparent::pczt::SignerError) -> Self {
-        Self::Signer(e)
+    #[test]
+    fn imports_and_finalizes_external_p2pkh_signatures_for_v5_v6_and_v7() {
+        let secret = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
+        let public_key = secret.public_key();
+        let address = TransparentAddress::from_pubkey(&public_key);
+        for version in [TxVersion::V5, TxVersion::V6, TxVersion::V7] {
+            let mut builder = Builder::new(
+                TEST_NETWORK,
+                BlockHeight::from_u32(4_726_000),
+                BuildConfig::Standard {
+                    sapling_anchor: None,
+                    orchard_anchor: None,
+                    ironwood_anchor: None,
+                    orchard_padding: BundlePadding::DEFAULT,
+                    ironwood_padding: BundlePadding::DEFAULT,
+                },
+            );
+            builder
+                .propose_version::<zip317::FeeError>(version)
+                .unwrap();
+            let input = TxOut::new(
+                Zatoshis::from_u64(100_000).unwrap(),
+                address.script().into(),
+            );
+            builder
+                .add_transparent_p2pkh_input(public_key, OutPoint::new([2; 32], 0), input)
+                .unwrap();
+            builder
+                .add_transparent_output(&address, Zatoshis::from_u64(98_000).unwrap())
+                .unwrap();
+            let parts = builder
+                .build_for_pczt(UnwrapErr(SysRng), &zip317::FeeRule::standard())
+                .unwrap()
+                .pczt_parts;
+            let pczt = Creator::build_from_parts(parts).unwrap();
+            let pczt = Updater::new(pczt)
+                .update_transparent_with(|mut updater| {
+                    updater.update_input_with(0, |mut input| {
+                        input.set_hash160_preimage(public_key.serialize().to_vec());
+                        Ok(())
+                    })
+                })
+                .unwrap()
+                .finish();
+            let pczt = IoFinalizer::new(pczt)
+                .finalize_io(UnwrapErr(SysRng))
+                .unwrap();
+            let digest = Signer::new(pczt.clone())
+                .unwrap()
+                .transparent_sighash(0)
+                .unwrap();
+            let signature =
+                secp256k1::ecdsa::sign(secp256k1::Message::from_digest(digest), &secret);
+            let mut encoded = signature.serialize_der().to_vec();
+            encoded.push(SighashType::NONE.encode());
+            assert!(add_transparent(pczt.clone(), 0, &encoded).is_err());
+            *encoded.last_mut().unwrap() = SighashType::ALL.encode();
+            let signed = add_transparent(pczt, 0, &encoded).unwrap();
+            SpendFinalizer::new(signed).finalize_spends().unwrap();
+        }
     }
 }

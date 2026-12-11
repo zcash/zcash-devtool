@@ -42,7 +42,7 @@ impl Coin {
     }
 
     /// Returns the coin itself, if provided.
-    pub(crate) fn coin(&self) -> anyhow::Result<Option<TxOut>> {
+    pub(crate) fn coin(&self) -> anyhow::Result<Option<TxOut<Zatoshis>>> {
         self.value
             .zip(self.script_pubkey.as_ref())
             .map(|(value, script_pubkey)| {
@@ -88,6 +88,7 @@ pub(crate) fn handle_recipient<C, T>(
             Receiver::Orchard(address) => on_orchard(address, ctx),
             Receiver::Sapling(payment_address) => on_sapling(payment_address, ctx),
             Receiver::Transparent(transparent_address) => on_transparent(transparent_address, ctx),
+            Receiver::PqP2sh(_) => Err(anyhow!("Manual PCZTs do not support post-quantum outputs")),
         },
         // Only supported inputs are transparent, so it's fine to send directly to
         // a TEX address.
@@ -99,7 +100,7 @@ pub(crate) fn handle_recipient<C, T>(
 
 pub(crate) fn add_inputs<P: consensus::Parameters, U: sapling::builder::ProverProgress>(
     builder: &mut Builder<P, U>,
-    transparent_inputs: Vec<TransparentInputInfo>,
+    transparent_inputs: Vec<TransparentInputInfo<Zatoshis>>,
 ) -> anyhow::Result<()> {
     for input in transparent_inputs.into_iter() {
         builder.add_transparent_input(input);

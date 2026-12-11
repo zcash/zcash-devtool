@@ -67,6 +67,41 @@ If you want to run with debug or trace logging:
 ```
 RUST_LOG=debug cargo run --release -- wallet -w <wallet_dir> <command>
 ```
+### Bonsai on NU8 Testnet and regtest
+
+Use `wallet bonsai` with a seed-derived wallet and the age identity used when creating or restoring it. The commands derive a Bonsai-only Unified Address, fund it from a wallet-owned legacy P2PKH output, and sweep a Bonsai output back to a legacy transparent address. NU8 activates at block 4,726,000 on public Testnet. For a new regtest wallet, set `nu8` in the file passed to `wallet init --activation-heights`. For an existing wallet, update `nu8` in the `[activation_heights]` table of its `keys.toml`. The node and wallet must use the same activation height.
+
+```sh
+zcash-devtool wallet -w "$wallet" bonsai address -i "$identity" --key-index 0
+zcash-devtool wallet -w "$wallet" bonsai fund -i "$identity" --key-index 0 \
+  --previous-transaction "$funding_tx" --output-index 0 --transparent-index 0 \
+  --target-height "$next_height" --output bonsai-fund.bin
+zcash-devtool wallet -w "$wallet" bonsai broadcast --transaction bonsai-fund.bin -s "$server"
+# After the funding output is confirmed, refresh next_height and spend it.
+zcash-devtool wallet -w "$wallet" bonsai spend -i "$identity" --key-index 0 \
+  --previous-transaction bonsai-fund.bin --output-index 0 --address "$transparent_address" \
+  --target-height "$next_height" --output bonsai-spend.bin
+zcash-devtool wallet -w "$wallet" bonsai broadcast --transaction bonsai-spend.bin -s "$server"
+```
+
+`--previous-transaction` takes raw binary transaction bytes. Use the actual output index returned by your node. The index counts legacy outputs first, followed by the Bonsai outputs. `--transparent-index` is the BIP 44 external address index, independent of the transaction output index. `fund` and `spend` spend the entire selected output minus the calculated fee. Confirm the fee printed before broadcasting. Record the ZIP 333 key index so you can rederive the address and spend its output. Bonsai amounts and transactions are public.
+
+Bonsai funding exports a raw transaction outside the wallet database, so ordinary sends can still select the source coin. Wait for the funding transaction to be mined, then run `wallet sync` before making another payment from the same wallet.
+
+The same seed, network, account, and ZIP 333 key index derive the same receiver. Reusing a receiver publicly links its payments. This manual workflow leaves address issuance and reuse decisions to the operator. Record each issued index, use separate receivers for independent payments, and track distinct signing digests per key across copies and restores. Count alternatives signed for the same outpoint too. Regular Bonsai keys must stay within their lifetime limit of 2^21 signatures.
+
+Select Bonsai outputs by outpoint. Automatic discovery, balance reporting, and ordinary note selection depend on upstream Bonsai wallet support. This workflow requires an NU8 server for `broadcast`, and the key derivation is available only on Testnet and regtest.
+
+#### Run the NU8 regtest round trip
+
+Use Zebra [v8.0.0-rc.0](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0-rc.0) and the [NU8 lightwalletd build at `8e77e25`](https://github.com/zcashlabs/lightwalletd/commit/8e77e2518aa668c4c0e65ca37405a267ea8bef69). The test starts both services on loopback with a fresh chain and wallet, mines a legacy P2PKH output, and builds, broadcasts, and mines both Bonsai transactions. It checks the exact outpoint spent, the fees, and the payment back to the wallet's transparent receiver.
+
+```sh
+cargo build --locked --features regtest_support
+python3 tests/bonsai_regtest.py --devtool target/debug/zcash-devtool \
+  --zebrad /path/to/zebrad --lightwalletd /path/to/lightwalletd
+```
+
 ### Video tutorial of Zcash Devtool
 Kris Nuttycombe (@nuttycom) presented this tool during ZconVI. The session is available
 on Youtube [here](https://www.youtube.com/watch?v=5gvQF5oFT8E)

@@ -1,6 +1,7 @@
 use clap::Subcommand;
 
 pub(crate) mod balance;
+pub(crate) mod bonsai;
 pub(crate) mod delete_account;
 pub(crate) mod derive_address;
 pub(crate) mod derive_path;
@@ -30,6 +31,10 @@ pub(crate) mod upgrade;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
+    /// Derive addresses and build explicit Bonsai transactions on Testnet or regtest.
+    #[command(subcommand)]
+    Bonsai(bonsai::Command),
+
     /// Initialise a new light wallet
     Init(init::Command),
 

@@ -100,7 +100,7 @@ fn print_transparent_inputs<P: Parameters, A>(
         let outpoint = input.outpoint();
         println!(
             "        - {}:{}  {}  -> {}",
-            outpoint.txid(),
+            zcash_protocol::TxId::from_bytes(*outpoint.hash()),
             outpoint.n(),
             format_zec(input.value(), net),
             input.recipient_address().encode(params),

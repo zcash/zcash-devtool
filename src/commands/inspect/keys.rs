@@ -4,14 +4,12 @@ use std::iter;
 use bech32::{Bech32, Hrp};
 use secrecy::Zeroize;
 
-use ::transparent::{
-    address::TransparentAddress,
-    keys::{AccountPrivKey, IncomingViewingKey},
-};
+use ::transparent::address::TransparentAddress;
 use zcash_address::{
     ToAddress, ZcashAddress,
     unified::{self, Encoding},
 };
+use zcash_keys::keys::transparent::{AccountPrivKey, IncomingViewingKey};
 use zcash_keys::{
     encoding::AddressCodec,
     keys::{UnifiedAddressRequest, UnifiedFullViewingKey},
@@ -228,6 +226,7 @@ pub(crate) fn inspect_sapling_extsk(data: Vec<u8>, network: NetworkType) {
                         nu6_2: None,
                         nu6_3: None,
                         nu7: None,
+                        nu8: None,
                     }),
                 };
                 match encoded_ufvk {
@@ -253,6 +252,7 @@ pub(crate) fn inspect_sapling_extsk(data: Vec<u8>, network: NetworkType) {
                         nu6_2: None,
                         nu6_3: None,
                         nu7: None,
+                        nu8: None,
                     }),
                 };
                 eprintln!("  - Default address: {encoded_ua}");
