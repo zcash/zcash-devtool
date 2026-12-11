@@ -90,6 +90,16 @@ The same seed, network, account, and ZIP 333 key index derive the same receiver.
 
 Select Bonsai outputs by outpoint. Automatic discovery, balance reporting, and ordinary note selection depend on upstream Bonsai wallet support. This workflow requires an NU8 server for `broadcast`, and the key derivation is available only on Testnet and regtest.
 
+#### Run the NU8 regtest round trip
+
+Use Zebra [v8.0.0-rc.0](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0-rc.0) and the [NU8 lightwalletd build at `8e77e25`](https://github.com/zcashlabs/lightwalletd/commit/8e77e2518aa668c4c0e65ca37405a267ea8bef69). The test starts both services on loopback with a fresh chain and wallet, mines a legacy P2PKH output, and builds, broadcasts, and mines both Bonsai transactions. It checks the exact outpoint spent, the fees, and the payment back to the wallet's transparent receiver.
+
+```sh
+cargo build --locked --features regtest_support
+python3 tests/bonsai_regtest.py --devtool target/debug/zcash-devtool \
+  --zebrad /path/to/zebrad --lightwalletd /path/to/lightwalletd
+```
+
 ### Video tutorial of Zcash Devtool
 Kris Nuttycombe (@nuttycom) presented this tool during ZconVI. The session is available
 on Youtube [here](https://www.youtube.com/watch?v=5gvQF5oFT8E)

@@ -242,9 +242,14 @@ impl Spend {
         let coin = previous
             .transparent_bundle()
             .and_then(|bundle| {
-                let index =
-                    (self.transfer.output_index as usize).checked_sub(bundle.vout().len())?;
-                bundle.pq_outputs().get(index)
+                bundle
+                    .pq_outputs()
+                    .iter()
+                    .enumerate()
+                    .find(|(index, _)| {
+                        bundle.pq_output_index(*index) == Some(self.transfer.output_index)
+                    })
+                    .map(|(_, coin)| coin)
             })
             .context("The selected output is not a post-quantum transparent output")?;
         ensure!(
@@ -278,10 +283,15 @@ impl Transfer {
         configure: impl Fn(&mut Builder<Network, ()>, Zatoshis) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         let target = BlockHeight::from_u32(self.target_height);
-        ensure!(
-            network.is_nu_active(NetworkUpgrade::Nu8, target),
-            "NU8 is not active at the requested target height"
-        );
+        if !network.is_nu_active(NetworkUpgrade::Nu8, target) {
+            #[cfg(feature = "regtest_support")]
+            if let Network::Regtest(_) = network {
+                anyhow::bail!(
+                    "NU8 is not active at the requested target height. Set the wallet's `nu8` activation height to match the regtest node and use a target height at or above it"
+                );
+            }
+            anyhow::bail!("NU8 is not active at the requested target height");
+        }
         let prepare = |value| -> anyhow::Result<_> {
             let mut builder = transparent_builder(network, target)?;
             configure(&mut builder, value)?;
@@ -440,6 +450,84 @@ mod tests {
     use super::*;
     use transparent::bundle::TxOut;
 
+    fn test_transfer(dir: &Path) -> Transfer {
+        Transfer {
+            key: KeyArgs {
+                account: None,
+                identity: String::new(),
+                key_index: 0,
+            },
+            previous_transaction: dir.join("fund.bin"),
+            output_index: 0,
+            target_height: 4_726_000,
+            output: dir.join("spend.bin"),
+        }
+    }
+
+    #[test]
+    fn requires_a_positive_payment_after_fees() {
+        let dir = tempfile::tempdir().unwrap();
+        let transfer = test_transfer(dir.path());
+        let signer = SeedPqSigner::new(SecretVec::new(vec![7; 32])).unwrap();
+        let mut signing_set = TransparentSigningSet::new();
+        let key = signing_set.add_key(secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap());
+        let address = TransparentAddress::from_pubkey(&key);
+        let configure =
+            |builder: &mut Builder<Network, ()>, input_value, output_value| -> anyhow::Result<()> {
+                builder.add_transparent_p2pkh_input(
+                    key,
+                    OutPoint::new([1; 32], 0),
+                    TxOut::new(input_value, address.script().into()),
+                )?;
+                builder.add_transparent_output(&address, output_value)?;
+                Ok(())
+            };
+        let value = |n| Zatoshis::from_u64(n).unwrap();
+        let mut builder =
+            transparent_builder(Network::Test, transfer.target_height.into()).unwrap();
+        configure(&mut builder, value(100_000), Zatoshis::ZERO).unwrap();
+        let fee = builder
+            .get_fee(&zip317::FeeRule::standard())
+            .unwrap()
+            .into_u64();
+        for (input, payment) in [(fee - 1, None), (fee, None), (fee + 1, Some(value(1)))] {
+            let result = transfer.build(
+                Network::Test,
+                value(input),
+                &signing_set,
+                &signer,
+                |builder, output_value| configure(builder, value(input), output_value),
+            );
+            if let Some(payment) = payment {
+                result.unwrap();
+                let tx = read_transaction(&transfer.output).unwrap();
+                assert_eq!(tx.transparent_bundle().unwrap().vout()[0].value(), payment);
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "The selected output cannot pay the fee and leave a positive payment"
+                );
+                assert!(!transfer.output.exists());
+            }
+        }
+    }
+
+    #[cfg(feature = "regtest_support")]
+    #[test]
+    fn inactive_regtest_names_the_nu8_activation_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = test_transfer(dir.path())
+            .build(
+                Network::default_regtest(),
+                Zatoshis::ZERO,
+                &TransparentSigningSet::new(),
+                &SeedPqSigner::new(SecretVec::new(vec![7; 32])).unwrap(),
+                |_, _| unreachable!("activation is checked before building the transaction"),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("Set the wallet's `nu8`"));
+    }
+
     #[test]
     fn broadcast_checks_the_next_block_and_accepts_disabled_expiry() {
         let mut info = service::LightdInfo {
@@ -461,17 +549,7 @@ mod tests {
     fn spends_the_bonsai_output_at_its_transaction_wide_index() {
         let dir = tempfile::tempdir().unwrap();
         let mut spend = Spend {
-            transfer: Transfer {
-                key: KeyArgs {
-                    account: None,
-                    identity: String::new(),
-                    key_index: 0,
-                },
-                previous_transaction: dir.path().join("fund.bin"),
-                output_index: 0,
-                target_height: 4_726_000,
-                output: dir.path().join("spend.bin"),
-            },
+            transfer: test_transfer(dir.path()),
             address: String::new(),
         };
         let seed = || SeedPqSigner::new(SecretVec::new(vec![7; 32])).unwrap();
@@ -537,6 +615,15 @@ mod tests {
         let outpoint = signed.transparent_bundle().unwrap().pq_inputs()[0].prevout();
         assert_eq!(outpoint.hash(), previous.txid().as_ref());
         assert_eq!(outpoint.n(), 1);
+
+        let mut with_trailing_byte = fs::read(&spend.transfer.output).unwrap();
+        with_trailing_byte.push(0);
+        let malformed = dir.path().join("trailing-byte.bin");
+        fs::write(&malformed, with_trailing_byte).unwrap();
+        assert_eq!(
+            read_transaction(&malformed).unwrap_err().to_string(),
+            "Unexpected bytes after the transaction"
+        );
 
         // Re-exporting to the same path preserves the first complete transaction.
         assert!(export_transaction(previous, &spend.transfer.output).is_err());
