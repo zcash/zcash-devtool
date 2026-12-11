@@ -8,14 +8,14 @@ use zcash_protocol::PoolType;
 // Options accepted for the `pczt update-with-signature` command
 #[derive(Debug, Args)]
 pub(crate) struct Command {
-    /// The pool that the signature is for.
+    /// The pool that the signature is for. External signature import supports `transparent`.
     #[arg(value_parser = parse_pool_type)]
     pool: PoolType,
 
-    /// The index of the transparent input or shielded spend that the signature is for.
+    /// The zero-based index of the transparent input.
     index: usize,
 
-    /// The hex-encoded signature.
+    /// The hex-encoded DER signature followed by the SIGHASH_ALL byte (01).
     signature: String,
 }
 
