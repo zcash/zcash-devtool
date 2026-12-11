@@ -44,6 +44,8 @@ use crate::{
     remote::ConnectionArgs,
 };
 
+mod multisig;
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
     /// Derive the Testnet or regtest Bonsai-only Unified Address at a ZIP 333 key index.
@@ -55,6 +57,10 @@ pub(crate) enum Command {
     Spend(Spend),
     /// Submit a raw Bonsai v7 transaction to a Testnet or regtest lightwallet server.
     Broadcast(Broadcast),
+    /// Set up a k-of-n post-quantum threshold wallet of Bonsai keys on Testnet or regtest, and
+    /// show its addresses (setup and addresses only: no spending yet).
+    #[command(subcommand)]
+    Multisig(multisig::Command),
 }
 
 #[derive(Debug, Args)]
@@ -115,31 +121,79 @@ pub(crate) struct Broadcast {
     connection: ConnectionArgs,
 }
 
+/// A failure to load the seed of a wallet account for a Bonsai command.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub(crate) enum SeedError {
+    /// The wallet is a Mainnet wallet.
+    #[error("the experimental Bonsai commands require a Testnet or regtest wallet")]
+    MainnetWallet,
+    /// The selected wallet account is not derived from a seed.
+    #[error("the selected wallet account is not derived from a seed")]
+    AccountWithoutSeed,
+    /// The wallet holds no seed.
+    #[error("the wallet holds no seed")]
+    WalletWithoutSeed,
+    /// The seed of the wallet is not the seed of the selected wallet account.
+    #[error("the wallet seed is not the seed of the selected wallet account")]
+    SeedAccountMismatch,
+}
+
+/// The seed of a Testnet or regtest wallet, checked against the selected wallet account.
+struct WalletSeed {
+    network: Network,
+    /// The ZIP 32 account index of the selected wallet account.
+    account: AccountId,
+    fingerprint: SeedFingerprint,
+    seed: SecretVec<u8>,
+}
+
+/// Loads the seed of the wallet account `account` (or of the only account), decrypted
+/// with the age identity file `identity`.
+///
+/// The single-key commands and the multisig commands both use this function, so that one
+/// place holds the Mainnet refusal and the check of the seed against the account.
+fn load_wallet_seed(
+    account: Option<Uuid>,
+    identity: &str,
+    wallet_dir: Option<&String>,
+) -> anyhow::Result<WalletSeed> {
+    let mut config = WalletConfig::read(wallet_dir)?;
+    let network = config.network();
+    if network.network_type() == NetworkType::Main {
+        return Err(SeedError::MainnetWallet.into());
+    }
+    let (_, path) = get_db_paths(wallet_dir);
+    let wallet = WalletDb::for_path(path, network, SystemClock, UnwrapErr(SysRng))?;
+    let account = select_account(&wallet, account)?;
+    let derivation = account
+        .source()
+        .key_derivation()
+        .ok_or(SeedError::AccountWithoutSeed)?;
+    let identities = age::IdentityFile::from_file(identity.to_owned())?.into_identities()?;
+    let seed = config
+        .decrypt_seed(identities.iter().map(|identity| identity.as_ref() as _))?
+        .ok_or(SeedError::WalletWithoutSeed)?;
+    if SeedFingerprint::from_seed(seed.expose_secret()).as_ref()
+        != Some(derivation.seed_fingerprint())
+    {
+        return Err(SeedError::SeedAccountMismatch.into());
+    }
+    Ok(WalletSeed {
+        network,
+        account: derivation.account_index(),
+        fingerprint: *derivation.seed_fingerprint(),
+        seed,
+    })
+}
+
 impl KeyArgs {
     fn load(
         &self,
         wallet_dir: Option<&String>,
     ) -> anyhow::Result<(Network, AccountId, SecretVec<u8>)> {
-        let mut config = WalletConfig::read(wallet_dir)?;
-        let network = config.network();
-        ensure_test_network(network)?;
-        let (_, path) = get_db_paths(wallet_dir);
-        let wallet = WalletDb::for_path(path, network, SystemClock, UnwrapErr(SysRng))?;
-        let account = select_account(&wallet, self.account)?;
-        let derivation = account
-            .source()
-            .key_derivation()
-            .context("Bonsai commands require a seed-derived account")?;
-        let identities = age::IdentityFile::from_file(self.identity.clone())?.into_identities()?;
-        let seed = config
-            .decrypt_seed(identities.iter().map(|identity| identity.as_ref() as _))?
-            .context("Wallet has no seed")?;
-        ensure!(
-            SeedFingerprint::from_seed(seed.expose_secret()).as_ref()
-                == Some(derivation.seed_fingerprint()),
-            "The wallet seed does not match the selected account"
-        );
-        Ok((network, derivation.account_index(), seed))
+        let wallet = load_wallet_seed(self.account, &self.identity, wallet_dir)?;
+        Ok((wallet.network, wallet.account, wallet.seed))
     }
 
     fn origin(&self, network: Network, account: AccountId) -> anyhow::Result<PqKeyOrigin> {
@@ -171,6 +225,7 @@ impl Command {
             Self::Fund(command) => command.run(wallet_dir.as_ref()),
             Self::Spend(command) => command.run(wallet_dir.as_ref()),
             Self::Broadcast(command) => command.run(wallet_dir.as_ref()).await,
+            Self::Multisig(command) => command.run(wallet_dir).await,
         }
     }
 }

@@ -9607,6 +9607,7 @@ version = "0.1.0"
 dependencies = [
  "age",
  "anyhow",
+ "base64 0.22.1",
  "bech32",
  "bip0039",
  "bip32",
@@ -9655,6 +9656,7 @@ dependencies = [
  "sha3 0.10.9",
  "shardtree",
  "tempfile",
+ "thiserror 2.0.21",
  "time",
  "tokio",
  "tokio-socks",
