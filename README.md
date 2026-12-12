@@ -92,6 +92,8 @@ The same seed, network, account, and ZIP 333 key index derive the same receiver.
 
 Select Bonsai outputs by outpoint. Automatic discovery, balance reporting, and ordinary note selection depend on upstream Bonsai wallet support. This workflow requires an NU8 server for `broadcast`, and the key derivation is available only on Testnet and regtest.
 
+To pay a Bonsai-only Unified Address from shielded funds after NU8 activation, pass it to `wallet propose` or `wallet send` with `--address`, or include it in a ZIP 321 URI for `wallet pay --payment-uri`. The wallet selects transaction version 7 automatically. A post-quantum (PQ) payment is transparent and cannot carry a memo. If a Unified Address also has a usable shielded receiver, the wallet prefers it.
+
 #### Run the NU8 regtest round trip
 
 Use Zebra [v8.0.0-rc.0](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0-rc.0) and the [NU8 lightwalletd build at `8e77e25`](https://github.com/zcashlabs/lightwalletd/commit/8e77e2518aa668c4c0e65ca37405a267ea8bef69). The test starts both services on loopback with a fresh chain and wallet, mines a legacy P2PKH output, and builds, broadcasts, and mines both Bonsai transactions. It checks the exact outpoint spent, the fees, and the payment back to the wallet's transparent receiver.
