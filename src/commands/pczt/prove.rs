@@ -158,7 +158,7 @@ impl Command {
             }?;
 
             // Add Sapling proof generation key.
-            Updater::new(pczt)
+            Updater::new(pczt)?
                 .update_sapling_with(|mut updater| {
                     let non_dummy_spends = updater
                         .bundle()
@@ -198,7 +198,7 @@ impl Command {
         let prover = LocalTxProver::bundled();
 
         let raw_branch_id = *pczt.global().consensus_branch_id();
-        let mut prover_role = Prover::new(pczt);
+        let mut prover_role = Prover::new(pczt)?;
 
         // The proving key is expensive to build, so only do so when a bundle
         // actually needs a proof, and build it for the circuit version that

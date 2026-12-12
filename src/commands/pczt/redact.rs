@@ -45,7 +45,7 @@ impl Command {
         let pczt = self
             .key
             .into_iter()
-            .try_fold(Redactor::new(pczt), |r, key| {
+            .try_fold(Redactor::new(pczt)?, |r, key| {
                 redact_pczt(r, key.split('.')).map_err(|e| anyhow!("Failed to redact '{key}': {e}"))
             })?
             .finish();
