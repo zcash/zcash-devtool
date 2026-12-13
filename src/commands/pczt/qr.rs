@@ -223,6 +223,7 @@ fn redact_for_batch_signer(pczt: Pczt) -> Pczt {
     }
 
     Redactor::new(pczt)
+        .map_err(|e| anyhow!("Invalid PCZT: {e:?}"))?
         .redact_orchard_with(redact_bundle)
         .redact_ironwood_with(redact_bundle)
         .finish()

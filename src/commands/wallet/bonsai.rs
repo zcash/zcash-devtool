@@ -21,7 +21,7 @@ use zcash_keys::{
     encoding::AddressCodec,
     keys::transparent::{
         AccountPrivKey, NonHardenedChildIndex,
-        pq::{PqKeyIndex, PqKeyOrigin, SeedPqSigner, pq_receiver},
+        pq::{PqKeyIndex, PqKeyOrigin, PqKeyTree, SeedPqSigner, pq_receiver},
     },
 };
 use zcash_primitives::transaction::{
@@ -57,8 +57,8 @@ pub(crate) enum Command {
     Spend(Spend),
     /// Submit a raw Bonsai v7 transaction to a Testnet or regtest lightwallet server.
     Broadcast(Broadcast),
-    /// Set up a k-of-n post-quantum threshold wallet of Bonsai keys on Testnet or regtest, and
-    /// show its addresses (setup and addresses only: no spending yet).
+    /// Set up a k-of-n post-quantum threshold wallet of Bonsai keys on Testnet or regtest,
+    /// show its addresses, pay to it and spend from it.
     #[command(subcommand)]
     Multisig(multisig::Command),
 }
@@ -198,6 +198,7 @@ impl KeyArgs {
 
     fn origin(&self, network: Network, account: AccountId) -> anyhow::Result<PqKeyOrigin> {
         Ok(PqKeyOrigin::new(
+            PqKeyTree::Zip333,
             network.network_type(),
             account,
             Scope::External,
