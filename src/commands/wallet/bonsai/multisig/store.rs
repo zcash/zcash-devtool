@@ -154,6 +154,30 @@ impl<'a> SqliteThresholdStore<'a> {
     }
 }
 
+/// The name of the table that records the issued multisig accounts.
+const ACCOUNTS_TABLE: &str = "devtool_bonsai_multisig_accounts";
+
+/// Returns the number of multisig accounts that the wallet database records.
+///
+/// This function does not create the tables: a wallet that never used the multisig
+/// commands has no table, and the count is then 0.
+pub(crate) fn recorded_account_count(connection: &rusqlite::Connection) -> Result<u64, StoreError> {
+    let has_table: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [ACCOUNTS_TABLE],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(0);
+    }
+    let count: i64 = connection.query_row(
+        &format!("SELECT COUNT(*) FROM {ACCOUNTS_TABLE}"),
+        [],
+        |row| row.get(0),
+    )?;
+    u64::try_from(count).map_err(|_| StoreError::CorruptInteger)
+}
+
 fn account_from_row(value: i64) -> Result<AccountId, StoreError> {
     u32::try_from(value)
         .ok()
@@ -348,6 +372,28 @@ mod tests {
     use crate::commands::wallet::bonsai::multisig::messages::tests::{
         vector_batches, vector_policy,
     };
+
+    #[test]
+    fn the_recorded_account_count_needs_no_table() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        // A wallet that never used the multisig commands has no table.
+        assert_eq!(recorded_account_count(&connection).unwrap(), 0);
+        {
+            let transaction = connection.transaction().unwrap();
+            let store = SqliteThresholdStore::open(&transaction).unwrap();
+            let batch = vector_batches().remove(0);
+            store
+                .record_account(
+                    batch.cosigner(),
+                    batch.name(),
+                    2,
+                    OffsetDateTime::UNIX_EPOCH,
+                )
+                .unwrap();
+            transaction.commit().unwrap();
+        }
+        assert_eq!(recorded_account_count(&connection).unwrap(), 1);
+    }
 
     #[test]
     fn accounts_are_issued_once_and_bound_to_one_policy() {

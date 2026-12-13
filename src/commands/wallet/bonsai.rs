@@ -44,7 +44,7 @@ use crate::{
     remote::ConnectionArgs,
 };
 
-mod multisig;
+pub(crate) mod multisig;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {

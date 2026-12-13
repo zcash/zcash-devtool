@@ -20,7 +20,8 @@
 //!
 //! The wallet database records each multisig account, so no multisig account serves two
 //! threshold wallets. This holds only while the wallet database is kept: a wallet that is
-//! restored from the seed alone loses the record, and so does `wallet reset`. The cosigners
+//! restored from the seed alone loses the record. `wallet reset` refuses to delete the
+//! database while it holds such a record, unless the user confirms the loss. The cosigners
 //! exchange the messages of [`messages`] as files or as text.
 //!
 //! Two checks protect a cosigner from a dishonest coordinator. First, `accept` records a
@@ -275,6 +276,14 @@ fn test_network(network: NetworkType) -> Result<NetworkType, MultisigError> {
         NetworkType::Main => Err(MultisigError::MainnetWallet),
         other => Ok(other),
     }
+}
+
+/// Returns the number of multisig accounts that the wallet database of `wallet_dir`
+/// records. `wallet reset` deletes that database, so it reads this number first.
+pub(crate) fn recorded_account_count(wallet_dir: Option<&String>) -> anyhow::Result<u64> {
+    let (_, path) = get_db_paths(wallet_dir);
+    let connection = rusqlite::Connection::open(path)?;
+    Ok(store::recorded_account_count(&connection)?)
 }
 
 /// Runs `body` on the store of the wallet, inside one database transaction.
