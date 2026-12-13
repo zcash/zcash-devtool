@@ -1,8 +1,8 @@
 //! Post-quantum threshold wallets, as the draft Revision 1 of ZIP 48 specifies them: set up
 //! a k-of-n wallet of Bonsai keys and give out its addresses.
 //!
-//! This module covers the setup and the addresses only. It cannot spend from a threshold
-//! wallet yet.
+//! This module sets up the wallet and shows its addresses. The [`spend`] module pays to
+//! the wallet and spends from it.
 //!
 //! Terms:
 //! - A *threshold wallet* is the k-of-n wallet that the cosigners share. The commands and
@@ -30,6 +30,7 @@
 
 mod keys;
 mod messages;
+mod spend;
 mod store;
 
 use std::collections::BTreeSet;
@@ -46,7 +47,7 @@ use zcash_keys::keys::transparent::pq::PqKeyIndex;
 use zcash_protocol::consensus::{NetworkConstants, NetworkType, Parameters};
 use zip32::fingerprint::SeedFingerprint;
 
-use self::keys::{KeyError, address, address_commitment, derive_cosigner_key};
+use self::keys::{CosignerKeys, KeyError, address, address_commitment};
 use self::messages::{
     Cosigner, CosignerId, KeyBatch, MAX_BATCH_KEYS, MessageError, MessageType, Name,
     PQ_SCRIPT_TYPE, Policy, PolicyConfirm, armor,
@@ -71,6 +72,17 @@ pub(crate) enum Command {
     Address(AddressCommand),
     /// List the policies that this wallet accepted.
     List,
+    /// Pay a legacy P2PKH coin of this wallet to an address of a threshold wallet.
+    Fund(spend::Fund),
+    /// Make a PCZT that spends one coin of a threshold wallet to a legacy transparent
+    /// address. The cosigners then sign it.
+    Propose(spend::Propose),
+    /// Add this cosigner's signature to a PCZT that spends coins of a threshold wallet.
+    /// This wallet signs only coins of the given policy.
+    Sign(spend::Sign),
+    /// Make the transaction from a PCZT that holds the signatures of enough cosigners.
+    /// Merge the signed copies with `pczt combine` first.
+    Finalize(spend::Finalize),
 }
 
 /// The form of a message written to a file.
@@ -244,6 +256,10 @@ impl Command {
             Self::Accept(command) => command.run(wallet_dir.as_ref()),
             Self::Address(command) => command.run(wallet_dir.as_ref()),
             Self::List => list(wallet_dir.as_ref()),
+            Self::Fund(command) => command.run(wallet_dir.as_ref()),
+            Self::Propose(command) => command.run(wallet_dir.as_ref()),
+            Self::Sign(command) => command.run(wallet_dir.as_ref()),
+            Self::Finalize(command) => command.run(),
         }
     }
 }
@@ -356,14 +372,13 @@ impl KeyBatchCommand {
                     .and_then(PqKeyIndex::from_u32)
                     .ok_or(MessageError::IndexOutOfRange)?;
                 keys.push(
-                    derive_cosigner_key(
+                    CosignerKeys::new(
                         wallet.seed.expose_secret(),
                         wallet.network.network_type(),
                         account,
-                        index,
                     )
-                    .map_err(MultisigError::from)?
-                    .public_key(),
+                    .and_then(|cosigner| cosigner.public_key(index))
+                    .map_err(MultisigError::from)?,
                 );
             }
             let batch = KeyBatch::new(
@@ -436,14 +451,13 @@ impl Accept {
         // every own key of the policy.
         for (index, key) in (0..).zip(own.keys()) {
             let index = PqKeyIndex::from_u32(index).ok_or(MessageError::IndexOutOfRange)?;
-            let derived = derive_cosigner_key(
+            let derived = CosignerKeys::new(
                 wallet.seed.expose_secret(),
                 wallet.network.network_type(),
                 own.id().account(),
-                index,
             )
-            .map_err(MultisigError::from)?
-            .public_key();
+            .and_then(|cosigner| cosigner.public_key(index))
+            .map_err(MultisigError::from)?;
             if derived != *key {
                 return Err(MultisigError::KeyMismatch(index.to_u32()).into());
             }
@@ -497,14 +511,14 @@ impl Accept {
         eprintln!(
             "Send the confirmation to every other cosigner. Keep a backup of the policy with your seed backup: the seed alone does not recover any address."
         );
-        let key = derive_cosigner_key(
+        let mut keys = CosignerKeys::new(
             wallet.seed.expose_secret(),
             wallet.network.network_type(),
             own.id().account(),
-            PqKeyIndex::ZERO,
         )
         .map_err(MultisigError::from)?;
-        let confirm = PolicyConfirm::sign(policy.network(), policy.id(), *own.id(), &key);
+        let confirm = PolicyConfirm::sign(policy.network(), policy.id(), *own.id(), &mut keys)
+            .map_err(MultisigError::from)?;
         write_message(&self.output, MessageType::PolicyConfirm, &confirm.encode())
     }
 }
@@ -660,8 +674,9 @@ mod tests {
                     policy.network(),
                     policy.id(),
                     *cosigner.id(),
-                    &signing_key(seed, account),
+                    &mut signing_key(seed, account),
                 )
+                .unwrap()
             })
             .collect();
         // A confirmation of Alice that Bob's key signed is refused.
@@ -669,8 +684,9 @@ mod tests {
             policy.network(),
             policy.id(),
             *policy.cosigners()[0].id(),
-            &signing_key(2, 0),
-        );
+            &mut signing_key(2, 0),
+        )
+        .unwrap();
         assert_eq!(
             check_confirmations(&policy, &[forged]),
             Err(MultisigError::ConfirmationNotSigned("Alice".into()))
@@ -691,8 +707,9 @@ mod tests {
                     policy.network(),
                     policy.id(),
                     stranger,
-                    &signing_key(9, 0)
-                )]
+                    &mut signing_key(9, 0)
+                )
+                .unwrap()]
             ),
             Err(MultisigError::ConfirmationFromNonCosigner)
         );
@@ -700,8 +717,9 @@ mod tests {
             policy.network(),
             messages::PolicyId::from_bytes([0; 32]),
             *policy.cosigners()[0].id(),
-            &signing_key(1, 0),
-        );
+            &mut signing_key(1, 0),
+        )
+        .unwrap();
         assert_eq!(
             check_confirmations(&policy, &[other]),
             Err(MultisigError::ConfirmationForOtherPolicy)

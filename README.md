@@ -106,7 +106,7 @@ python3 tests/bonsai_regtest.py --devtool target/debug/zcash-devtool \
 
 `wallet bonsai multisig` sets up a k-of-n threshold wallet of Bonsai keys, as the draft Revision 1 of ZIP 48 specifies it, and shows its `tu` addresses.
 
-**This version sets up the wallet and shows addresses only. It cannot spend.** Do not send funds to these addresses that you need back before spending is implemented.
+The commands also pay to an address of the threshold wallet and spend from it: one cosigner proposes a payment as a PCZT, each cosigner signs a copy, and k signed copies make the transaction. The spend commands select the coin by outpoint, like the single-key commands above.
 
 Terms: a *cosigner* is one of the n parties. The *coordinator* is the cosigner who collects the key batches and makes the policy. A *multisig account* is the account number in the key path below; it is not the devtool wallet account.
 
@@ -141,7 +141,37 @@ zcash-devtool wallet -w "$wallet" bonsai multisig address treasury.policy \
 zcash-devtool wallet -w "$wallet" bonsai multisig list
 ```
 
-The messages are files or text blocks (`--format text`, the default), so a chat or an email can carry them. A key batch holds the cosigner's seed fingerprint and account, as ZIP 48 requires. Every cosigner must keep the policy with the seed backup: the seed alone does not recover any address. Spending needs post-quantum threshold spends in PCZTs, which librustzcash does not support yet.
+The messages are files or text blocks (`--format text`, the default), so a chat or an email can carry them. A key batch holds the cosigner's seed fingerprint and account, as ZIP 48 requires. Every cosigner must keep the policy with the seed backup: the seed alone does not recover any address.
+
+To pay to the threshold wallet and to spend from it:
+
+```sh
+# 6. A cosigner pays a legacy P2PKH coin of its own wallet to the address at index 0.
+zcash-devtool wallet -w "$wallet" bonsai multisig fund treasury.policy --index 0 -i "$identity" \
+  --previous-transaction source.bin --output-index 0 --target-height "$height" --output fund.bin
+zcash-devtool wallet -w "$wallet" bonsai broadcast --transaction fund.bin -s "$server"
+# 7. A cosigner proposes a payment of that coin to a legacy address. This needs no key.
+zcash-devtool wallet -w "$wallet" bonsai multisig propose treasury.policy --index 0 \
+  --previous-transaction fund.bin --output-index 0 --address "$recipient" \
+  --target-height "$height" --out spend.pczt
+# 8. Each signing cosigner signs its own copy. The command signs only coins of this policy.
+zcash-devtool wallet -w "$wallet" bonsai multisig sign -i "$identity" treasury.policy spend.pczt \
+  --out spend.alice.pczt
+# 9. Anyone merges k signed copies, makes the transaction and broadcasts it.
+zcash-devtool pczt combine -i spend.alice.pczt -i spend.carol.pczt -o spend.combined.pczt
+zcash-devtool wallet -w "$wallet" bonsai multisig finalize spend.combined.pczt --output spend.bin
+zcash-devtool wallet -w "$wallet" bonsai broadcast --transaction spend.bin -s "$server"
+```
+
+Before a cosigner signs, it must check the payment that `propose` printed: `sign` checks that each input is a coin of the policy, but it does not check the recipient or the amount.
+
+The regtest test runs this whole flow with three wallets and a 2-of-3 policy, and checks that one signature is not sufficient. It needs the same Zebra and lightwalletd builds as the single-key test:
+
+```sh
+cargo build --locked --features regtest_support
+python3 tests/bonsai_multisig_regtest.py --devtool target/debug/zcash-devtool \
+  --zebrad /path/to/zebrad --lightwalletd /path/to/lightwalletd
+```
 
 ### Video tutorial of Zcash Devtool
 Kris Nuttycombe (@nuttycom) presented this tool during ZconVI. The session is available

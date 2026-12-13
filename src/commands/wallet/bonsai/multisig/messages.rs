@@ -25,11 +25,13 @@
 use std::fmt;
 use std::io::{self, Cursor, Read, Write};
 
-use transparent::bundle::pq::bonsai::{PublicKey, SIGNATURE_BYTES, Signature, SigningKey};
+use transparent::bundle::pq::bonsai::{PublicKey, SIGNATURE_BYTES, Signature};
 use zcash_encoding::CompactSize;
 use zcash_keys::keys::transparent::pq::PqKeyIndex;
 use zcash_protocol::consensus::NetworkType;
 use zip32::{AccountId, fingerprint::SeedFingerprint};
+
+use super::keys::{CosignerKeys, KeyError};
 
 /// The first bytes of every message.
 pub(crate) const MAGIC: [u8; 4] = *b"ZPQM";
@@ -757,21 +759,22 @@ pub(crate) struct PolicyConfirm {
 }
 
 impl PolicyConfirm {
-    /// Signs the confirmation of `policy_id` by `cosigner` with `key`, the cosigner's key
-    /// at key index 0.
+    /// Signs the confirmation of `policy_id` by `cosigner` with the cosigner's key at key
+    /// index 0 of `keys`.
     pub(crate) fn sign(
         network: NetworkType,
         policy_id: PolicyId,
         cosigner: CosignerId,
-        key: &SigningKey,
-    ) -> Self {
+        keys: &mut CosignerKeys,
+    ) -> Result<Self, KeyError> {
         let digest = Self::digest(network, &policy_id, &cosigner);
-        Self {
+        let signature = keys.sign(PqKeyIndex::ZERO, digest)?;
+        Ok(Self {
             network,
             policy_id,
             cosigner,
-            signature: Box::new(*key.sign(&digest).as_bytes()),
-        }
+            signature: Box::new(*signature.as_bytes()),
+        })
     }
 
     /// The digest that the cosigner signs.
@@ -916,14 +919,13 @@ pub(crate) mod tests {
     /// librustzcash (`zcash_keys::keys::transparent::pq::threshold`): Testnet, regular mode.
     /// Each entry is the seed byte (the seed is 32 copies of it), the account, the keys at
     /// indices 0 and 1, and the name.
-    /// The signing key at key index 0 of the vector cosigner with seed byte `seed` and
-    /// multisig account `account`.
-    pub(crate) fn signing_key(seed: u8, account: u32) -> SigningKey {
-        crate::commands::wallet::bonsai::multisig::keys::derive_cosigner_key(
+    /// The keys of the vector cosigner with seed byte `seed` and multisig account
+    /// `account`.
+    pub(crate) fn signing_key(seed: u8, account: u32) -> CosignerKeys {
+        CosignerKeys::new(
             &[seed; 32],
             NetworkType::Test,
             AccountId::try_from(account).unwrap(),
-            PqKeyIndex::ZERO,
         )
         .unwrap()
     }
@@ -1002,8 +1004,9 @@ pub(crate) mod tests {
             NetworkType::Test,
             policy.id(),
             *alice.id(),
-            &signing_key(1, 0),
-        );
+            &mut signing_key(1, 0),
+        )
+        .unwrap();
         assert_eq!(
             PolicyConfirm::decode(&confirm.encode()),
             Ok(confirm.clone())

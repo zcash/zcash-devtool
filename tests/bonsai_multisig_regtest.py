@@ -1,0 +1,283 @@
+"""Run a 2-of-3 post-quantum threshold wallet against a fresh NU8 regtest chain.
+
+Three wallets set up the threshold wallet, one of them pays to its first address, and two
+of the three sign a payment out of it. The test also checks that one signature is not
+sufficient.
+"""
+
+import argparse
+from contextlib import ExitStack
+import json
+from pathlib import Path
+import socket
+import subprocess
+import tempfile
+from urllib.error import URLError
+
+from bonsai_regtest import (
+    ACTIVATIONS,
+    MINER_ADDRESS,
+    NU8_BRANCH,
+    NU8_HEIGHT,
+    daemon,
+    local_ports,
+    rpc,
+    wait_until_ready,
+)
+
+COSIGNERS = ("Alice", "Bob", "Carol")
+REQUIRED = 2
+# The seconds that one wallet command can take. A debug build signs slowly.
+COMMAND_TIMEOUT = 300
+
+
+def run(args, directory, services):
+    p2p_port, rpc_port, grpc_port, http_port = local_ports(4)
+    server = f"127.0.0.1:{grpc_port}"
+    node_config = directory / "zebrad.toml"
+    node_activations = "\n".join(f'"{node}" = {height}' for node, _, height in ACTIVATIONS)
+    node_config.write_text(f"""
+[network]
+network = "Regtest"
+listen_addr = "127.0.0.1:{p2p_port}"
+initial_testnet_peers = []
+
+[network.testnet_parameters.activation_heights]
+{node_activations}
+
+[consensus]
+checkpoint_sync = false
+
+[mining]
+miner_address = "{MINER_ADDRESS}"
+
+[rpc]
+listen_addr = "127.0.0.1:{rpc_port}"
+enable_cookie_auth = false
+
+[state]
+ephemeral = true
+""")
+    wallet_config = directory / "activation-heights.toml"
+    wallet_config.write_text(
+        "".join(f"{wallet} = {height}\n" for _, wallet, height in ACTIVATIONS)
+    )
+    node = services.enter_context(
+        daemon([args.zebrad, "-c", node_config, "start"], directory / "zebrad.log")
+    )
+
+    def node_ready():
+        try:
+            return rpc(rpc_port, "getblockcount") >= 0
+        except (URLError, RuntimeError):
+            return False
+
+    wait_until_ready(node, node_ready)
+    rpc(rpc_port, "generate", 1)
+    lightwalletd = services.enter_context(
+        daemon(
+            [
+                args.lightwalletd,
+                "--rpchost", "127.0.0.1",
+                "--rpcport", str(rpc_port),
+                "--rpcuser", "regtest",
+                "--rpcpassword", "regtest",
+                "--grpc-bind-addr", server,
+                "--http-bind-addr", f"127.0.0.1:{http_port}",
+                "--no-tls-very-insecure",
+                "--data-dir", directory / "lightwalletd",
+                "--log-file", directory / "lightwalletd.log",
+            ],
+            directory / "lightwalletd-stdout.log",
+        )
+    )
+
+    def devtool(*command, check=True):
+        return subprocess.run(
+            [args.devtool, *command],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            timeout=COMMAND_TIMEOUT, check=check,
+        )
+
+    def wallet(name, *command, check=True):
+        return devtool("wallet", "-w", directory / name, *command, check=check)
+
+    def multisig(name, *command, check=True):
+        return wallet(name, "bonsai", "multisig", *command, check=check)
+
+    def identity(name):
+        return directory / f"{name}.identity"
+
+    def lightwalletd_ready():
+        try:
+            with socket.create_connection(("127.0.0.1", grpc_port), timeout=0.25):
+                return True
+        except OSError:
+            return False
+
+    wait_until_ready(lightwalletd, lightwalletd_ready)
+    for name in COSIGNERS:
+        wallet(
+            name, "init", "--name", name, "-i", identity(name), "-n", "regtest",
+            "--activation-heights", wallet_config, "-s", server,
+        )
+
+    # Set up the threshold wallet.
+    for name in COSIGNERS:
+        multisig(
+            name, "key-batch", "-i", identity(name), "--name", name, "--count", "2",
+            "--out", directory / f"{name}.batch",
+        )
+    policy = directory / "treasury.policy"
+    devtool(
+        "wallet", "bonsai", "multisig", "create", "--name", "Treasury",
+        "--required", str(REQUIRED),
+        *[directory / f"{name}.batch" for name in COSIGNERS], "--out", policy,
+    )
+    policy_ids = set()
+    for name in COSIGNERS:
+        shown = multisig(name, "accept", "-i", identity(name), policy).stdout
+        assert f"Signatures required: {REQUIRED} of {len(COSIGNERS)}" in shown
+        policy_ids.add(
+            next(line.split(": ", 1)[1] for line in shown.splitlines()
+                 if line.startswith("Policy ID: "))
+        )
+    policy_id, = policy_ids
+    confirmations = []
+    for name in COSIGNERS:
+        confirmation = directory / f"{name}.confirm"
+        multisig(
+            name, "accept", "-i", identity(name), policy, "--policy-id", policy_id,
+            "--out", confirmation,
+        )
+        confirmations.append(confirmation)
+    addresses = {
+        multisig(
+            name, "address", policy, *confirmations, "--index", "0", "--policy-backed-up",
+        ).stdout.strip().splitlines()[-1]
+        for name in COSIGNERS
+    }
+    threshold_address, = addresses
+    assert threshold_address.startswith("turegtest1"), threshold_address
+    print(f"Threshold address at index 0: {threshold_address}", flush=True)
+
+    # Give Alice a legacy coin.
+    derivation = wallet("Alice", "derive-path", "-i", identity("Alice"), "transparent", "m/44'/1'/0'/0/0")
+    address = next(
+        line.split(": ", 1)[1] for line in derivation.stdout.splitlines()
+        if line.startswith(" - P2PKH address: ")
+    )
+    source_block, = rpc(rpc_port, "generatetoaddress", 1, address)
+    source_txid = rpc(rpc_port, "getblock", source_block)["tx"][0]
+    source = rpc(rpc_port, "getrawtransaction", source_txid, 1)
+    source_coin, = [
+        item for item in source["vout"] if address in item["scriptPubKey"]["addresses"]
+    ]
+    source_file = directory / "source.bin"
+    source_file.write_bytes(bytes.fromhex(source["hex"]))
+    rpc(rpc_port, "generate", 100)
+    tip = rpc(rpc_port, "getblockchaininfo")
+    assert tip["blocks"] >= NU8_HEIGHT
+    assert tip["consensus"]["chaintip"] == NU8_BRANCH
+
+    def next_height():
+        return rpc(rpc_port, "getblockcount") + 1
+
+    def broadcast_and_mine(label, transaction):
+        tip_height = rpc(rpc_port, "getblockcount")
+        # GetLightdInfo is cached by lightwalletd, including its branch ID.
+        wait_until_ready(
+            lightwalletd,
+            lambda: json.loads(wallet("Alice", "get-info", "-s", server).stdout)["chain_tip_height"]
+            == tip_height,
+        )
+        txid = wallet(
+            "Alice", "bonsai", "broadcast", "--transaction", transaction, "-s", server
+        ).stdout.strip()
+        block, = rpc(rpc_port, "generate", 1)
+        assert txid in rpc(rpc_port, "getblock", block)["tx"], (label, txid, block)
+        tx = rpc(rpc_port, "getrawtransaction", txid, 1)
+        assert tx["confirmations"] >= 1
+        assert tx["version"] == 7
+        assert bytes.fromhex(tx["hex"]) == transaction.read_bytes()
+        print(f"{label} mined at height {tip_height + 1}: {txid}", flush=True)
+        return tx
+
+    # Alice pays her legacy coin to the threshold address.
+    fund_file = directory / "fund.bin"
+    multisig(
+        "Alice", "fund", policy, "--index", "0", "-i", identity("Alice"),
+        "--previous-transaction", source_file, "--output-index", str(source_coin["n"]),
+        "--target-height", str(next_height()), "--output", fund_file,
+    )
+    fund = broadcast_and_mine("fund", fund_file)
+    coin, = fund["pqvout"]
+    assert coin["parameterSet"] == "bonsai"
+
+    # Bob proposes a payment out of the threshold wallet. A proposal needs no key.
+    proposal = directory / "spend.pczt"
+    multisig(
+        "Bob", "propose", policy, "--index", "0",
+        "--previous-transaction", fund_file, "--output-index", str(coin["n"]),
+        "--address", address, "--target-height", str(next_height()), "--out", proposal,
+    )
+
+    def sign(name):
+        signed = directory / f"spend.{name}.pczt"
+        multisig(name, "sign", "-i", identity(name), policy, proposal, "--out", signed)
+        return signed
+
+    signed_by_alice = sign("Alice")
+    signed_by_carol = sign("Carol")
+
+    # One signature of a 2-of-3 does not make a transaction.
+    refused = multisig(
+        "Alice", "finalize", signed_by_alice, "--output", directory / "refused.bin", check=False,
+    )
+    assert refused.returncode != 0, refused.stdout
+    assert not (directory / "refused.bin").exists()
+
+    combined = directory / "spend.combined.pczt"
+    devtool("pczt", "combine", "-i", signed_by_alice, "-i", signed_by_carol, "-o", combined)
+    spend_file = directory / "spend.bin"
+    multisig("Alice", "finalize", combined, "--output", spend_file)
+    spend = broadcast_and_mine("spend", spend_file)
+    spent, = spend["pqvin"]
+    assert (spent["txid"], spent["vout"]) == (fund["txid"], coin["n"])
+    returned, = spend["vout"]
+    assert address in returned["scriptPubKey"]["addresses"]
+    fee = coin["valueZat"] - returned["valueZat"]
+    print(
+        f"Two of three cosigners spent {coin['valueZat']} zatoshis from the threshold "
+        f"wallet. Fee: {fee} zatoshis. Input script: {len(spent['scriptSig']['hex']) // 2} bytes."
+        if "scriptSig" in spent else
+        f"Two of three cosigners spent {coin['valueZat']} zatoshis from the threshold "
+        f"wallet. Fee: {fee} zatoshis."
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for binary in ("devtool", "zebrad", "lightwalletd"):
+        parser.add_argument(f"--{binary}", type=Path, required=True)
+    args = parser.parse_args()
+    for binary in ("devtool", "zebrad", "lightwalletd"):
+        setattr(args, binary, getattr(args, binary).resolve(strict=True))
+
+    with tempfile.TemporaryDirectory(prefix="devtool-bonsai-multisig-") as temporary:
+        directory = Path(temporary)
+        try:
+            with ExitStack() as services:
+                run(args, directory, services)
+        except Exception as failure:
+            if isinstance(failure, subprocess.CalledProcessError):
+                print(failure.cmd, failure.stdout, failure.stderr)
+            for name in ("zebrad", "lightwalletd", "lightwalletd-stdout"):
+                log = directory / f"{name}.log"
+                if log.exists():
+                    print(f"=== {name} ===\n" + "\n".join(log.read_text().splitlines()[-20:]))
+            raise
+
+
+if __name__ == "__main__":
+    main()
