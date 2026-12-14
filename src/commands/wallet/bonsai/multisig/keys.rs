@@ -12,17 +12,14 @@
 //!   receiver.
 
 use secrecy::SecretVec;
-use transparent::{
-    builder::{PqSigner, PqSigningOutcome, PqSigningRequest},
-    bundle::pq::{
-        Commitment, Scheme,
-        bonsai::{KeyMode, PublicKey, Signature},
-        threshold::ThresholdBody,
-    },
+use transparent::bundle::pq::{
+    Commitment, Scheme,
+    bonsai::{KeyMode, PublicKey},
+    threshold::ThresholdBody,
 };
 use zcash_address::unified::{self, Encoding, PqP2shReceiver, PqScheme, Receiver, Revision, Uitem};
 use zcash_keys::keys::transparent::pq::{
-    PqDerivationError, PqKeyIndex, PqKeyOrigin, PqKeyTree, PqSignError, SeedPqSigner,
+    PqDerivationError, PqKeyIndex, PqKeyOrigin, PqKeyTree, SeedPqSigner,
 };
 use zcash_protocol::consensus::NetworkType;
 use zip32::{AccountId, Scope};
@@ -36,16 +33,6 @@ pub(crate) enum KeyError {
     /// librustzcash refused to derive the key.
     #[error("the key cannot be derived: {0:?}")]
     Derivation(PqDerivationError),
-    /// The signer holds no key for the request. [`CosignerKeys::sign`] registers the key
-    /// before it signs, so this shows an error in this module.
-    #[error("the signer holds no key for the cosigner key")]
-    NotRegistered,
-    /// The signer failed to sign.
-    #[error("the signer failed: {0:?}")]
-    Signer(PqSignError),
-    /// The signer returned a number of signatures other than one.
-    #[error("the signer returned {0} signatures for one request")]
-    SignatureCount(usize),
 }
 
 impl From<PqDerivationError> for KeyError {
@@ -92,26 +79,6 @@ impl CosignerKeys {
     /// The public key at key index `index`.
     pub(crate) fn public_key(&self, index: PqKeyIndex) -> Result<PublicKey, KeyError> {
         Ok(self.signer.public_key(&self.origin(index))?)
-    }
-
-    /// Signs `digest` with the key at key index `index`.
-    pub(crate) fn sign(
-        &mut self,
-        index: PqKeyIndex,
-        digest: [u8; 32],
-    ) -> Result<Signature, KeyError> {
-        let key = self.register(index)?;
-        match self
-            .signer
-            .sign(&[PqSigningRequest::new(key, digest)])
-            .map_err(KeyError::Signer)?
-        {
-            PqSigningOutcome::Signed(signatures) => match <[Signature; 1]>::try_from(signatures) {
-                Ok([signature]) => Ok(signature),
-                Err(signatures) => Err(KeyError::SignatureCount(signatures.len())),
-            },
-            PqSigningOutcome::MissingKey(_) => Err(KeyError::NotRegistered),
-        }
     }
 
     /// Lets the signer sign with the key at key index `index`, and returns its public key.

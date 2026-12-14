@@ -127,16 +127,13 @@ zcash-devtool wallet bonsai multisig create --name Treasury --required 2 \
 #    cosigners that it prints.
 zcash-devtool wallet -w "$wallet" bonsai multisig accept -i "$identity" treasury.policy
 # 4. The cosigners compare the policy ID over a second channel, for example a call. Each
-#    cosigner then runs accept again with that ID. This records the policy and writes a
-#    confirmation, signed with the cosigner's key at index 0. Each cosigner sends its
-#    confirmation to every other cosigner.
+#    cosigner then runs accept again with that ID. This records the policy in its wallet.
 zcash-devtool wallet -w "$wallet" bonsai multisig accept -i "$identity" treasury.policy \
-  --policy-id "$policy_id" --out alice.confirm
-# 5. Each cosigner stores a backup copy of the policy file. Then, in its own wallet, it gives
-#    the policy and the confirmations of all three cosigners to show the address at an index.
-#    The command checks the signature of each confirmation.
+  --policy-id "$policy_id"
+# 5. Each cosigner stores a backup copy of the policy file. Then, in its own wallet, it
+#    shows the address at an index of the accepted policy.
 zcash-devtool wallet -w "$wallet" bonsai multisig address treasury.policy \
-  alice.confirm bob.confirm carol.confirm --index 0 --policy-backed-up
+  --index 0 --policy-backed-up
 # List the accepted policies and the addresses that this wallet showed.
 zcash-devtool wallet -w "$wallet" bonsai multisig list
 ```

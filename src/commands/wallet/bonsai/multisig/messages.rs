@@ -25,13 +25,11 @@
 use std::fmt;
 use std::io::{self, Cursor, Read, Write};
 
-use transparent::bundle::pq::bonsai::{PublicKey, SIGNATURE_BYTES, Signature};
+use transparent::bundle::pq::bonsai::PublicKey;
 use zcash_encoding::CompactSize;
 use zcash_keys::keys::transparent::pq::PqKeyIndex;
 use zcash_protocol::consensus::NetworkType;
 use zip32::{AccountId, fingerprint::SeedFingerprint};
-
-use super::keys::{CosignerKeys, KeyError};
 
 /// The first bytes of every message.
 pub(crate) const MAGIC: [u8; 4] = *b"ZPQM";
@@ -67,11 +65,6 @@ const KEY_INDEX_COUNT: u64 = 1 << 31;
 
 /// The BLAKE2b personalization of a policy ID.
 const POLICY_ID_PERSONALIZATION: &[u8; 16] = b"ZcashPQMultisigP";
-
-/// The BLAKE2b personalization of the digest that a cosigner signs to confirm a policy.
-/// It differs from every personalization of a transaction digest, so a confirmation
-/// signature is never a valid signature of a transaction.
-const CONFIRMATION_PERSONALIZATION: &[u8; 16] = b"ZcashPQMultisigC";
 
 /// The first and the last of the two ranges of Unicode characters that change the
 /// direction of displayed text.
@@ -164,8 +157,8 @@ fn truncated(_: io::Error) -> MessageError {
     MessageError::Truncated
 }
 
-/// The type byte of a message. Type 1 (a key request to the cosigner's own signer) and types
-/// 5 and 6 (the signing flow) are reserved.
+/// The type byte of a message. Type 1 (a key request to the cosigner's own signer) and
+/// types 4 to 6 are reserved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum MessageType {
@@ -173,8 +166,6 @@ pub(crate) enum MessageType {
     KeyBatch = 2,
     /// A threshold wallet: [`Policy`].
     Policy = 3,
-    /// A cosigner's confirmation of a policy: [`PolicyConfirm`].
-    PolicyConfirm = 4,
 }
 
 impl MessageType {
@@ -183,7 +174,6 @@ impl MessageType {
         match self {
             Self::KeyBatch => "KEY BATCH",
             Self::Policy => "POLICY",
-            Self::PolicyConfirm => "POLICY CONFIRMATION",
         }
     }
 }
@@ -666,11 +656,6 @@ impl Policy {
         &self.cosigners
     }
 
-    /// The cosigner with this seed fingerprint and account, if the policy has one.
-    pub(crate) fn cosigner(&self, id: &CosignerId) -> Option<&Cosigner> {
-        self.cosigners.iter().find(|cosigner| cosigner.id == *id)
-    }
-
     /// The number of addresses that the policy defines, at indices 0 to this number minus
     /// one: the length of the shortest key list.
     pub(crate) fn address_count(&self) -> usize {
@@ -735,110 +720,6 @@ impl Policy {
         let mut id = [0; 32];
         id.copy_from_slice(hash.as_bytes());
         PolicyId(id)
-    }
-}
-
-/// A cosigner's confirmation that it checked its own keys in a policy and accepted it.
-///
-/// ```text
-/// policy_confirm = header(04) || policy_id[32] || seed_fingerprint[32] || account
-///                  || signature[7812]
-/// digest         = BLAKE2b-256("ZcashPQMultisigC",
-///                              network || policy_id || seed_fingerprint || account)
-/// ```
-///
-/// The signature is a Bonsai signature of `digest` by the cosigner's key at key index 0,
-/// which is the first key of the cosigner's key list in the policy. Only the holder of
-/// that key can make the confirmation. `network` is the network byte of the header.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PolicyConfirm {
-    network: NetworkType,
-    policy_id: PolicyId,
-    cosigner: CosignerId,
-    signature: Box<[u8; SIGNATURE_BYTES]>,
-}
-
-impl PolicyConfirm {
-    /// Signs the confirmation of `policy_id` by `cosigner` with the cosigner's key at key
-    /// index 0 of `keys`.
-    pub(crate) fn sign(
-        network: NetworkType,
-        policy_id: PolicyId,
-        cosigner: CosignerId,
-        keys: &mut CosignerKeys,
-    ) -> Result<Self, KeyError> {
-        let digest = Self::digest(network, &policy_id, &cosigner);
-        let signature = keys.sign(PqKeyIndex::ZERO, digest)?;
-        Ok(Self {
-            network,
-            policy_id,
-            cosigner,
-            signature: Box::new(*signature.as_bytes()),
-        })
-    }
-
-    /// The digest that the cosigner signs.
-    fn digest(network: NetworkType, policy_id: &PolicyId, cosigner: &CosignerId) -> [u8; 32] {
-        let mut state = blake2b_simd::Params::new()
-            .hash_length(32)
-            .personal(CONFIRMATION_PERSONALIZATION)
-            .to_state();
-        state.update(&[network_byte(network)]);
-        state.update(policy_id.as_bytes());
-        state.update(&cosigner.seed_fingerprint().to_bytes());
-        state.update(&u32::from(cosigner.account()).to_le_bytes());
-        let mut digest = [0; 32];
-        digest.copy_from_slice(state.finalize().as_bytes());
-        digest
-    }
-
-    /// Returns whether the signature is a valid signature of this confirmation by `key`.
-    pub(crate) fn is_signed_by(&self, key: &PublicKey) -> bool {
-        let digest = Self::digest(self.network, &self.policy_id, &self.cosigner);
-        Signature::from_bytes(&self.signature[..])
-            .is_ok_and(|signature| key.verify(&digest, &signature))
-    }
-
-    pub(crate) fn network(&self) -> NetworkType {
-        self.network
-    }
-
-    pub(crate) fn policy_id(&self) -> &PolicyId {
-        &self.policy_id
-    }
-
-    pub(crate) fn cosigner(&self) -> &CosignerId {
-        &self.cosigner
-    }
-
-    pub(crate) fn write<W: Write>(&self, mut writer: W) -> io::Result<()> {
-        write_header(&mut writer, MessageType::PolicyConfirm, self.network)?;
-        writer.write_all(self.policy_id.as_bytes())?;
-        self.cosigner.write(&mut writer)?;
-        writer.write_all(&self.signature[..])
-    }
-
-    pub(crate) fn read<R: Read>(mut reader: R) -> Result<Self, MessageError> {
-        let network = read_header(&mut reader, MessageType::PolicyConfirm)?;
-        let mut policy_id = [0; 32];
-        reader.read_exact(&mut policy_id).map_err(truncated)?;
-        let cosigner = CosignerId::read(&mut reader)?;
-        let mut signature = Box::new([0; SIGNATURE_BYTES]);
-        reader.read_exact(&mut signature[..]).map_err(truncated)?;
-        Ok(Self {
-            network,
-            policy_id: PolicyId(policy_id),
-            cosigner,
-            signature,
-        })
-    }
-
-    pub(crate) fn encode(&self) -> Vec<u8> {
-        encode_with(|bytes| self.write(bytes))
-    }
-
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, MessageError> {
-        decode_all(bytes, |cursor| Self::read(cursor))
     }
 }
 
@@ -919,17 +800,6 @@ pub(crate) mod tests {
     /// librustzcash (`zcash_keys::keys::transparent::pq::threshold`): Testnet, regular mode.
     /// Each entry is the seed byte (the seed is 32 copies of it), the account, the keys at
     /// indices 0 and 1, and the name.
-    /// The keys of the vector cosigner with seed byte `seed` and multisig account
-    /// `account`.
-    pub(crate) fn signing_key(seed: u8, account: u32) -> CosignerKeys {
-        CosignerKeys::new(
-            &[seed; 32],
-            NetworkType::Test,
-            AccountId::try_from(account).unwrap(),
-        )
-        .unwrap()
-    }
-
     pub(crate) const VECTOR: [(u8, u32, [&str; 2], &str); 3] = [
         (
             1,
@@ -999,22 +869,6 @@ pub(crate) mod tests {
             let bytes = armor::read(MessageType::KeyBatch, text.as_bytes()).unwrap();
             assert_eq!(KeyBatch::decode(&bytes), Ok(batch));
         }
-        let alice = policy.cosigners()[0].clone();
-        let confirm = PolicyConfirm::sign(
-            NetworkType::Test,
-            policy.id(),
-            *alice.id(),
-            &mut signing_key(1, 0),
-        )
-        .unwrap();
-        assert_eq!(
-            PolicyConfirm::decode(&confirm.encode()),
-            Ok(confirm.clone())
-        );
-        // Only the cosigner's key at index 0 gives a valid confirmation.
-        assert!(confirm.is_signed_by(&alice.keys()[0]));
-        assert!(!confirm.is_signed_by(&alice.keys()[1]));
-        assert!(!confirm.is_signed_by(&policy.cosigners()[1].keys()[0]));
     }
 
     #[test]

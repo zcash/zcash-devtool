@@ -143,17 +143,16 @@ ephemeral = true
                  if line.startswith("Policy ID: "))
         )
     policy_id, = policy_ids
-    confirmations = []
+    # A wallet shows no address of a policy that it has not accepted.
+    early = multisig(
+        "Alice", "address", policy, "--index", "0", "--policy-backed-up", check=False,
+    )
+    assert early.returncode != 0, early.stdout
     for name in COSIGNERS:
-        confirmation = directory / f"{name}.confirm"
-        multisig(
-            name, "accept", "-i", identity(name), policy, "--policy-id", policy_id,
-            "--out", confirmation,
-        )
-        confirmations.append(confirmation)
+        multisig(name, "accept", "-i", identity(name), policy, "--policy-id", policy_id)
     addresses = {
         multisig(
-            name, "address", policy, *confirmations, "--index", "0", "--policy-backed-up",
+            name, "address", policy, "--index", "0", "--policy-backed-up",
         ).stdout.strip().splitlines()[-1]
         for name in COSIGNERS
     }

@@ -147,7 +147,7 @@ fn address_index(policy: &Policy, index: u32) -> Result<PqKeyIndex, MultisigErro
 /// The key index `index` of `policy`, after a check that this wallet showed the address
 /// there with `address`.
 ///
-/// ZIP 48 lets a wallet show an address only after every cosigner confirmed the policy, the
+/// ZIP 48 lets a wallet show an address only after the wallet accepted the policy, the
 /// user confirmed a backup of the policy, and the wallet recorded the index. `address`
 /// makes these checks and records the index, so a recorded index passed them.
 fn shown_address_index(

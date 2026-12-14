@@ -24,17 +24,24 @@
 //! database while it holds such a record, unless the user confirms the loss. The cosigners
 //! exchange the messages of [`messages`] as files or as text.
 //!
-//! Two checks protect a cosigner from a dishonest coordinator. First, `accept` records a
-//! policy only with the policy ID that the cosigners compared over a second channel.
-//! Second, each confirmation is signed with the cosigner's key at key index 0, so nobody
-//! else can confirm for a cosigner.
+//! The coordinator makes the policy, so it could replace keys or change the threshold.
+//! Three checks protect a cosigner:
+//! - `accept` derives this wallet's keys from its seed and compares them with the policy,
+//!   as ZIP 48 requires. A replaced own key is refused.
+//! - `accept` records a policy only with the policy ID that the cosigners compared over a
+//!   second channel. A policy that differs between two cosigners has two IDs.
+//! - `accept` prints the threshold and the cosigners. Only the user can see an extra
+//!   cosigner or a lower threshold that every cosigner received.
+//!
+//! No cosigner sends a confirmation to the others: ZIP 48 has no such message, and a
+//! confirmation that is signed by a key of the policy proves nothing against the party
+//! that made the policy.
 
 mod keys;
 mod messages;
 mod spend;
 mod store;
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -51,7 +58,7 @@ use zip32::fingerprint::SeedFingerprint;
 use self::keys::{CosignerKeys, KeyError, address, address_commitment};
 use self::messages::{
     Cosigner, CosignerId, KeyBatch, MAX_BATCH_KEYS, MessageError, MessageType, Name,
-    PQ_SCRIPT_TYPE, Policy, PolicyConfirm, armor,
+    PQ_SCRIPT_TYPE, Policy, armor,
 };
 use self::store::{Recorded, SqliteThresholdStore, StoreError, ThresholdStore};
 use super::{WalletSeed, load_wallet_seed};
@@ -66,10 +73,10 @@ pub(crate) enum Command {
     /// (coordinator).
     Create(Create),
     /// Check this wallet's keys in a policy and print the policy ID. With `--policy-id`,
-    /// also record the policy and write a signed confirmation for the other cosigners.
+    /// also record the policy.
     Accept(Accept),
-    /// Check the confirmations of every cosigner, record the address index, and print the
-    /// address. Run `accept` first.
+    /// Record the address index and print the address of an accepted policy. Run `accept`
+    /// first.
     Address(AddressCommand),
     /// List the policies that this wallet accepted.
     List,
@@ -160,20 +167,15 @@ pub(crate) struct Accept {
     policy: PathBuf,
     /// The policy ID that you compared with every other cosigner over a second channel.
     /// Without this option, the command only checks the policy and prints its ID. With it,
-    /// the command records the policy and writes the signed confirmation.
+    /// the command records the policy.
     #[arg(long)]
     policy_id: Option<String>,
-    #[command(flatten)]
-    output: Output,
 }
 
 #[derive(Debug, Args)]
 pub(crate) struct AddressCommand {
     /// The policy file of the threshold wallet.
     policy: PathBuf,
-    /// The confirmation files of all cosigners.
-    #[arg(required = true, num_args = 1..)]
-    confirmations: Vec<PathBuf>,
     /// The index of the address.
     #[arg(long, default_value_t = 0)]
     index: u32,
@@ -211,14 +213,6 @@ pub(crate) enum MultisigError {
     /// The policy holds more own keys than the wallet issued for the account.
     #[error("the policy holds {in_policy} keys of this account, but the wallet issued {issued}")]
     MoreKeysThanIssued { issued: u32, in_policy: usize },
-    /// A confirmation is for another policy or another network.
-    #[error("a confirmation is for another policy or another network")]
-    ConfirmationForOtherPolicy,
-    /// The signature of a confirmation is not by the cosigner's key at index 0.
-    #[error(
-        "the confirmation of {0} has no valid signature by that cosigner's key; do not use this policy"
-    )]
-    ConfirmationNotSigned(String),
     /// The given policy ID is not 64 hexadecimal characters.
     #[error("--policy-id must be 64 hexadecimal characters")]
     MalformedPolicyId,
@@ -227,12 +221,6 @@ pub(crate) enum MultisigError {
         "--policy-id is not the ID of this policy file; do not accept it, and ask the coordinator which policy is correct"
     )]
     PolicyIdMismatch,
-    /// A confirmation is from a seed and account that are not a cosigner of the policy.
-    #[error("a confirmation is not from a cosigner of the policy")]
-    ConfirmationFromNonCosigner,
-    /// Some cosigners did not confirm.
-    #[error("no confirmation from: {0}; give the confirmation file of each cosigner")]
-    MissingConfirmations(String),
     /// This wallet has not accepted the policy.
     #[error("this wallet has not accepted the policy; run `accept` first")]
     NotAccepted,
@@ -241,7 +229,7 @@ pub(crate) enum MultisigError {
     NoAddressAtIndex(u32),
     /// This wallet has not shown the address at this index with `address`.
     #[error(
-        "this wallet has not shown the address at index {0}; show it with `address` first, which checks the confirmations and the backup"
+        "this wallet has not shown the address at index {0}; show it with `address` first, which checks that the policy is accepted and backed up"
     )]
     AddressNotShown(u32),
     /// The user has not confirmed a backup of the policy.
@@ -523,78 +511,15 @@ impl Accept {
             eprintln!("This wallet had already accepted this policy.");
         }
         eprintln!(
-            "Send the confirmation to every other cosigner. Keep a backup of the policy with your seed backup: the seed alone does not recover any address."
+            "This wallet accepted the policy. Keep a backup of the policy with your seed backup: the seed alone does not recover any address."
         );
-        let mut keys = CosignerKeys::new(
-            wallet.seed.expose_secret(),
-            wallet.network.network_type(),
-            own.id().account(),
-        )
-        .map_err(MultisigError::from)?;
-        let confirm = PolicyConfirm::sign(policy.network(), policy.id(), *own.id(), &mut keys)
-            .map_err(MultisigError::from)?;
-        write_message(&self.output, MessageType::PolicyConfirm, &confirm.encode())
-    }
-}
-
-/// Checks that every cosigner of `policy` confirmed it, and nobody else.
-fn check_confirmations(
-    policy: &Policy,
-    confirmations: &[PolicyConfirm],
-) -> Result<(), MultisigError> {
-    let id = policy.id();
-    let mut confirmed = BTreeSet::new();
-    for confirmation in confirmations {
-        if confirmation.network() != policy.network() || *confirmation.policy_id() != id {
-            return Err(MultisigError::ConfirmationForOtherPolicy);
-        }
-        let cosigner = policy
-            .cosigner(confirmation.cosigner())
-            .ok_or(MultisigError::ConfirmationFromNonCosigner)?;
-        // A policy gives every cosigner at least one key, so the first key exists.
-        if !cosigner
-            .keys()
-            .first()
-            .is_some_and(|key| confirmation.is_signed_by(key))
-        {
-            return Err(MultisigError::ConfirmationNotSigned(
-                cosigner.name().as_str().into(),
-            ));
-        }
-        confirmed.insert((
-            confirmation.cosigner().seed_fingerprint().to_bytes(),
-            u32::from(confirmation.cosigner().account()),
-        ));
-    }
-    let missing: Vec<&str> = policy
-        .cosigners()
-        .iter()
-        .filter(|cosigner| {
-            !confirmed.contains(&(
-                cosigner.id().seed_fingerprint().to_bytes(),
-                u32::from(cosigner.id().account()),
-            ))
-        })
-        .map(|cosigner| cosigner.name().as_str())
-        .collect();
-    if missing.is_empty() {
         Ok(())
-    } else {
-        Err(MultisigError::MissingConfirmations(missing.join(", ")))
     }
 }
 
 impl AddressCommand {
     fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
         let policy = Policy::decode(&read_message(&self.policy, MessageType::Policy)?)?;
-        let mut confirmations = Vec::with_capacity(self.confirmations.len());
-        for path in &self.confirmations {
-            confirmations.push(
-                PolicyConfirm::decode(&read_message(path, MessageType::PolicyConfirm)?)
-                    .with_context(|| format!("Reading {}", path.display()))?,
-            );
-        }
-        check_confirmations(&policy, &confirmations)?;
         let index = PqKeyIndex::from_u32(self.index)
             .filter(|index| {
                 usize::try_from(index.to_u32()).is_ok_and(|i| i < policy.address_count())
@@ -620,9 +545,10 @@ impl AddressCommand {
         let commitment = address_commitment(&policy, index)
             .ok_or(MultisigError::NoAddressAtIndex(self.index))?;
         eprintln!(
-            "All {} cosigners confirmed policy {}. Address index {}, script commitment {}.",
-            policy.cosigners().len(),
+            "Policy {}, {} of {} cosigners. Address index {}, script commitment {}.",
             id,
+            policy.required(),
+            policy.cosigners().len(),
             self.index,
             hex::encode(commitment.as_bytes()),
         );
@@ -671,74 +597,8 @@ fn list(wallet_dir: Option<&String>) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use self::messages::tests::{signing_key, vector_policy};
+    use self::messages::tests::vector_policy;
     use super::*;
-
-    #[test]
-    fn address_needs_a_confirmation_from_every_cosigner() {
-        let policy = vector_policy();
-        // The vector cosigners: seed byte and multisig account.
-        let seeds = [(1, 0), (2, 0), (3, 1)];
-        let all: Vec<_> = policy
-            .cosigners()
-            .iter()
-            .zip(seeds)
-            .map(|(cosigner, (seed, account))| {
-                PolicyConfirm::sign(
-                    policy.network(),
-                    policy.id(),
-                    *cosigner.id(),
-                    &mut signing_key(seed, account),
-                )
-                .unwrap()
-            })
-            .collect();
-        // A confirmation of Alice that Bob's key signed is refused.
-        let forged = PolicyConfirm::sign(
-            policy.network(),
-            policy.id(),
-            *policy.cosigners()[0].id(),
-            &mut signing_key(2, 0),
-        )
-        .unwrap();
-        assert_eq!(
-            check_confirmations(&policy, &[forged]),
-            Err(MultisigError::ConfirmationNotSigned("Alice".into()))
-        );
-        assert_eq!(check_confirmations(&policy, &all), Ok(()));
-        assert_eq!(
-            check_confirmations(&policy, &all[1..]),
-            Err(MultisigError::MissingConfirmations("Alice".into()))
-        );
-        let stranger = CosignerId::new(
-            SeedFingerprint::from_seed(&[9; 32]).unwrap(),
-            zip32::AccountId::ZERO,
-        );
-        assert_eq!(
-            check_confirmations(
-                &policy,
-                &[PolicyConfirm::sign(
-                    policy.network(),
-                    policy.id(),
-                    stranger,
-                    &mut signing_key(9, 0)
-                )
-                .unwrap()]
-            ),
-            Err(MultisigError::ConfirmationFromNonCosigner)
-        );
-        let other = PolicyConfirm::sign(
-            policy.network(),
-            messages::PolicyId::from_bytes([0; 32]),
-            *policy.cosigners()[0].id(),
-            &mut signing_key(1, 0),
-        )
-        .unwrap();
-        assert_eq!(
-            check_confirmations(&policy, &[other]),
-            Err(MultisigError::ConfirmationForOtherPolicy)
-        );
-    }
 
     #[test]
     fn the_own_cosigner_is_found_by_seed_fingerprint() {
