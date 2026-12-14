@@ -3,9 +3,13 @@
 Three wallets set up the threshold wallet, each confirming the batch digests of the other
 two, one of them pays to its first address, and two of the three sign a payment out of it. The test also checks that one signature is not
 sufficient.
+
+With `--device-emulator`, Alice uses a hardware signer. Her wallet holds no seed: it gets
+her keys from the device code with a key request, and the device code signs for her.
 """
 
 import argparse
+import hashlib
 from contextlib import ExitStack
 import json
 from pathlib import Path
@@ -27,6 +31,11 @@ from bonsai_regtest import (
 
 COSIGNERS = ("Alice", "Bob", "Carol")
 REQUIRED = 2
+# The cosigner that uses a hardware signer when the test runs with a device emulator.
+HARDWARE_COSIGNER = "Alice"
+# The wallet that stands for the hardware signer: only its seed and its viewing key are
+# used, to run the device code and to make the wallet of the cosigner.
+DEVICE_WALLET = "AliceDevice"
 # The seconds that one wallet command can take. A debug build signs slowly.
 COMMAND_TIMEOUT = 300
 
@@ -116,24 +125,83 @@ ephemeral = true
             return False
 
     wait_until_ready(lightwalletd, lightwalletd_ready)
-    for name in COSIGNERS:
+    hardware = HARDWARE_COSIGNER if args.device_emulator else None
+    # The wallet that pays to the threshold wallet and submits the transactions. It needs
+    # a seed, so it is not the wallet of the hardware cosigner.
+    payer = "Bob" if hardware else "Alice"
+    for name in (DEVICE_WALLET if name == hardware else name for name in COSIGNERS):
         wallet(
             name, "init", "--name", name, "-i", identity(name), "-n", "regtest",
             "--activation-heights", wallet_config, "-s", server,
+        )
+
+    def run_device(request, answer):
+        # The device code gets the PCZT that the wallet would show as QR codes, and the
+        # seed of the hardware signer. It prints what the device shows, and writes the
+        # PCZT that the wallet would scan.
+        device = subprocess.run(
+            [args.device_emulator, device_seed.hex(), request, answer],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            timeout=COMMAND_TIMEOUT,
+        )
+        assert device.returncode == 0, device.stderr
+        print(device.stdout, flush=True)
+        return device.stdout
+
+    if hardware:
+        mnemonic = wallet(
+            DEVICE_WALLET, "display-mnemonic", "-i", identity(DEVICE_WALLET), "--enable",
+        ).stdout.strip()
+        assert len(mnemonic.split()) == 24, "the wallet did not print its recovery phrase"
+        device_seed = hashlib.pbkdf2_hmac("sha512", mnemonic.encode(), b"mnemonic", 2048)
+        # The ZIP 32 seed fingerprint.
+        fingerprint = hashlib.blake2b(
+            bytes([len(device_seed)]) + device_seed, digest_size=32,
+            person=b"Zcash_HD_Seed_FP",
+        ).hexdigest()
+        viewing_key = next(
+            line.split(": ", 1)[1]
+            for line in wallet(DEVICE_WALLET, "list-accounts").stdout.splitlines()
+            if line.strip().startswith("UFVK: ")
+        )
+        # The wallet of the hardware cosigner holds the viewing key and no seed.
+        wallet(
+            hardware, "init-fvk", "--name", hardware, "--fvk", viewing_key,
+            "--seed-fingerprint", fingerprint, "--hd-account-index", "0",
+            "--activation-heights", wallet_config, "-s", server,
+        )
+
+    def batch_digest(issued):
+        return next(
+            line.split(": ", 1)[1] for line in issued.stderr.splitlines()
+            if line.startswith("Batch digest: ")
         )
 
     # Set up the threshold wallet. Each cosigner keeps the digest of its batch, to read it
     # out to the others.
     digests = {}
     for name in COSIGNERS:
-        issued = multisig(
-            name, "key-batch", "-i", identity(name), "--name", name, "--count", "2",
-            "--out", directory / f"{name}.batch",
-        )
-        digests[name] = next(
-            line.split(": ", 1)[1] for line in issued.stderr.splitlines()
-            if line.startswith("Batch digest: ")
-        )
+        if name != hardware:
+            digests[name] = batch_digest(multisig(
+                name, "key-batch", "-i", identity(name), "--name", name, "--count", "2",
+                "--out", directory / f"{name}.batch",
+            ))
+            continue
+        request = directory / f"{name}.key-request.pczt"
+        answer = directory / f"{name}.key-answer.pczt"
+        multisig(name, "hardware-key-request", "--name", name, "--count", "2", "--out", request)
+        # The request holds no key yet.
+        early = multisig(name, "hardware-key-batch", request, check=False)
+        assert early.returncode != 0 and "holds no answer" in early.stderr, early.stderr
+        shown = run_device(request, answer)
+        assert "Export 2 post-quantum public key(s): threshold wallet (ZIP 48)" in shown, shown
+        assert "account 0, key index 0 to 1" in shown, shown
+        digests[name] = batch_digest(multisig(
+            name, "hardware-key-batch", answer, "--out", directory / f"{name}.batch",
+        ))
+
+    def own_keys(name):
+        return ("--hardware",) if name == hardware else ("-i", identity(name))
     policy = directory / "treasury.policy"
     devtool(
         "wallet", "bonsai", "multisig", "create", "--name", "Treasury",
@@ -142,7 +210,7 @@ ephemeral = true
     )
     policy_ids = set()
     for name in COSIGNERS:
-        shown = multisig(name, "check", "-i", identity(name), policy).stdout
+        shown = multisig(name, "check", *own_keys(name), policy).stdout
         assert f"Signatures required: {REQUIRED} of {len(COSIGNERS)}" in shown
         # `check` shows the digest of each cosigner's batch, which the others confirm.
         for cosigner, digest in digests.items():
@@ -172,19 +240,19 @@ ephemeral = true
     # `accept` refuses while the digest of another cosigner is not confirmed, and it
     # refuses a threshold other than the agreed one.
     unconfirmed = multisig(
-        "Alice", "accept", "-i", identity("Alice"), policy, "--policy-id", policy_id,
+        "Alice", "accept", *own_keys("Alice"), policy, "--policy-id", policy_id,
         "--threshold", threshold, "--confirmed", "Bob", check=False,
     )
     assert unconfirmed.returncode != 0 and "Carol" in unconfirmed.stderr, unconfirmed.stderr
     other_threshold = multisig(
-        "Alice", "accept", "-i", identity("Alice"), policy, "--policy-id", policy_id,
+        "Alice", "accept", *own_keys("Alice"), policy, "--policy-id", policy_id,
         "--threshold", f"1-of-{len(COSIGNERS)}", *confirmations("Alice"), check=False,
     )
     assert other_threshold.returncode != 0, other_threshold.stdout
     assert "the cosigners agreed on 1-of-3" in other_threshold.stderr, other_threshold.stderr
     for name in COSIGNERS:
         multisig(
-            name, "accept", "-i", identity(name), policy, "--policy-id", policy_id,
+            name, "accept", *own_keys(name), policy, "--policy-id", policy_id,
             "--threshold", threshold, *confirmations(name),
         )
     addresses = {
@@ -197,8 +265,8 @@ ephemeral = true
     assert threshold_address.startswith("turegtest1"), threshold_address
     print(f"Threshold address at index 0: {threshold_address}", flush=True)
 
-    # Give Alice a legacy coin.
-    derivation = wallet("Alice", "derive-path", "-i", identity("Alice"), "transparent", "m/44'/1'/0'/0/0")
+    # Give the payer a legacy coin.
+    derivation = wallet(payer, "derive-path", "-i", identity(payer), "transparent", "m/44'/1'/0'/0/0")
     address = next(
         line.split(": ", 1)[1] for line in derivation.stdout.splitlines()
         if line.startswith(" - P2PKH address: ")
@@ -214,7 +282,7 @@ ephemeral = true
         # GetLightdInfo is cached by lightwalletd, including its branch ID.
         wait_until_ready(
             lightwalletd,
-            lambda: json.loads(wallet("Alice", "get-info", "-s", server).stdout)["chain_tip_height"]
+            lambda: json.loads(wallet(payer, "get-info", "-s", server).stdout)["chain_tip_height"]
             == tip_height,
         )
         return tip_height
@@ -248,10 +316,10 @@ ephemeral = true
         wait_until_ready(lightwalletd, scanned_tip)
 
     def pay(value):
-        """Alice pays `value` zatoshis to the threshold address with the normal `send`."""
-        sync("Alice")
+        """The payer pays `value` zatoshis to the threshold address with the normal `send`."""
+        sync(payer)
         sent = wallet(
-            "Alice", "send", "-i", identity("Alice"), "--address", threshold_address,
+            payer, "send", "-i", identity(payer), "--address", threshold_address,
             "--value", str(value), "-s", server,
         )
         txid = sent.stdout.strip().splitlines()[-1]
@@ -264,10 +332,10 @@ ephemeral = true
         print(f"payment of {value} zatoshis mined: {txid}", flush=True)
         return (txid, coin["n"])
 
-    # No command of the threshold wallet pays to it. Alice shields her coin, then pays to
+    # No command of the threshold wallet pays to it. The payer shields its coin, then pays to
     # the threshold address twice with `wallet send`, as to any address.
-    sync("Alice")
-    wallet("Alice", "shield", "-i", identity("Alice"), "-s", server)
+    sync(payer)
+    wallet(payer, "shield", "-i", identity(payer), "-s", server)
     # A shielded note is spendable after 10 confirmations.
     rpc(rpc_port, "generate", 10)
     payments = (60_000_000, 40_000_000)
@@ -294,7 +362,19 @@ ephemeral = true
     )
     assert empty.returncode != 0 and "no unspent coin" in empty.stderr, empty.stderr
 
+    def sign_on_device(name):
+        # The device code signs in place of the wallet.
+        signed = directory / f"spend.{name}.pczt"
+        shown = run_device(proposal, signed)
+        # The device shows the threshold wallet, the recipient and the fee.
+        assert f"From: {REQUIRED}-of-{len(COSIGNERS)} threshold wallet" in shown, shown
+        assert f"To: {address} " in shown, shown
+        assert "[Mine]" in shown and "Fee: " in shown, shown
+        return signed
+
     def sign(name):
+        if name == hardware:
+            return sign_on_device(name)
         signed = directory / f"spend.{name}.pczt"
         # Without a terminal and without --yes, `sign` shows the payments, refuses and
         # writes nothing.
@@ -356,6 +436,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for binary in ("devtool", "zebrad", "lightwalletd"):
         parser.add_argument(f"--{binary}", type=Path, required=True)
+    parser.add_argument(
+        "--device-emulator", type=Path,
+        help="The `pq_device` example of the Keystone firmware. With it, the wallet of "
+             "Alice holds no seed: the device code gives her keys and signs for her.",
+    )
     args = parser.parse_args()
     for binary in ("devtool", "zebrad", "lightwalletd"):
         setattr(args, binary, getattr(args, binary).resolve(strict=True))

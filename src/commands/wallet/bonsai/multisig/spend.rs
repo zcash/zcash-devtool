@@ -420,13 +420,13 @@ fn shown_outputs<P: Parameters>(
 }
 
 /// Reads a PCZT file.
-fn read_pczt(path: &Path) -> anyhow::Result<Pczt> {
+pub(super) fn read_pczt(path: &Path) -> anyhow::Result<Pczt> {
     let bytes = fs::read(path).with_context(|| format!("Reading {}", path.display()))?;
     Ok(Pczt::parse(&bytes).map_err(|error| SpendError::MalformedPczt(format!("{error:?}")))?)
 }
 
 /// Writes a PCZT to a new file. The command fails if the file exists.
-fn write_pczt(pczt: Pczt, path: &Path) -> anyhow::Result<()> {
+pub(super) fn write_pczt(pczt: Pczt, path: &Path) -> anyhow::Result<()> {
     let bytes = pczt.serialize().map_err(pczt_error("encoding the PCZT"))?;
     let mut file = fs::OpenOptions::new()
         .write(true)
