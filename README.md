@@ -253,6 +253,41 @@ python3 tests/bonsai_multisig_regtest.py --devtool target/debug/zcash-devtool \
   --zebrad /path/to/zebrad --lightwalletd /path/to/lightwalletd
 ```
 
+#### A cosigner with a hardware signer
+
+A *hardware signer* is a separate device that holds the seed of a cosigner, for example a Keystone. The devtool wallet of that cosigner holds no seed: make it with `wallet init-fvk`, with the seed fingerprint of the device (`--seed-fingerprint`) and `--hd-account-index`. On regtest, also give `--activation-heights`, as for `wallet init`. The device needs firmware that supports Bonsai keys and the key request of the `pczt` crate.
+
+The hardware signer and the wallet exchange PCZTs as QR codes. `pczt to-qr` and `pczt from-qr` need a build with the `pczt-qr` feature.
+
+Three steps change for this cosigner. The other steps are the same.
+
+```sh
+# 1. In place of key-batch: the wallet issues the multisig account and asks the hardware
+#    signer for the keys. The hardware signer shows the request and returns its public keys.
+zcash-devtool wallet -w "$wallet" bonsai multisig hardware-key-request --name Alice --count 3 \
+  --out alice.key-request.pczt
+zcash-devtool pczt to-qr alice.key-request.pczt
+zcash-devtool pczt from-qr --output alice.key-answer.pczt
+#    hardware-key-batch prints the batch digest, as key-batch does.
+zcash-devtool wallet -w "$wallet" bonsai multisig hardware-key-batch alice.key-answer.pczt \
+  --out alice.batch
+# 3 and 4. check and accept take --hardware in place of the age identity. They compare the
+#    policy with the keys that hardware-key-batch recorded. The other options of accept
+#    are the same.
+zcash-devtool wallet -w "$wallet" bonsai multisig check --hardware treasury.policy
+zcash-devtool wallet -w "$wallet" bonsai multisig accept --hardware treasury.policy \
+  --policy-id "$policy_id" --threshold 2-of-3 --confirmed Bob --confirmed Carol
+# 8. In place of sign: the hardware signer shows the payment and the fee, and signs.
+zcash-devtool pczt to-qr spend.pczt
+zcash-devtool pczt from-qr --output spend.alice.pczt
+```
+
+Nothing in the answer of step 1 proves which party wrote the keys. Scan the answer straight from the screen of the hardware signer, and do not take it from another party. The wallet accepts only the answer to a request that it made, and it records the keys. If a later answer for the same multisig account holds another key, `hardware-key-batch` refuses it.
+
+The wallet of this cosigner holds no seed, so it cannot pay with `wallet send`. Any other wallet can pay to the address.
+
+With `--device-emulator`, the regtest test runs this flow for Alice: her wallet holds no seed, and the `pq_device` example of the Keystone firmware gives her keys and signs for her.
+
 ### Video tutorial of Zcash Devtool
 Kris Nuttycombe (@nuttycom) presented this tool during ZconVI. The session is available
 on Youtube [here](https://www.youtube.com/watch?v=5gvQF5oFT8E)

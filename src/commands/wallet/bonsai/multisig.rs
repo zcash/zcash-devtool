@@ -11,6 +11,8 @@
 //!   the key batches and makes the policy.
 //! - A *multisig account* is the account number in the key path below. It is not the
 //!   account of the devtool wallet that `--account` selects.
+//! - A *hardware signer* is a separate device that holds the seed of a cosigner, for
+//!   example a Keystone. The wallet of that cosigner holds no seed. See [`hardware`].
 //!
 //! Each cosigner uses a separate multisig account for each threshold wallet that it joins.
 //! Its key at key index `i` of that account is at `m_pq / 48' / coin_type' / account' /
@@ -27,7 +29,9 @@
 //! The coordinator makes the policy, so it could replace keys or change the threshold.
 //! These checks protect a cosigner:
 //! - `check` derives this wallet's keys from its seed and compares them with the policy,
-//!   as ZIP 48 requires. A replaced own key is refused. `check` records nothing.
+//!   as ZIP 48 requires. A replaced own key is refused. `check` records nothing. With
+//!   `--hardware`, the wallet holds no seed: `check` compares the policy with the keys
+//!   that the hardware signer derived and that `hardware-key-batch` recorded.
 //! - `key-batch` prints the digest of the batch ([`messages::BatchDigest`]), and `check`
 //!   prints the digest of each cosigner's batch as the policy holds it. Each cosigner
 //!   reads its digest out to the others over a channel that authenticates it. `accept`
@@ -46,6 +50,7 @@
 //! a confirmation that is signed by a key of the policy proves nothing against the party
 //! that made the policy.
 
+mod hardware;
 mod keys;
 mod messages;
 mod spend;
@@ -61,6 +66,7 @@ use anyhow::Context;
 use clap::{Args, Subcommand, ValueEnum};
 use secrecy::ExposeSecret;
 use time::OffsetDateTime;
+use transparent::bundle::pq::bonsai::PublicKey;
 use uuid::Uuid;
 use zcash_keys::keys::transparent::pq::PqKeyIndex;
 use zcash_protocol::consensus::{NetworkConstants, NetworkType, Parameters};
@@ -72,7 +78,7 @@ use self::messages::{
     PQ_SCRIPT_TYPE, Policy, armor,
 };
 use self::store::{Recorded, SqliteThresholdStore, StoreError, ThresholdStore};
-use super::{WalletSeed, load_wallet_seed};
+use super::{SeedAccount, WalletSeed, load_seed_account, load_wallet_seed};
 use crate::data::get_db_paths;
 
 #[derive(Debug, Subcommand)]
@@ -80,6 +86,13 @@ pub(crate) enum Command {
     /// Issue a new multisig account for a threshold wallet, and write its key batch for
     /// the coordinator (the cosigner who collects the key batches).
     KeyBatch(KeyBatchCommand),
+    /// Issue a new multisig account for a threshold wallet, and write the PCZT that asks
+    /// a hardware signer for the keys of the account. Use this command in place of
+    /// `key-batch` when the seed is in a hardware signer.
+    HardwareKeyRequest(HardwareKeyRequest),
+    /// Read the keys that the hardware signer returned for `hardware-key-request`, record
+    /// them, and write the key batch for the coordinator.
+    HardwareKeyBatch(HardwareKeyBatch),
     /// Make the policy of a threshold wallet from the key batches of its cosigners
     /// (coordinator).
     Create(Create),
@@ -159,6 +172,91 @@ pub(crate) struct KeyBatchCommand {
 }
 
 #[derive(Debug, Args)]
+pub(crate) struct HardwareKeyRequest {
+    /// The UUID of the wallet account, required if the wallet has more than one account.
+    /// The account records the seed fingerprint of the hardware signer.
+    #[arg(long)]
+    account: Option<Uuid>,
+    /// The name of this cosigner, as the other cosigners will see it (at most 32 bytes).
+    #[arg(long)]
+    name: String,
+    /// The number of keys (at most 100). The threshold wallet can give out as many
+    /// addresses as the cosigner with the fewest keys has keys. This version cannot add
+    /// keys later.
+    #[arg(long, default_value_t = 1)]
+    count: usize,
+    /// The new file to write: the PCZT that asks the hardware signer for its keys. Show
+    /// it to the hardware signer with `pczt to-qr`.
+    #[arg(long)]
+    out: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct HardwareKeyBatch {
+    /// The UUID of the wallet account, required if the wallet has more than one account.
+    #[arg(long)]
+    account: Option<Uuid>,
+    /// The PCZT file that the hardware signer returned for `hardware-key-request`. Bring
+    /// it straight from the hardware signer to this wallet, for example with
+    /// `pczt from-qr`: nothing in the file proves which party wrote the keys.
+    answer: PathBuf,
+    #[command(flatten)]
+    output: Output,
+}
+
+/// The wallet account of a cosigner, and the source of the keys of the cosigner.
+#[derive(Debug, Args)]
+struct OwnKeyArgs {
+    /// The UUID of the wallet account, required if the wallet has more than one account.
+    #[arg(long)]
+    account: Option<Uuid>,
+    /// The age identity file used with this wallet. The wallet derives the keys of the
+    /// cosigner from its seed.
+    #[arg(short, long, required_unless_present = "hardware")]
+    identity: Option<String>,
+    /// The seed is in a hardware signer. The wallet uses the keys that the hardware
+    /// signer derived and that `hardware-key-batch` recorded.
+    #[arg(long, conflicts_with = "identity")]
+    hardware: bool,
+}
+
+/// The wallet of a cosigner, with the source of the keys of the cosigner.
+enum OwnWallet {
+    /// The wallet holds the seed, and derives the keys.
+    Seed(WalletSeed),
+    /// A hardware signer holds the seed. The wallet recorded the keys that it returned.
+    Hardware(SeedAccount),
+}
+
+impl OwnWallet {
+    fn network(&self) -> NetworkType {
+        match self {
+            Self::Seed(wallet) => wallet.network.network_type(),
+            Self::Hardware(account) => account.network.network_type(),
+        }
+    }
+
+    fn fingerprint(&self) -> &SeedFingerprint {
+        match self {
+            Self::Seed(wallet) => &wallet.fingerprint,
+            Self::Hardware(account) => &account.fingerprint,
+        }
+    }
+}
+
+impl OwnKeyArgs {
+    fn load(&self, wallet_dir: Option<&String>) -> anyhow::Result<OwnWallet> {
+        Ok(match &self.identity {
+            Some(identity) => {
+                OwnWallet::Seed(load_wallet_seed(self.account, identity, wallet_dir, false)?)
+            }
+            // clap requires `--hardware` when `--identity` is absent.
+            None => OwnWallet::Hardware(load_seed_account(self.account, wallet_dir, false)?),
+        })
+    }
+}
+
+#[derive(Debug, Args)]
 pub(crate) struct Create {
     /// The name of the threshold wallet (at most 32 bytes).
     #[arg(long)]
@@ -178,7 +276,7 @@ pub(crate) struct Create {
 #[derive(Debug, Args)]
 pub(crate) struct Check {
     #[command(flatten)]
-    seed: SeedArgs,
+    keys: OwnKeyArgs,
     /// The policy file from the coordinator.
     policy: PathBuf,
 }
@@ -186,7 +284,7 @@ pub(crate) struct Check {
 #[derive(Debug, Args)]
 pub(crate) struct Accept {
     #[command(flatten)]
-    seed: SeedArgs,
+    keys: OwnKeyArgs,
     /// The policy file from the coordinator.
     policy: PathBuf,
     /// The policy ID that `check` printed, after you compared it with every other
@@ -299,6 +397,11 @@ pub(crate) enum MultisigError {
     /// The policy holds more own keys than the wallet issued for the account.
     #[error("the policy holds {in_policy} keys of this account, but the wallet issued {issued}")]
     MoreKeysThanIssued { issued: u32, in_policy: usize },
+    /// The wallet recorded no key of a hardware signer for the multisig account.
+    #[error(
+        "this wallet recorded no key of a hardware signer for multisig account {0}; run `hardware-key-request` and `hardware-key-batch` first, or give --identity if this wallet holds the seed"
+    )]
+    NoHardwareKeys(u32),
     /// The given policy ID is not 64 hexadecimal characters.
     #[error("--policy-id must be 64 hexadecimal characters")]
     MalformedPolicyId,
@@ -355,6 +458,8 @@ impl Command {
     pub(crate) async fn run(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
         match self {
             Self::KeyBatch(command) => command.run(wallet_dir.as_ref()),
+            Self::HardwareKeyRequest(command) => command.run(wallet_dir.as_ref()),
+            Self::HardwareKeyBatch(command) => command.run(wallet_dir.as_ref()),
             Self::Create(command) => command.run(),
             Self::Check(command) => command.run(wallet_dir.as_ref()),
             Self::Accept(command) => command.run(wallet_dir.as_ref()),
@@ -521,6 +626,103 @@ impl KeyBatchCommand {
     }
 }
 
+impl HardwareKeyRequest {
+    fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
+        let wallet = load_seed_account(self.account, wallet_dir, false)?;
+        let network = wallet.network.network_type();
+        let name = Name::new(self.name)?;
+        // A count in this range fits `u32`.
+        let count = u32::try_from(self.count)
+            .ok()
+            .filter(|_| (1..=MAX_BATCH_KEYS).contains(&self.count))
+            .ok_or(MessageError::BatchSize(
+                u64::try_from(self.count).unwrap_or(u64::MAX),
+            ))?;
+        let now = OffsetDateTime::now_utc();
+        let cosigner = with_store(wallet_dir, |store| {
+            let account = store.next_account(&wallet.fingerprint)?;
+            let cosigner = CosignerId::new(wallet.fingerprint, account);
+            store.record_account(&cosigner, &name, count, now)?;
+            Ok(cosigner)
+        })?;
+        let request = hardware::key_request(network, wallet.network.coin_type(), &cosigner, count)?;
+        eprintln!(
+            "Issued multisig account {} with {} keys at {}.",
+            u32::from(cosigner.account()),
+            count,
+            path_of(network, &cosigner),
+        );
+        spend::write_pczt(request, &self.out)?;
+        eprintln!(
+            "Show the request to the hardware signer with `pczt to-qr {}`. Read its answer with `pczt from-qr --output <ANSWER>`. Then run `hardware-key-batch <ANSWER>`.",
+            self.out.display()
+        );
+        Ok(())
+    }
+}
+
+impl HardwareKeyBatch {
+    fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
+        let wallet = load_seed_account(self.account, wallet_dir, false)?;
+        let network = wallet.network.network_type();
+        let answer = spend::read_pczt(&self.answer)?;
+        let now = OffsetDateTime::now_utc();
+        let (batch, recorded) = with_store(wallet_dir, |store| {
+            let accounts = store.issued_accounts(&wallet.fingerprint)?;
+            let (account, keys) = hardware::answered_keys(&answer, network, &accounts)?;
+            let recorded = store.record_hardware_keys(account.cosigner(), &keys, now)?;
+            let batch = KeyBatch::new(
+                network,
+                account.name().clone(),
+                *account.cosigner(),
+                PqKeyIndex::ZERO,
+                keys,
+            )?;
+            Ok((batch, recorded))
+        })?;
+        eprintln!(
+            "{} {} keys of the hardware signer for multisig account {}.",
+            match recorded {
+                Recorded::New => "Recorded",
+                Recorded::AlreadyKnown => "This wallet had already recorded the",
+            },
+            batch.keys().len(),
+            u32::from(batch.cosigner().account()),
+        );
+        write_message(&self.output, MessageType::KeyBatch, &batch.encode())?;
+        eprintln!("Batch digest: {}", batch.digest());
+        eprintln!(
+            "Send the key batch to the coordinator over a channel that authenticates you. Read this digest out to each other cosigner over such a channel, so that each of them can confirm your batch in `accept`."
+        );
+        Ok(())
+    }
+}
+
+/// Checks the keys that `policy` holds for the own cosigner against `expected`: the keys
+/// of the cosigner from its seed, with the key at key index `i` at position `i`.
+///
+/// ZIP 48 requires the check at every index that defines an address; devtool checks every
+/// own key of the policy.
+///
+/// - Outputs: nothing. The errors are [`MultisigError::MoreKeysThanIssued`] if the policy
+///   holds more own keys than `expected`, and [`MultisigError::KeyMismatch`] with the
+///   first key index where the policy holds another key.
+fn compare_own_keys(own: &Cosigner, expected: &[PublicKey]) -> Result<(), MultisigError> {
+    if own.keys().len() > expected.len() {
+        return Err(MultisigError::MoreKeysThanIssued {
+            issued: u32::try_from(expected.len()).unwrap_or(u32::MAX),
+            in_policy: own.keys().len(),
+        });
+    }
+    match (0u32..)
+        .zip(own.keys().iter().zip(expected))
+        .find(|(_, (in_policy, expected))| in_policy != expected)
+    {
+        Some((index, _)) => Err(MultisigError::KeyMismatch(index)),
+        None => Ok(()),
+    }
+}
+
 impl Create {
     fn run(self) -> anyhow::Result<()> {
         let mut batches = Vec::with_capacity(self.batches.len());
@@ -560,40 +762,61 @@ fn own_cosigner<'a>(
 /// Checks the keys of the wallet `wallet` in `policy`, as ZIP 48 requires before a wallet
 /// accepts a policy. `check` and `accept` both make this check.
 ///
-/// - Inputs: `wallet` holds the seed that the keys are derived from.
+/// - Inputs: `wallet` gives the keys of the cosigner. A wallet with a seed derives them. A
+///   wallet of a hardware signer reads the keys that `hardware-key-batch` recorded in the
+///   wallet database in `wallet_dir`.
 /// - Outputs: the cosigner of `policy` that has the seed fingerprint of `wallet`. An error
 ///   if the policy is for another network than the wallet, if no cosigner or more than
-///   one cosigner has that seed fingerprint, or if the seed does not derive a key that the
-///   policy holds for that cosigner.
+///   one cosigner has that seed fingerprint, if the wallet of a hardware signer recorded
+///   no key or fewer keys than the policy holds, or if a key of the policy for that
+///   cosigner is not the key of the wallet at that index.
 /// - Side effects: none.
-fn check_own_keys<'a>(wallet: &WalletSeed, policy: &'a Policy) -> anyhow::Result<&'a Cosigner> {
-    if policy.network() != wallet.network.network_type() {
+fn check_own_keys<'a>(
+    wallet: &OwnWallet,
+    wallet_dir: Option<&String>,
+    policy: &'a Policy,
+) -> anyhow::Result<&'a Cosigner> {
+    if policy.network() != wallet.network() {
         return Err(MultisigError::WalletNetworkMismatch.into());
     }
-    let own = own_cosigner(policy, &wallet.fingerprint)?;
-    // ZIP 48 requires the check at every index that defines an address; devtool checks
-    // every own key of the policy.
-    for (index, key) in (0..).zip(own.keys()) {
-        let index = PqKeyIndex::from_u32(index).ok_or(MessageError::IndexOutOfRange)?;
-        let derived = CosignerKeys::new(
-            wallet.seed.expose_secret(),
-            wallet.network.network_type(),
-            own.id().account(),
-        )
-        .and_then(|cosigner| cosigner.public_key(index))
-        .map_err(MultisigError::from)?;
-        if derived != *key {
-            return Err(MultisigError::KeyMismatch(index.to_u32()).into());
+    let own = own_cosigner(policy, wallet.fingerprint())?;
+    let expected = match wallet {
+        OwnWallet::Seed(wallet) => {
+            let keys = CosignerKeys::new(
+                wallet.seed.expose_secret(),
+                wallet.network.network_type(),
+                own.id().account(),
+            )
+            .map_err(MultisigError::from)?;
+            // ZIP 48 requires the check at every index that defines an address; devtool
+            // checks every own key of the policy.
+            let mut derived = Vec::with_capacity(own.keys().len());
+            for index in 0..own.keys().len() {
+                let index = u32::try_from(index)
+                    .ok()
+                    .and_then(PqKeyIndex::from_u32)
+                    .ok_or(MessageError::IndexOutOfRange)?;
+                derived.push(keys.public_key(index).map_err(MultisigError::from)?);
+            }
+            derived
         }
-    }
+        OwnWallet::Hardware(_) => {
+            let recorded = with_store(wallet_dir, |store| Ok(store.hardware_keys(own.id())?))?;
+            if recorded.is_empty() {
+                return Err(MultisigError::NoHardwareKeys(u32::from(own.id().account())).into());
+            }
+            recorded
+        }
+    };
+    compare_own_keys(own, &expected)?;
     Ok(own)
 }
 
 impl Check {
     fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
-        let wallet = self.seed.load(wallet_dir)?;
+        let wallet = self.keys.load(wallet_dir)?;
         let policy = Policy::decode(&read_message(&self.policy, MessageType::Policy)?)?;
-        check_own_keys(&wallet, &policy)?;
+        check_own_keys(&wallet, wallet_dir, &policy)?;
         print_policy(&policy);
         eprintln!(
             "This wallet's keys in the policy are correct. Nothing is recorded. Hear each other cosigner read out its batch digest over a channel that authenticates it, and compare it with the digest above. Compare the policy ID with every other cosigner over a second channel. Then run `accept --policy-id <ID> --threshold K-of-N`, with the threshold that the cosigners agreed on and `--confirmed <name>` for each other cosigner."
@@ -653,19 +876,21 @@ struct Agreement<'a> {
 
 /// Makes every check that `accept` makes before it records `policy`.
 ///
-/// - Inputs: `wallet` holds the seed of this cosigner. `agreement` is what the user
-///   states about the agreement of the cosigners.
+/// - Inputs: `wallet` gives the keys of this cosigner, as [`check_own_keys`] reads them
+///   from the seed or from the wallet database in `wallet_dir`. `agreement` is what the
+///   user states about the agreement of the cosigners.
 /// - Outputs: the cosigner of `policy` that the wallet is. An error if a check of
 ///   [`check_own_keys`] fails, if the threshold of `policy` is not the agreed threshold,
 ///   if the policy ID is not the ID of `policy`, or if [`check_confirmations`] refuses the
 ///   confirmed names.
 /// - Side effects: none.
 fn verify_acceptance<'a>(
-    wallet: &WalletSeed,
+    wallet: &OwnWallet,
+    wallet_dir: Option<&String>,
     policy: &'a Policy,
     agreement: &Agreement<'_>,
 ) -> anyhow::Result<&'a Cosigner> {
-    let own = check_own_keys(wallet, policy)?;
+    let own = check_own_keys(wallet, wallet_dir, policy)?;
     if Threshold::of(policy) != agreement.threshold {
         return Err(MultisigError::ThresholdMismatch {
             agreed: agreement.threshold,
@@ -686,14 +911,14 @@ fn verify_acceptance<'a>(
 
 impl Accept {
     fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
-        let wallet = self.seed.load(wallet_dir)?;
+        let wallet = self.keys.load(wallet_dir)?;
         let policy = Policy::decode(&read_message(&self.policy, MessageType::Policy)?)?;
         let agreement = Agreement {
             policy_id: &self.policy_id,
             threshold: self.threshold,
             confirmed: &self.confirmed,
         };
-        let own = verify_acceptance(&wallet, &policy, &agreement)?;
+        let own = verify_acceptance(&wallet, wallet_dir, &policy, &agreement)?;
         let now = OffsetDateTime::now_utc();
         let recorded = with_store(wallet_dir, |store| {
             match store.issued_key_count(own.id())? {
@@ -821,14 +1046,14 @@ mod tests {
     use crate::data::Network;
 
     /// The wallet of the cosigner at `position` in [`VECTOR`].
-    fn vector_wallet(position: usize) -> WalletSeed {
+    fn vector_wallet(position: usize) -> OwnWallet {
         let seed = [VECTOR[position].0; 32];
-        WalletSeed {
+        OwnWallet::Seed(WalletSeed {
             network: Network::Test,
             account: AccountId::ZERO,
             fingerprint: SeedFingerprint::from_seed(&seed).unwrap(),
             seed: SecretVec::new(seed.to_vec()),
-        }
+        })
     }
 
     /// The names of `names`, as `--confirmed` gives them.
@@ -854,7 +1079,7 @@ mod tests {
             threshold: threshold.parse().unwrap(),
             confirmed: &confirmed,
         };
-        verify_acceptance(&vector_wallet(1), &policy, &agreement)
+        verify_acceptance(&vector_wallet(1), None, &policy, &agreement)
             .map(|own| own.name().as_str().to_owned())
     }
 
@@ -964,6 +1189,31 @@ mod tests {
         assert!(
             Cli::try_parse_from(["accept", "-i", "identity.txt", "p", "--policy-id", "00"])
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn the_own_keys_of_a_policy_are_checked_against_the_expected_keys() {
+        let policy = vector_policy();
+        let own = &policy.cosigners()[0];
+        let keys = own.keys().to_vec();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(compare_own_keys(own, &keys), Ok(()));
+        // The wallet knows more keys than the policy holds.
+        let more = [keys[0], keys[1], keys[0]];
+        assert_eq!(compare_own_keys(own, &more), Ok(()));
+        // The policy holds another key at key index 1.
+        assert_eq!(
+            compare_own_keys(own, &[keys[0], keys[0]]),
+            Err(MultisigError::KeyMismatch(1))
+        );
+        // The policy holds more own keys than the wallet knows.
+        assert_eq!(
+            compare_own_keys(own, &keys[..1]),
+            Err(MultisigError::MoreKeysThanIssued {
+                issued: 1,
+                in_policy: 2
+            })
         );
     }
 
