@@ -239,6 +239,11 @@ pub(crate) enum MultisigError {
     /// The policy defines no address at this index.
     #[error("the policy defines no address at index {0}; use a lower index")]
     NoAddressAtIndex(u32),
+    /// This wallet has not shown the address at this index with `address`.
+    #[error(
+        "this wallet has not shown the address at index {0}; show it with `address` first, which checks the confirmations and the backup"
+    )]
+    AddressNotShown(u32),
     /// The user has not confirmed a backup of the policy.
     #[error(
         "store a backup copy of the policy file, then run the command again with --policy-backed-up"

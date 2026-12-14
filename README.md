@@ -147,6 +147,7 @@ To pay to the threshold wallet and to spend from it:
 
 ```sh
 # 6. A cosigner pays a legacy P2PKH coin of its own wallet to the address at index 0.
+#    The wallet must have shown that address with `address` (step 5).
 zcash-devtool wallet -w "$wallet" bonsai multisig fund treasury.policy --index 0 -i "$identity" \
   --previous-transaction source.bin --output-index 0 --target-height "$height" --output fund.bin
 zcash-devtool wallet -w "$wallet" bonsai broadcast --transaction fund.bin -s "$server"
@@ -154,7 +155,8 @@ zcash-devtool wallet -w "$wallet" bonsai broadcast --transaction fund.bin -s "$s
 zcash-devtool wallet -w "$wallet" bonsai multisig propose treasury.policy --index 0 \
   --previous-transaction fund.bin --output-index 0 --address "$recipient" \
   --target-height "$height" --out spend.pczt
-# 8. Each signing cosigner signs its own copy. The command signs only coins of this policy.
+# 8. Each signing cosigner signs its own copy. The command signs only coins of this policy,
+#    and shows each payment and the fee first.
 zcash-devtool wallet -w "$wallet" bonsai multisig sign -i "$identity" treasury.policy spend.pczt \
   --out spend.alice.pczt
 # 9. Anyone merges k signed copies, makes the transaction and broadcasts it.
@@ -163,7 +165,7 @@ zcash-devtool wallet -w "$wallet" bonsai multisig finalize spend.combined.pczt -
 zcash-devtool wallet -w "$wallet" bonsai broadcast --transaction spend.bin -s "$server"
 ```
 
-Before a cosigner signs, it must check the payment that `propose` printed: `sign` checks that each input is a coin of the policy, but it does not check the recipient or the amount.
+`sign` checks that each input is a coin of the policy. It then shows each output that is not change to this policy as a payment, with its address and amount, and the fee. It does not ask before it signs: if a payment is wrong, delete the signed file and do not give it to the other cosigners. `sign` refuses a PCZT with a Sapling, Orchard or Ironwood part, because it cannot show that part.
 
 The regtest test runs this whole flow with three wallets and a 2-of-3 policy, and checks that one signature is not sufficient. It needs the same Zebra and lightwalletd builds as the single-key test:
 

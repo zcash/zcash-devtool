@@ -22,7 +22,7 @@ use transparent::{
 };
 use zcash_address::unified::{self, Encoding, PqP2shReceiver, PqScheme, Receiver, Revision, Uitem};
 use zcash_keys::keys::transparent::pq::{
-    PqDerivationError, PqKeyIndex, PqKeyOrigin, PqKeyTree, SeedPqSigner,
+    PqDerivationError, PqKeyIndex, PqKeyOrigin, PqKeyTree, PqSignError, SeedPqSigner,
 };
 use zcash_protocol::consensus::NetworkType;
 use zip32::{AccountId, Scope};
@@ -33,27 +33,24 @@ use super::messages::Policy;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub(crate) enum KeyError {
-    /// ZIP 48 Revision 1 is provisional, and allows no Mainnet key.
-    #[error("no Mainnet key can be derived while ZIP 48 Revision 1 is provisional")]
-    ProvisionalMainnet,
-    /// The seed is not a valid ZIP 32 seed.
-    #[error("the seed is not a valid ZIP 32 seed")]
-    InvalidSeed,
-    /// librustzcash refused to derive the key for another reason.
-    #[error("the key cannot be derived: {0}")]
-    Derivation(String),
-    /// The signer did not return one signature for the request.
-    #[error("the signer did not sign with the cosigner key")]
-    NotSigned,
+    /// librustzcash refused to derive the key.
+    #[error("the key cannot be derived: {0:?}")]
+    Derivation(PqDerivationError),
+    /// The signer holds no key for the request. [`CosignerKeys::sign`] registers the key
+    /// before it signs, so this shows an error in this module.
+    #[error("the signer holds no key for the cosigner key")]
+    NotRegistered,
+    /// The signer failed to sign.
+    #[error("the signer failed: {0:?}")]
+    Signer(PqSignError),
+    /// The signer returned a number of signatures other than one.
+    #[error("the signer returned {0} signatures for one request")]
+    SignatureCount(usize),
 }
 
 impl From<PqDerivationError> for KeyError {
     fn from(error: PqDerivationError) -> Self {
-        match error {
-            PqDerivationError::ProvisionalMainnet => Self::ProvisionalMainnet,
-            PqDerivationError::InvalidSeed => Self::InvalidSeed,
-            other => Self::Derivation(other.to_string()),
-        }
+        Self::Derivation(error)
     }
 }
 
@@ -104,11 +101,16 @@ impl CosignerKeys {
         digest: [u8; 32],
     ) -> Result<Signature, KeyError> {
         let key = self.register(index)?;
-        match self.signer.sign(&[PqSigningRequest::new(key, digest)]) {
-            Ok(PqSigningOutcome::Signed(signatures)) => {
-                signatures.into_iter().next().ok_or(KeyError::NotSigned)
-            }
-            Ok(_) | Err(_) => Err(KeyError::NotSigned),
+        match self
+            .signer
+            .sign(&[PqSigningRequest::new(key, digest)])
+            .map_err(KeyError::Signer)?
+        {
+            PqSigningOutcome::Signed(signatures) => match <[Signature; 1]>::try_from(signatures) {
+                Ok([signature]) => Ok(signature),
+                Err(signatures) => Err(KeyError::SignatureCount(signatures.len())),
+            },
+            PqSigningOutcome::MissingKey(_) => Err(KeyError::NotRegistered),
         }
     }
 
@@ -144,16 +146,16 @@ pub(crate) fn address_commitment(policy: &Policy, index: PqKeyIndex) -> Option<C
 /// The `tu` address at `index` of `policy`: a Unified Address with only the PQ receiver.
 pub(crate) fn address(policy: &Policy, index: PqKeyIndex) -> Option<String> {
     let commitment = address_commitment(policy, index)?;
-    let receiver = PqP2shReceiver::from_parts(PqScheme::BONSAI, *commitment.as_bytes());
-    Some(
-        unified::Address::try_from_items(
-            Revision::R2,
-            vec![Uitem::Data(Receiver::PqP2sh(receiver))],
-        )
+    Some(pq_address(commitment.as_bytes(), policy.network()))
+}
+
+/// The Unified Address with only a Bonsai PQ receiver for `commitment`, on `network`.
+pub(crate) fn pq_address(commitment: &[u8; 32], network: NetworkType) -> String {
+    let receiver = PqP2shReceiver::from_parts(PqScheme::BONSAI, *commitment);
+    unified::Address::try_from_items(Revision::R2, vec![Uitem::Data(Receiver::PqP2sh(receiver))])
         // One PQ receiver is a valid Revision 2 address.
         .expect("an address with one PQ receiver is valid")
-        .encode(&policy.network()),
-    )
+        .encode(&network)
 }
 
 #[cfg(test)]
@@ -176,17 +178,6 @@ mod tests {
                 assert_eq!(derived, key(expected), "seed {seed} index {index}");
             }
         }
-    }
-
-    #[test]
-    fn derivation_refuses_mainnet() {
-        assert_eq!(
-            CosignerKeys::new(&[1; 32], NetworkType::Main, AccountId::ZERO)
-                .unwrap()
-                .public_key(PqKeyIndex::ZERO)
-                .err(),
-            Some(KeyError::ProvisionalMainnet)
-        );
     }
 
     #[test]

@@ -224,8 +224,20 @@ ephemeral = true
 
     def sign(name):
         signed = directory / f"spend.{name}.pczt"
-        multisig(name, "sign", "-i", identity(name), policy, proposal, "--out", signed)
+        shown = multisig(name, "sign", "-i", identity(name), policy, proposal, "--out", signed)
+        # ZIP 48: the signer shows each payment and the fee before it signs.
+        assert f"zatoshis to {address}" in shown.stdout, shown.stdout
+        assert "pays a fee of" in shown.stdout, shown.stdout
         return signed
+
+    # Fund refuses an address that this wallet has not shown.
+    unshown = multisig(
+        "Alice", "fund", policy, "--index", "1", "-i", identity("Alice"),
+        "--previous-transaction", source_file, "--output-index", str(source_coin["n"]),
+        "--target-height", str(next_height()), "--output", directory / "unshown.bin",
+        check=False,
+    )
+    assert unshown.returncode != 0 and "has not shown" in unshown.stderr, unshown.stderr
 
     signed_by_alice = sign("Alice")
     signed_by_carol = sign("Carol")

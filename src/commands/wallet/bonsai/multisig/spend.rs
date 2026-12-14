@@ -45,7 +45,10 @@ use zcash_script::script;
 
 use super::{
     CosignerKeys, MessageType, MultisigError, Policy, SeedArgs, address, address_commitment,
-    keys::address_body, messages::MessageError, own_cosigner, read_message, store::ThresholdStore,
+    keys::{address_body, pq_address},
+    messages::MessageError,
+    own_cosigner, read_message,
+    store::ThresholdStore,
     with_store,
 };
 use crate::{
@@ -83,6 +86,16 @@ pub(crate) enum SpendError {
     /// The PCZT has no post-quantum input.
     #[error("the PCZT has no post-quantum input")]
     NoPqInput,
+    /// The PCZT has a Sapling, Orchard or Ironwood part. `sign` cannot show it, so it
+    /// does not sign.
+    #[error("the PCZT has a shielded part, which this command cannot show; it does not sign")]
+    ShieldedPart,
+    /// The sum of the values of the inputs or the outputs is too large.
+    #[error("the sum of the values in the PCZT is too large")]
+    ValueOverflow,
+    /// The outputs of the PCZT spend more than its inputs.
+    #[error("the outputs of the PCZT spend more than its inputs")]
+    OutputsExceedInputs,
     /// An input of the PCZT does not spend a coin of this policy.
     #[error(
         "input {0} of the PCZT does not spend a coin of this policy; this wallet does not sign it"
@@ -131,6 +144,139 @@ fn address_index(policy: &Policy, index: u32) -> Result<PqKeyIndex, MultisigErro
         .ok_or(MultisigError::NoAddressAtIndex(index))
 }
 
+/// The key index `index` of `policy`, after a check that this wallet showed the address
+/// there with `address`.
+///
+/// ZIP 48 lets a wallet show an address only after every cosigner confirmed the policy, the
+/// user confirmed a backup of the policy, and the wallet recorded the index. `address`
+/// makes these checks and records the index, so a recorded index passed them.
+fn shown_address_index(
+    policy: &Policy,
+    index: u32,
+    wallet_dir: Option<&String>,
+) -> anyhow::Result<PqKeyIndex> {
+    let key_index = address_index(policy, index)?;
+    let issued = with_store(
+        wallet_dir,
+        |store| Ok(store.issued_addresses(&policy.id())?),
+    )?;
+    Ok(check_shown(&issued, key_index)?)
+}
+
+/// Returns `index` if it is in `issued`.
+fn check_shown(issued: &[PqKeyIndex], index: PqKeyIndex) -> Result<PqKeyIndex, MultisigError> {
+    if issued.contains(&index) {
+        Ok(index)
+    } else {
+        Err(MultisigError::AddressNotShown(index.to_u32()))
+    }
+}
+
+/// An output of a PCZT, as `sign` shows it to the cosigner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShownOutput {
+    /// A payment of `value` zatoshis to `recipient`: an address, or the hex of a script that
+    /// is not a standard address.
+    Payment { recipient: String, value: u64 },
+    /// Change: `value` zatoshis back to the address at `index` of the policy.
+    Change { index: u32, value: u64 },
+}
+
+impl std::fmt::Display for ShownOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Payment { recipient, value } => write!(f, "pays {value} zatoshis to {recipient}"),
+            Self::Change { index, value } => write!(
+                f,
+                "returns {value} zatoshis to the address at index {index} of this threshold wallet (change)"
+            ),
+        }
+    }
+}
+
+/// The sum of `values`, or [`SpendError::ValueOverflow`] if it is too large.
+fn sum_values(mut values: impl Iterator<Item = u64>) -> Result<u64, SpendError> {
+    values.try_fold(0u64, |sum, value| {
+        sum.checked_add(value).ok_or(SpendError::ValueOverflow)
+    })
+}
+
+/// The outputs of `pczt` and its fee in zatoshis, as `sign` shows them.
+///
+/// ZIP 48 tells a signer to show every output that is not change as a payment. A
+/// post-quantum output to an address of `policy` is change; every other output is a payment.
+///
+/// # Errors
+///
+/// - [`SpendError::ShieldedPart`] if the PCZT has a Sapling, Orchard or Ironwood part.
+/// - [`SpendError::ValueOverflow`] if a sum of values is too large.
+/// - [`SpendError::OutputsExceedInputs`] if the outputs spend more than the inputs.
+fn shown_outputs<P: Parameters>(
+    pczt: &Pczt,
+    policy: &Policy,
+    network: &P,
+) -> Result<(Vec<ShownOutput>, u64), SpendError> {
+    if !pczt.sapling().spends().is_empty()
+        || !pczt.sapling().outputs().is_empty()
+        || !pczt.orchard().actions().is_empty()
+        || !pczt.ironwood().actions().is_empty()
+    {
+        return Err(SpendError::ShieldedPart);
+    }
+    let bundle = pczt.transparent();
+    let inputs = sum_values(
+        bundle
+            .inputs()
+            .iter()
+            .map(|input| *input.value())
+            .chain(bundle.pq_inputs().iter().map(|input| *input.value())),
+    )?;
+    let outputs = sum_values(
+        bundle
+            .outputs()
+            .iter()
+            .map(|output| *output.value())
+            .chain(bundle.pq_outputs().iter().map(|output| *output.value())),
+    )?;
+    let fee = inputs
+        .checked_sub(outputs)
+        .ok_or(SpendError::OutputsExceedInputs)?;
+
+    let mut shown = Vec::new();
+    for output in bundle.outputs() {
+        let recipient = script::PubKey::parse(&script::Code(output.script_pubkey().clone()))
+            .ok()
+            .and_then(|script| TransparentAddress::from_script_pubkey(&script))
+            .map_or_else(
+                || format!("the script {}", hex::encode(output.script_pubkey())),
+                |address| address.encode(network),
+            );
+        shown.push(ShownOutput::Payment {
+            recipient,
+            value: *output.value(),
+        });
+    }
+    for output in bundle.pq_outputs() {
+        let change = (0..policy.address_count())
+            .filter_map(|index| u32::try_from(index).ok().and_then(PqKeyIndex::from_u32))
+            .find(|index| {
+                address_commitment(policy, *index)
+                    .is_some_and(|c| c.as_bytes() == output.commitment())
+            });
+        shown.push(match change {
+            Some(index) => ShownOutput::Change {
+                index: index.to_u32(),
+                value: *output.value(),
+            },
+            None => ShownOutput::Payment {
+                recipient: pq_address(output.commitment(), network.network_type()),
+                value: *output.value(),
+            },
+        });
+    }
+    Ok((shown, fee))
+}
+
 /// Reads a PCZT file.
 fn read_pczt(path: &Path) -> anyhow::Result<Pczt> {
     let bytes = fs::read(path).with_context(|| format!("Reading {}", path.display()))?;
@@ -155,8 +301,8 @@ fn write_pczt(pczt: Pczt, path: &Path) -> anyhow::Result<()> {
 pub(crate) struct Fund {
     /// The policy file of the threshold wallet.
     policy: PathBuf,
-    /// The index of the address that receives the payment. Show the address with
-    /// `address` first.
+    /// The index of the address that receives the payment. This wallet must have shown the
+    /// address with `address` first.
     #[arg(long, default_value_t = 0)]
     index: u32,
     #[command(flatten)]
@@ -170,7 +316,7 @@ impl Fund {
     pub(super) fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
         let (network, account, seed) = self.transfer.key.load(wallet_dir)?;
         let policy = accepted_policy(&self.policy, wallet_dir)?;
-        let index = address_index(&policy, self.index)?;
+        let index = shown_address_index(&policy, self.index, wallet_dir)?;
         let commitment = address_commitment(&policy, index)
             .ok_or(MultisigError::NoAddressAtIndex(self.index))?;
         let transparent_index = NonHardenedChildIndex::from_index(self.transparent_index)
@@ -368,6 +514,18 @@ impl Sign {
             selections.push((position, key));
         }
 
+        // ZIP 48: show every output that is not change, so that the cosigner can check the
+        // payment itself. The proposer is the party that this check protects against.
+        let (outputs, fee) = shown_outputs(&pczt, &policy, &wallet.network)?;
+        println!("This transaction:");
+        for output in &outputs {
+            println!("- {output}");
+        }
+        println!("- pays a fee of {fee} zatoshis");
+        println!(
+            "Check each payment. If one is wrong, delete the signed file and do not give it to the other cosigners."
+        );
+
         let mut signer = Signer::new(pczt).map_err(pczt_error("checking the PCZT"))?;
         signer
             .sign_pq_keys(&selections, keys.pczt_signer())
@@ -406,5 +564,26 @@ impl Finalize {
         export_transaction(&tx, &self.output)?;
         println!("Transaction ID: {}", tx.txid());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zcash_keys::keys::transparent::pq::PqKeyIndex;
+
+    use super::{MultisigError, check_shown};
+
+    #[test]
+    fn fund_refuses_an_address_that_was_not_shown() {
+        let index = |i| PqKeyIndex::from_u32(i).unwrap();
+        assert_eq!(check_shown(&[index(0)], index(0)), Ok(index(0)));
+        assert_eq!(
+            check_shown(&[index(0)], index(1)),
+            Err(MultisigError::AddressNotShown(1))
+        );
+        assert_eq!(
+            check_shown(&[], index(0)),
+            Err(MultisigError::AddressNotShown(0))
+        );
     }
 }
