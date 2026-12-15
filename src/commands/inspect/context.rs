@@ -12,7 +12,7 @@ use ::transparent::{
     bundle::{self as transparent, TxOut},
 };
 use zcash_protocol::{
-    consensus::{NetworkType, Parameters},
+    consensus::{BranchId, NetworkType, Parameters},
     value::Zatoshis,
 };
 use zcash_script::script;
@@ -286,9 +286,28 @@ impl From<TxOut<Zatoshis>> for ZTxOut {
 #[derive(Clone, Debug, Default, Deserialize)]
 pub(crate) struct Context {
     network: Option<JsonNetwork>,
+    #[serde(default, deserialize_with = "deserialize_branch_id")]
+    branchid: Option<BranchId>,
     accounts: Option<Vec<JsonAccountId>>,
     pub(crate) chainhistoryroot: Option<ZUint256>,
     transparentcoins: Option<Vec<ZTxOut>>,
+}
+
+fn deserialize_branch_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BranchId>, D::Error> {
+    let encoded = Option::<String>::deserialize(deserializer)?;
+    encoded
+        .map(|encoded| {
+            if encoded.len() != 8 || !encoded.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(serde::de::Error::custom(
+                    "expected an eight-digit hex branch ID",
+                ));
+            }
+            let value = u32::from_str_radix(&encoded, 16).map_err(serde::de::Error::custom)?;
+            BranchId::try_from(value).map_err(serde::de::Error::custom)
+        })
+        .transpose()
 }
 
 impl FromStr for Context {
@@ -306,6 +325,10 @@ impl Context {
 
     pub(crate) fn addr_network(&self) -> Option<NetworkType> {
         self.network().map(|params| params.network_type())
+    }
+
+    pub(super) fn branch_id(&self) -> Option<BranchId> {
+        self.branchid
     }
 
     pub(crate) fn accounts(&self) -> Option<Vec<AccountId>> {

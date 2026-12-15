@@ -17,11 +17,11 @@ use zcash_address::{
 use zcash_keys::constants;
 use zcash_primitives::{
     block::BlockHeader,
-    transaction::{Transaction, TxId},
+    transaction::{Transaction, TxId, TxVersion},
 };
 use zcash_proofs::{ZcashParameters, default_params_folder, load_parameters};
 use zcash_protocol::{
-    consensus::{BranchId, NetworkType},
+    consensus::{BlockHeight, BranchId, NetworkType},
     memo::{Memo, MemoBytes},
 };
 use zip321::TransactionRequest;
@@ -225,21 +225,26 @@ async fn inspect_bytes(
 ) {
     if let Some(block) = complete(&bytes, |r| block::Block::read(r)) {
         block::inspect(&block, context);
+        return;
     } else if let Some(header) = complete(&bytes, |r| BlockHeader::read(r)) {
         block::inspect_header(&header, context);
+        return;
     } else if let Some(tx) = complete(&bytes, |r| Transaction::read(r, BranchId::Nu5)) {
-        // TODO: Take the branch ID used above from the context if present.
-        // https://github.com/zcash/zcash/issues/6831
         let mut previous = transaction::read_previous_transactions(previous_transactions);
-        let context = if let Some(lookup) = &lookup {
+        let (context, mined) = if let Some(lookup) = &lookup {
             lookup_raw_prevouts(&tx, context, &mut previous, lookup).await
         } else {
-            context
+            (context, None)
         };
-        transaction::inspect(tx, context, None, &previous);
-    } else if let (Some(lookup), Ok(hash)) = (&lookup, <[u8; 32]>::try_from(bytes.as_slice())) {
-        inspect_possible_hash(hash, context, lookup, previous_transactions).await;
-    } else if let Ok(script) =
+        transaction::inspect(tx, context, mined, &previous);
+        return;
+    }
+    if let (Some(lookup), Ok(hash)) = (&lookup, <[u8; 32]>::try_from(bytes.as_slice()))
+        && inspect_possible_hash(hash, context.as_ref(), lookup, previous_transactions).await
+    {
+        return;
+    }
+    if let Ok(script) =
         zcash_script::script::FromChain::parse(&zcash_script::script::Code(bytes.clone()))
     {
         script::inspect(script);
@@ -328,39 +333,72 @@ async fn lookup_raw_prevouts(
     context: Option<Context>,
     previous: &mut transaction::PreviousTransactions,
     lookup: &Lookup<'_>,
-) -> Option<Context> {
+) -> (Option<Context>, Option<(&'static str, BlockHeight)>) {
     let txids = transaction::missing_previous_transactions(tx, context.as_ref(), previous);
-    if txids.is_empty() {
-        return context;
+    let needs_mined_height = matches!(tx.version(), TxVersion::V3 | TxVersion::V4)
+        && context.as_ref().and_then(Context::branch_id).is_none();
+    if txids.is_empty() && !needs_mined_height {
+        return (context, None);
     }
-    // Merge fetched data only after all required transactions were found on the same server.
-    let mut last_error = None;
-    for network in &lookup.networks {
-        let result = async {
-            let mut lwd = lookup::Lightwalletd::connect(lookup.connection, *network).await?;
-            Ok::<_, anyhow::Error>((lwd.network(), lwd.lookup_prevouts(&txids).await?))
-        }
-        .await;
-        match result {
-            Ok((network, fetched)) => {
-                previous.extend(fetched);
-                return Some(Context::with_network(context, network));
+    let mut fallback = None;
+    for expected in &lookup.networks {
+        let mut lwd = match lookup::Lightwalletd::connect(lookup.connection, *expected).await {
+            Ok(lwd) => lwd,
+            Err(error) => {
+                eprintln!("⚠️  Could not connect to lightwalletd for lookup: {error:#}");
+                continue;
             }
-            Err(error) => last_error = Some(error),
+        };
+        let network = lwd.network();
+        let mined_height = if needs_mined_height {
+            match lwd.lookup_txid(tx.txid()).await {
+                Ok(Some((_, height))) => height,
+                Ok(None) => None,
+                Err(error) => {
+                    eprintln!("⚠️  Could not look up the transaction's mined height: {error:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        // Merge fetched data only after all required transactions were found on this server.
+        // Once the subject's mined network is known, never use another server's prevouts.
+        match lwd.lookup_prevouts(&txids).await {
+            Ok(fetched) if !needs_mined_height || mined_height.is_some() => {
+                previous.extend(fetched);
+                return (
+                    Some(Context::with_network(context, network)),
+                    mined_height.map(|height| (network.name(), height)),
+                );
+            }
+            Ok(fetched) => {
+                fallback.get_or_insert((network, fetched));
+            }
+            Err(error) => {
+                eprintln!("⚠️  Could not look up transparent previous outputs: {error:#}");
+                if let Some(height) = mined_height {
+                    return (
+                        Some(Context::with_network(context, network)),
+                        Some((network.name(), height)),
+                    );
+                }
+            }
         }
     }
-    if let Some(error) = last_error {
-        eprintln!("⚠️  Could not look up transparent previous outputs: {error:#}");
+    if let Some((network, fetched)) = fallback {
+        previous.extend(fetched);
+        return (Some(Context::with_network(context, network)), None);
     }
-    context
+    (context, None)
 }
 
 async fn inspect_possible_hash(
     bytes: [u8; 32],
-    context: Option<Context>,
+    context: Option<&Context>,
     lookup: &Lookup<'_>,
     previous_transactions: &[PathBuf],
-) {
+) -> bool {
     // Block hashes and txids are displayed in reverse byte order.
     let mut candidate = bytes;
     candidate.reverse();
@@ -373,30 +411,39 @@ async fn inspect_possible_hash(
             }
         };
         let network = lwd.network();
-        if let Some(block) = lwd.lookup_block_hash(candidate).await {
-            block::inspect_block_hash(&block, network.name());
-            return;
-        }
-        if let Ok((tx, mined_height)) = lwd.lookup_txid(TxId::from_bytes(candidate)).await {
-            let mut previous = transaction::read_previous_transactions(previous_transactions);
-            let txids =
-                transaction::missing_previous_transactions(&tx, context.as_ref(), &previous);
-            match lwd.lookup_prevouts(&txids).await {
-                Ok(fetched) => previous.extend(fetched),
-                Err(error) => {
-                    eprintln!("⚠️  Could not look up transparent previous outputs: {error:#}");
-                }
+        match lwd.lookup_block_hash(candidate).await {
+            Ok(Some(block)) => {
+                block::inspect_block_hash(&block, network.name());
+                return true;
             }
-            transaction::inspect(
-                tx,
-                Some(Context::with_network(context, network)),
-                mined_height.map(|height| (network.name(), height)),
-                &previous,
-            );
-            return;
+            Ok(None) => {}
+            Err(error) => eprintln!("⚠️  Block hash lookup failed: {error:#}"),
         }
+        let (tx, mined_height) = match lwd.lookup_txid(TxId::from_bytes(candidate)).await {
+            Ok(Some(found)) => found,
+            Ok(None) => continue,
+            Err(error) => {
+                eprintln!("⚠️  Transaction ID lookup failed: {error:#}");
+                continue;
+            }
+        };
+        let mut previous = transaction::read_previous_transactions(previous_transactions);
+        let txids = transaction::missing_previous_transactions(&tx, context, &previous);
+        match lwd.lookup_prevouts(&txids).await {
+            Ok(fetched) => previous.extend(fetched),
+            Err(error) => {
+                eprintln!("⚠️  Could not look up transparent previous outputs: {error:#}");
+            }
+        }
+        transaction::inspect(
+            tx,
+            Some(Context::with_network(context.cloned(), network)),
+            mined_height.map(|height| (network.name(), height)),
+            &previous,
+        );
+        return true;
     }
-    describe_possible_hash(bytes);
+    false
 }
 
 fn describe_possible_hash(bytes: [u8; 32]) {

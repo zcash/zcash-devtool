@@ -138,12 +138,19 @@ pub(crate) fn inspect(
         eprintln!(" - Mined in {chain} block {height}");
     }
     eprintln!(" - Version: {:?}", tx.version());
-    match tx.version() {
-        // TODO: If pre-v5 and no branch ID provided in context, disable signature checks.
-        TxVersion::Sprout(_) | TxVersion::V3 | TxVersion::V4 => (),
-        TxVersion::V5 | TxVersion::V6 | TxVersion::V7 => {
-            eprintln!(" - Consensus branch ID: {:?}", tx.consensus_branch_id());
-        }
+    let signature_branch = signature_branch(
+        &tx,
+        context.as_ref(),
+        mined_height.map(|(_, height)| height),
+    );
+    if let Some(branch) = signature_branch {
+        eprintln!(" - Consensus branch ID: {branch:?}");
+    } else if matches!(tx.version(), TxVersion::V3 | TxVersion::V4) {
+        eprintln!(
+            "  🔎 Skipping signature checks: the consensus branch is unknown or incompatible. Use --lookup for a mined transaction or supply its \"branchid\" in context."
+        );
+    } else {
+        eprintln!("  🔎 Signature checks are not supported for pre-Overwinter transactions.");
     }
 
     let is_coinbase = is_coinbase(&tx);
@@ -186,6 +193,7 @@ pub(crate) fn inspect(
         if is_v7 {
             return None;
         }
+        let branch = signature_branch?;
         let f_transparent = MapTransparent {
             auth: TransparentAuth {
                 all_prev_outputs: tx
@@ -201,7 +209,7 @@ pub(crate) fn inspect(
         // We don't have tx.clone()
         let mut buf = vec![];
         tx.write(&mut buf).unwrap();
-        let tx = Transaction::read(&buf[..], tx.consensus_branch_id()).unwrap();
+        let tx = Transaction::read(&buf[..], branch).unwrap();
 
         let tx: TransactionData<PrecomputedAuth> =
             tx.into_data().map_authorization(f_transparent, (), ());
@@ -404,7 +412,7 @@ pub(crate) fn inspect(
                         "  🔎 To check transparent inputs, add \"transparentcoins\" array to context."
                     );
                 }
-                if !is_v7 {
+                if missing_transparent_coins {
                     eprintln!("     The following transparent inputs are required:");
                 }
                 for (index, txin) in bundle.vin().iter().enumerate() {
@@ -642,6 +650,25 @@ pub(crate) fn inspect(
     }
 }
 
+fn signature_branch(
+    tx: &Transaction,
+    context: Option<&Context>,
+    mined_height: Option<BlockHeight>,
+) -> Option<BranchId> {
+    match tx.version() {
+        TxVersion::Sprout(_) => None,
+        TxVersion::V3 | TxVersion::V4 => context
+            .and_then(Context::branch_id)
+            .or_else(|| {
+                let height = mined_height?;
+                let network = context.and_then(Context::network)?;
+                Some(BranchId::for_height(&network, height))
+            })
+            .filter(|branch| tx.version().valid_in_branch(*branch)),
+        TxVersion::V5 | TxVersion::V6 | TxVersion::V7 => Some(tx.consensus_branch_id()),
+    }
+}
+
 pub(super) type PreviousTransactions = HashMap<TxId, Transaction>;
 
 pub(super) fn read_previous_transactions(paths: &[PathBuf]) -> PreviousTransactions {
@@ -777,4 +804,36 @@ fn verify_pq_spends(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v4_signing_branch_requires_explicit_context_or_a_mined_height() {
+        let mut raw = hex::decode("0400008085202f89").unwrap();
+        raw.extend([0; 21]);
+        let v4 = Transaction::read(raw.as_slice(), BranchId::Nu5).unwrap();
+        let main: Context = r#"{"network":"main"}"#.parse().unwrap();
+        let height = Some(3_500_712.into());
+        assert_eq!(
+            signature_branch(&v4, Some(&main), height),
+            Some(BranchId::Nu6_3)
+        );
+        assert_eq!(signature_branch(&v4, Some(&main), None), None);
+        assert_eq!(signature_branch(&v4, None, height), None);
+        let explicit: Context = format!(
+            r#"{{"network":"main","branchid":"{:08x}"}}"#,
+            u32::from(BranchId::Canopy)
+        )
+        .parse()
+        .unwrap();
+        assert_eq!(
+            signature_branch(&v4, Some(&explicit), height),
+            Some(BranchId::Canopy)
+        );
+        let incompatible: Context = r#"{"network":"main","branchid":"42e13092"}"#.parse().unwrap();
+        assert_eq!(signature_branch(&v4, Some(&incompatible), height), None);
+    }
 }

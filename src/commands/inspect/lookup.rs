@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use anyhow::{Context, anyhow, ensure};
-use tonic::transport::Channel;
+use tonic::{Code, transport::Channel};
 use zcash_client_backend::proto::{
     compact_formats::CompactBlock,
     service::{BlockId, Empty, TxFilter, compact_tx_streamer_client::CompactTxStreamerClient},
@@ -44,16 +44,27 @@ impl Lightwalletd {
         })
     }
 
-    pub(crate) async fn lookup_block_hash(&mut self, candidate: [u8; 32]) -> Option<CompactBlock> {
+    pub(crate) async fn lookup_block_hash(
+        &mut self,
+        candidate: [u8; 32],
+    ) -> anyhow::Result<Option<CompactBlock>> {
         let request = BlockId {
             hash: candidate.into(),
             ..Default::default()
         };
-        self.inner
-            .get_block(request)
-            .await
-            .ok()
-            .map(|b| b.into_inner())
+        match self.inner.get_block(request).await {
+            Ok(response) => Ok(Some(response.into_inner())),
+            Err(status)
+                if matches!(status.code(), Code::NotFound | Code::Unimplemented)
+                    || (status.code() == Code::InvalidArgument
+                        && status
+                            .message()
+                            .contains("Block hash specifier is not yet implemented")) =>
+            {
+                Ok(None)
+            }
+            Err(status) => Err(status.into()),
+        }
     }
 
     /// Fetches the previous transactions as a set from this server.
@@ -66,6 +77,7 @@ impl Lightwalletd {
             let (tx, _) = self
                 .lookup_txid(*txid)
                 .await
+                .with_context(|| format!("could not fetch previous transaction {txid}"))?
                 .with_context(|| format!("missing previous transaction {txid}"))?;
             previous.insert(*txid, tx);
         }
@@ -79,26 +91,29 @@ impl Lightwalletd {
     pub(crate) async fn lookup_txid(
         &mut self,
         candidate: TxId,
-    ) -> anyhow::Result<(Transaction, Option<BlockHeight>)> {
+    ) -> anyhow::Result<Option<(Transaction, Option<BlockHeight>)>> {
         let request = TxFilter {
             hash: (*candidate.as_ref()).into(),
             ..Default::default()
         };
-        let response = self.inner.get_transaction(request).await?.into_inner();
-
-        // `RawTransaction.height` has type u64 in the protobuf format, but is documented
-        // as using -1 for the "not mined" sentinel. Given that we only support u32 block
-        // heights, -1 in two's complement will fall outside that range.
-        let mined_height = response.height.try_into().ok();
-
-        let branch = mined_height
-            .map(|height| BranchId::for_height(&self.parameters, height))
-            .unwrap_or(BranchId::Nu5);
-        Ok((
-            read_checked_transaction(&response.data, branch, candidate)?,
-            mined_height,
-        ))
+        let response = match self.inner.get_transaction(request).await {
+            Ok(response) => response.into_inner(),
+            Err(status) if status.code() == Code::NotFound => return Ok(None),
+            Err(status) => return Err(status.into()),
+        };
+        // The branch used to decode older transactions does not affect their txid.
+        // Inspect derives the signing branch separately, using confirmed chain data or context.
+        let tx = read_checked_transaction(&response.data, BranchId::Nu5, candidate)?;
+        Ok(Some((tx, mined_height(response.height))))
     }
+}
+
+fn mined_height(height: u64) -> Option<BlockHeight> {
+    // Lightwalletd uses 0 for mempool transactions and represents -1 for transactions
+    // outside the main chain as a u64. Neither is a mined block height.
+    BlockHeight::try_from(height)
+        .ok()
+        .filter(|height| *height != BlockHeight::from_u32(0))
 }
 
 fn read_checked_transaction(
@@ -119,6 +134,13 @@ fn read_checked_transaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unmined_lightwalletd_sentinels_are_not_block_heights() {
+        assert_eq!(mined_height(0), None);
+        assert_eq!(mined_height(u64::MAX), None);
+        assert_eq!(mined_height(123), Some(BlockHeight::from_u32(123)));
+    }
 
     #[test]
     fn previous_transactions_must_match_the_requested_id_and_consume_all_bytes() {
