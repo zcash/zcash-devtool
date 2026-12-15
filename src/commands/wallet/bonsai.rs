@@ -29,7 +29,7 @@ use zcash_keys::{
 use zcash_primitives::transaction::{
     Transaction, TxId, TxVersion,
     builder::{BuildConfig, BuildResult, Builder, BundlePadding},
-    fees::zip317,
+    fees::{transparent::OutputView, zip317},
 };
 use zcash_proofs::prover::LocalTxProver;
 use zcash_protocol::{
@@ -142,6 +142,10 @@ pub(crate) struct Spend {
     /// A legacy transparent address or Unified Address on the wallet's network.
     #[arg(long)]
     address: String,
+    /// Allow payment to a Unified Address's legacy transparent receiver when its
+    /// Sapling receiver cannot receive a Bonsai spend.
+    #[arg(long)]
+    allow_transparent_fallback: bool,
     /// The coin to spend: TXID:VOUT:ZATOSHIS. VOUT is the transaction-wide output index.
     #[arg(long, requires = "amount")]
     input: Option<ExplicitCoin>,
@@ -174,10 +178,8 @@ impl FromStr for ExplicitCoin {
             .collect::<Vec<_>>()
             .try_into()
             .map_err(|_| anyhow!("Expected TXID:VOUT:ZATOSHIS"))?;
-        let mut hash = [0; 32];
-        hex::decode_to_slice(txid, &mut hash).context("Expected a 32-byte transaction ID")?;
-        hash.reverse();
-        let outpoint = OutPoint::new(hash, vout.parse().context("Invalid output index")?);
+        let txid = TxId::from_hex(txid).context("Expected a 32-byte transaction ID")?;
+        let outpoint = OutPoint::new(txid.into(), vout.parse().context("Invalid output index")?);
         ensure!(
             outpoint != OutPoint::NULL,
             "A coin must have a non-null outpoint"
@@ -376,8 +378,12 @@ impl Fund {
 impl Spend {
     async fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
         let (network, account, seed) = self.transfer.key.load(wallet_dir)?;
-        let (destination, expiry) =
-            spend_destination(network, &self.address, self.transfer.target_height.into())?;
+        let (destination, expiry) = spend_destination(
+            network,
+            &self.address,
+            self.transfer.target_height.into(),
+            self.allow_transparent_fallback,
+        )?;
         let origin = self.transfer.key.origin(network, account)?;
         let mut signer = SeedPqSigner::new(seed)?;
         let key = signer.public_key(&origin)?;
@@ -459,6 +465,7 @@ fn spend_destination(
     network: Network,
     encoded: &str,
     target: BlockHeight,
+    allow_transparent_fallback: bool,
 ) -> anyhow::Result<(SpendDestination, Option<BlockHeight>)> {
     let address = ZcashAddress::try_from_encoded(encoded)
         .context("Invalid recipient address")?
@@ -468,16 +475,24 @@ fn spend_destination(
     match address {
         Address::Transparent(address) => Ok((SpendDestination::Transparent(address), None)),
         Address::Sapling(_) => bail!(SAPLING_DEPOSIT),
-        Address::Tex(_) => bail!("TEX recipients are not supported by this command"),
+        Address::Tex(_) => {
+            bail!(
+                "ZIP 320 requires legacy P2PKH or P2SH inputs for a TEX recipient; a Bonsai input is not eligible"
+            )
+        }
         Address::Unified(ua) => {
             let expiry = address_expiry(&ua, target)?;
             let recipient = if let Some(address) = ua.orchard() {
                 // NU8 payments to Orchard receivers enter Ironwood.
                 SpendDestination::Ironwood(*address)
+            } else if let Some(TransparentReceiver::Legacy(address)) = ua.transparent() {
+                ensure!(
+                    !ua.has_sapling() || allow_transparent_fallback,
+                    "{SAPLING_DEPOSIT}; use --allow-transparent-fallback to pay the Unified Address's legacy transparent receiver"
+                );
+                SpendDestination::Transparent(*address)
             } else if ua.has_sapling() {
                 bail!(SAPLING_DEPOSIT);
-            } else if let Some(TransparentReceiver::Legacy(address)) = ua.transparent() {
-                SpendDestination::Transparent(*address)
             } else {
                 bail!("The Unified Address has no supported payment receiver");
             };
@@ -575,8 +590,10 @@ impl Transfer {
                 .context("The selected output cannot pay the fee and leave a positive payment")?;
             (value, None, fee)
         };
+        let builder = prepare(target, value, change)?;
+        check_dust_outputs(&builder)?;
         let prover = LocalTxProver::bundled();
-        let built = prepare(target, value, change)?.build(
+        let built = builder.build(
             signing_set,
             signer,
             &[],
@@ -627,6 +644,32 @@ impl Transfer {
         }
         Ok(())
     }
+}
+
+fn check_dust_outputs(builder: &Builder<Network, ()>) -> anyhow::Result<()> {
+    // Zebra applies zcashd's default relay dust formula to both output encodings.
+    // The spend-size estimate is 148 bytes even for PQ, and the fee rate of 100
+    // zatoshis/1000 bytes is rounded down before applying the multiplier of 3.
+    let legacy = builder.transparent_outputs().iter().map(|output| {
+        (
+            "Legacy transparent",
+            output.value(),
+            output.serialized_size(),
+        )
+    });
+    let pq = builder
+        .transparent_pq_outputs()
+        .iter()
+        .map(|output| ("PQ transparent", output.value(), output.serialized_size()));
+    for (kind, value, size) in legacy.chain(pq) {
+        let minimum = 3 * (100 * (size + 148) / 1000);
+        ensure!(
+            value.into_u64() >= minimum as u64,
+            "{kind} output of {} zatoshis is dust (minimum {minimum}); choose a different payment amount or different inputs",
+            value.into_u64()
+        );
+    }
+    Ok(())
 }
 
 impl Broadcast {
@@ -689,8 +732,8 @@ fn address_expiry(
 ) -> anyhow::Result<Option<BlockHeight>> {
     let expiry = address.expiry_height();
     ensure!(
-        expiry.is_none_or(|expiry| expiry >= target && expiry != BlockHeight::from_u32(0)),
-        "The Unified Address has expired at the target height"
+        expiry.is_none_or(|expiry| target.saturating_sub(1) <= expiry),
+        "The Unified Address has expired at the chain tip"
     );
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -722,8 +765,11 @@ fn bonsai_builder(
         },
     );
     if let Some(expiry) = expiry {
-        let expiry = builder.expiry_height().min(expiry);
-        builder = builder.with_expiry_height(expiry);
+        let tx_expiry = builder.expiry_height();
+        ensure!(
+            tx_expiry != BlockHeight::from_u32(0) && tx_expiry <= expiry,
+            "The transaction's normal expiry height {tx_expiry} does not fit the Unified Address's expiry height {expiry}; request a new address"
+        );
     }
     builder.propose_version::<zip317::FeeError>(TxVersion::V7)?;
     Ok(builder)
@@ -844,7 +890,7 @@ mod tests {
             .get_fee(&zip317::FeeRule::standard())
             .unwrap()
             .into_u64();
-        for (input, payment) in [(fee - 1, None), (fee, None), (fee + 1, Some(value(1)))] {
+        for (input, payment) in [(fee - 1, None), (fee, None), (fee + 54, Some(value(54)))] {
             let result = transfer.build(
                 Network::Test,
                 value(input),
@@ -925,12 +971,43 @@ mod tests {
                     .contains("positive change output")
             );
         }
-        let with_change = build(96_999).unwrap();
+        for payment in [96_999, 96_947] {
+            let error = build(payment).unwrap_err().to_string();
+            assert!(error.contains("is dust (minimum 54)"), "{error}");
+        }
+        let with_change = build(96_946).unwrap();
         let tx = with_change.built.transaction();
         assert_eq!(tx.fee_amount(), Some(value(3_000)));
         let bundle = tx.transparent_bundle().unwrap();
-        assert_eq!(bundle.vout()[0].value(), value(1));
-        assert_eq!(bundle.pq_outputs()[0].value(), value(96_999));
+        assert_eq!(bundle.vout()[0].value(), value(54));
+        assert_eq!(bundle.pq_outputs()[0].value(), value(96_946));
+        let error = build(56).unwrap_err().to_string();
+        assert!(error.contains("PQ transparent output of 56 zatoshis is dust (minimum 57)"));
+        let smallest_pq = build(57).unwrap();
+        assert_eq!(smallest_pq.value, value(57));
+    }
+
+    #[test]
+    fn dust_policy_checks_legacy_p2sh_payments_and_pq_change() {
+        let height = 4_726_000.into();
+        let p2sh = TransparentAddress::ScriptHash([7; 20]);
+        let receiver = PqP2shReceiver::from_bytes([1; 33]);
+        for (legacy, pq, expected) in [
+            (53, 57, Some("Legacy")),
+            (54, 56, Some("PQ")),
+            (54, 57, None),
+        ] {
+            let mut builder = bonsai_builder(Network::Test, height, None, false).unwrap();
+            builder
+                .add_transparent_output(&p2sh, Zatoshis::const_from_u64(legacy))
+                .unwrap();
+            builder.add_transparent_pq_output(pq_output(&receiver, Zatoshis::const_from_u64(pq)));
+            let result = check_dust_outputs(&builder);
+            match expected {
+                Some(expected) => assert!(result.unwrap_err().to_string().starts_with(expected)),
+                None => result.unwrap(),
+            }
+        }
     }
 
     #[test]
@@ -952,12 +1029,70 @@ mod tests {
             (receiver, address.expiry_height())
         );
         assert!(fund_receiver(Network::Main, &encoded, height).is_err());
-        assert!(fund_receiver(Network::Test, &encoded, 4_726_006.into()).is_err());
+        // Expiry is evaluated at the tip, one height below the transaction target.
+        assert!(fund_receiver(Network::Test, &encoded, 4_726_006.into()).is_ok());
+        assert!(fund_receiver(Network::Test, &encoded, 4_726_007.into()).is_err());
         assert!(matches!(
-            spend_destination(Network::Test, &encoded, height).unwrap(),
+            spend_destination(Network::Test, &encoded, height, true).unwrap(),
             (SpendDestination::Ironwood(to), expiry)
                 if to == orchard_address && expiry == address.expiry_height()
         ));
+    }
+
+    #[test]
+    fn ua_expiry_must_accommodate_the_normal_transaction_expiry() {
+        let height = 4_726_000.into();
+        let expiry = bonsai_builder(Network::Test, height, None, false)
+            .unwrap()
+            .expiry_height();
+        for address_expiry in [expiry, expiry + 1] {
+            let builder =
+                bonsai_builder(Network::Test, height, Some(address_expiry), false).unwrap();
+            assert_eq!(builder.expiry_height(), expiry);
+        }
+        let error = bonsai_builder(Network::Test, height, Some(expiry.saturating_sub(1)), false)
+            .err()
+            .expect("a conflict with the normal expiry should fail")
+            .to_string();
+        assert!(error.contains("normal expiry height"), "{error}");
+    }
+
+    #[test]
+    fn sapling_fallback_requires_consent_and_tex_requires_legacy_inputs() {
+        let height = 4_726_000.into();
+        let sapling = sapling::zip32::ExtendedSpendingKey::master(&[7; 32])
+            .unwrap()
+            .default_address()
+            .1;
+        let taddr = TransparentAddress::PublicKeyHash([7; 20]);
+        let ua = UnifiedAddress::from_receivers(None, Some(sapling), Some(taddr), None, None)
+            .unwrap()
+            .encode(&Network::Test);
+        let error = spend_destination(Network::Test, &ua, height, false).unwrap_err();
+        assert!(error.to_string().contains("--allow-transparent-fallback"));
+        assert!(matches!(
+            spend_destination(Network::Test, &ua, height, true).unwrap(),
+            (SpendDestination::Transparent(to), None) if to == taddr
+        ));
+        let sapling_only = Address::from(sapling).encode(&Network::Test);
+        let error = spend_destination(Network::Test, &sapling_only, height, true).unwrap_err();
+        assert!(error.to_string().contains("Sapling deposit"));
+        let pq_only = UnifiedAddress::from_pq_p2sh_receiver(
+            None,
+            PqP2shReceiver::from_bytes([1; 33]),
+            None,
+            None,
+        )
+        .encode(&Network::Test);
+        let error = spend_destination(Network::Test, &pq_only, height, true).unwrap_err();
+        assert!(error.to_string().contains("no supported payment receiver"));
+        let tex = Address::Tex([7; 20]).encode(&Network::Test);
+        let error = spend_destination(Network::Test, &tex, height, true).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires legacy P2PKH or P2SH inputs")
+        );
     }
 
     #[cfg(feature = "regtest_support")]
@@ -1000,6 +1135,7 @@ mod tests {
         let spend = Spend {
             transfer: test_transfer(dir.path()),
             address: String::new(),
+            allow_transparent_fallback: false,
             input: None,
             amount: None,
         };
