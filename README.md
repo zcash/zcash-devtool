@@ -151,6 +151,8 @@ python3 tests/bonsai_regtest.py --devtool target/debug/zcash-devtool \
 
 The commands also pay to an address of the threshold wallet and spend from it: one cosigner proposes a payment as a PCZT, each cosigner signs a copy, and k signed copies make the transaction. The spend commands do not select coins from the wallet database: `propose` asks the lightwallet server for the unspent coins of one address of the threshold wallet and spends all of them, as described below.
 
+The [threshold wallet tutorial](doc/threshold-wallet-tutorial.md) runs the whole flow on a local chain, step by step, with every file that the cosigners send to each other.
+
 Terms: a *cosigner* is one of the n parties. The *coordinator* is the cosigner who collects the key batches and makes the policy. A *multisig account* is the account number in the key path below; it is not the devtool wallet account.
 
 Each cosigner uses a new multisig account for each threshold wallet. The wallet database records the multisig accounts, so no multisig account serves two threshold wallets. This holds only while the wallet database is kept. A restore from the seed alone loses the record, and `key-batch` then issues multisig account 0 again. `wallet reset` also deletes the wallet database, so it refuses to run while the wallet records a multisig account, unless you pass `--erase-multisig-records`. The key at index `i` of a multisig account is at `m_pq / 48' / coin_type' / account' / 133273' / 0' / (i', [01, 00])`, where 01 is the Bonsai scheme and 00 is the regular key mode. The address at index `i` requires k signatures from the cosigners' keys at `i`. The script type 133273 and the derivation are provisional.
@@ -263,6 +265,9 @@ The code developed in this demo resulted in [this](https://github.com/zcash/zcas
 
 For a step-by-step guide for how to get started using these tools, see [this
 walkthrough](doc/walkthrough.md).
+
+For a step-by-step setup of a post-quantum threshold wallet with three members, see the
+[threshold wallet tutorial](doc/threshold-wallet-tutorial.md).
 
 ## License
 
