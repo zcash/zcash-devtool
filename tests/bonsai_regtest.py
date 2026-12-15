@@ -121,7 +121,9 @@ ephemeral = true
             return False
 
     wait_until_ready(node, node_ready)
-    rpc(rpc_port, "generate", 1)
+    # The wallet sync that precedes address generation needs a non-genesis
+    # anchor block: lightwalletd's GetTreeState rejects height zero.
+    rpc(rpc_port, "generate", 2)
     lightwalletd = services.enter_context(
         daemon(
             [
@@ -161,7 +163,7 @@ ephemeral = true
 
     wait_until_ready(lightwalletd, lightwalletd_ready)
     wallet(
-        "init", "--name", "Alice", "-i", identity, "-n", "regtest",
+        "init", "--name", "Alice", "-i", identity, "-n", "regtest", "--birthday", "2",
         "--activation-heights", wallet_config, "-s", server,
     )
     wallet(
@@ -169,6 +171,16 @@ ephemeral = true
         "--activation-heights", wallet_config, "-s", server, name="bob",
     )
     assert json.loads(wallet("get-info", "-s", server).stdout)["chain_name"] == "regtest"
+    wallet("sync", "-s", server)
+    mixed = wallet("generate-address", "--pool", "sapling", "--pool", "transparent")
+    mixed_ua = next(
+        line.split(": ", 1)[1] for line in mixed.stdout.splitlines()
+        if line.startswith("     Address: ")
+    )
+    legacy_recipient = next(
+        line.split("(", 1)[1].removesuffix(")") for line in mixed.stderr.splitlines()
+        if line.startswith("   - Transparent P2PKH (")
+    )
 
     def p2pkh_address(scope, index):
         derivation = wallet(
@@ -263,7 +275,7 @@ ephemeral = true
 
     tip_height = rpc(rpc_port, "getblockcount")
     fund_args = (
-        "bonsai", "fund", "-i", identity, "--address", bob_ua, "--amount", "200000",
+        "bonsai", "fund", "-i", identity, "--address", bob_ua,
         "--target-height", str(tip_height + 1),
     )
 
@@ -272,9 +284,17 @@ ephemeral = true
 
     first_input = f"{coin_spec(first_source, first_coin)}:external:1"
     second_input = f"{coin_spec(second_source, second_coin)}:internal:0"
-    duplicate = wallet(*fund_args, "--input", first_input, "--input", first_input, check=False)
+    duplicate = wallet(
+        *fund_args, "--amount", "200000", "--input", first_input, "--input", first_input, check=False,
+    )
     assert duplicate.returncode != 0 and "Duplicate input" in duplicate.stderr
-    raw_fund = wallet(*fund_args, "--input", first_input, "--input", second_input).stdout.strip()
+    fund_inputs = ("--input", first_input, "--input", second_input)
+    dust_change_payment = first_coin["valueZat"] + second_coin["valueZat"] - 3_001
+    dust_change = wallet(*fund_args, *fund_inputs, "--amount", str(dust_change_payment), check=False)
+    assert dust_change.returncode != 0 and "output of 1 zatoshis is dust (minimum 54)" in dust_change.stderr
+    dust_payment = wallet(*fund_args, *fund_inputs, "--amount", "56", check=False)
+    assert dust_payment.returncode != 0 and "output of 56 zatoshis is dust (minimum 57)" in dust_payment.stderr
+    raw_fund = wallet(*fund_args, *fund_inputs, "--amount", "200000").stdout.strip()
     explicit_fund_file = directory / "exact-fund.bin"
     explicit_fund_file.write_bytes(bytes.fromhex(raw_fund))
     fund = broadcast_transaction("exact fund", explicit_fund_file, tip_height)
@@ -296,6 +316,11 @@ ephemeral = true
 
     def inspect_lookup(data, *options):
         return devtool("inspect", "--lookup", "--server", server, data, *options).stderr
+
+    # A 32-byte script has the same length as a txid. It remains a script after
+    # a lookup miss.
+    script = inspect_lookup("1f" + "ab" * 31)
+    assert "Non-standard transparent script" in script, script
 
     # Raw transactions use the server's reported network. The txid form uses that
     # same server for both the transaction and its previous outputs.
@@ -322,18 +347,22 @@ ephemeral = true
     assert 'Previous output: {"value":2,' in explicit
 
     tip_height = rpc(rpc_port, "getblockcount")
+    spend_args = (
+        "bonsai", "spend", *bob_key, "--input", coin_spec(fund, paid), "--amount", "50000",
+        "--address", mixed_ua, "--target-height", str(tip_height + 1),
+    )
+    denied = wallet(*spend_args, name="bob", check=False)
+    assert denied.returncode != 0 and "--allow-transparent-fallback" in denied.stderr
     wait_for_tip(tip_height)
     txid = wallet(
-        "bonsai", "spend", *bob_key, "--input", coin_spec(fund, paid), "--amount", "50000",
-        "--address", address, "--target-height", str(tip_height + 1), "--broadcast", "-s", server,
-        name="bob",
+        *spend_args, "--allow-transparent-fallback", "--broadcast", "-s", server, name="bob",
     ).stdout.strip()
     spend = mine_transaction("exact spend", txid)
     spent, = spend["pqvin"]
     received, = spend["vout"]
     pq_change, = spend["pqvout"]
     assert (spent["txid"], spent["vout"]) == (fund["txid"], 1)
-    assert received["valueZat"] == 50_000 and address in received["scriptPubKey"]["addresses"]
+    assert received["valueZat"] == 50_000 and legacy_recipient in received["scriptPubKey"]["addresses"]
     assert (pq_change["n"], pq_change["scheme"], pq_change["commitment"]) == (
         1, bob_scheme, bob_commitment,
     )
