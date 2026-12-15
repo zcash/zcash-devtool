@@ -413,7 +413,7 @@ impl Propose {
             .ok_or(SpendError::NotPqOutput)?;
         let outpoint = OutPoint::new(*previous.txid().as_ref(), self.output_index);
         // The record refuses a coin that does not commit to the body of this address.
-        let input = PqInputInfo::from_parts(outpoint, coin.clone(), script::Code(body.to_body()))
+        let input = PqInputInfo::from_parts(outpoint, coin.clone(), body.to_body())
             .map_err(|_| SpendError::CoinNotOfAddress(self.index))?;
         let rule = zip317::FeeRule::standard();
         let prepare = |value| -> anyhow::Result<_> {

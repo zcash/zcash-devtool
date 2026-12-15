@@ -796,7 +796,7 @@ async fn refresh_utxos<P: Parameters>(
     let addresses = db_data
         .get_transparent_receivers(account_id, true, true)?
         .into_keys()
-        .map(|addr| addr.encode(params))
+        .filter_map(|receiver| receiver.legacy().map(|addr| addr.encode(params)))
         .collect::<Vec<_>>();
 
     if addresses.is_empty() {

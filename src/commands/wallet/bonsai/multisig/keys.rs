@@ -18,11 +18,9 @@ use transparent::bundle::pq::{
     threshold::ThresholdBody,
 };
 use zcash_address::unified::{self, Encoding, PqP2shReceiver, PqScheme, Receiver, Revision, Uitem};
-use zcash_keys::keys::transparent::pq::{
-    PqDerivationError, PqKeyIndex, PqKeyOrigin, PqKeyTree, SeedPqSigner,
-};
+use zcash_keys::keys::transparent::pq::{PqDerivationError, PqKeyIndex, PqKeyOrigin, SeedPqSigner};
 use zcash_protocol::consensus::NetworkType;
-use zip32::{AccountId, Scope};
+use zip32::AccountId;
 
 use super::messages::Policy;
 
@@ -62,14 +60,11 @@ impl CosignerKeys {
         })
     }
 
-    /// The origin of the key at key index `index`. ZIP 48 Revision 1 has no scope; the
-    /// origin type takes one for ZIP 333, and librustzcash ignores it for this key tree.
+    /// The origin of the key at key index `index`.
     fn origin(&self, index: PqKeyIndex) -> PqKeyOrigin {
-        PqKeyOrigin::new(
-            PqKeyTree::Zip48Threshold,
+        PqKeyOrigin::zip48_threshold(
             self.network,
             self.account,
-            Scope::External,
             index,
             Scheme::BONSAI,
             KeyMode::Regular,
@@ -159,7 +154,7 @@ mod tests {
         .enumerate()
         {
             let index = PqKeyIndex::from_u32(u32::try_from(index).unwrap()).unwrap();
-            assert_eq!(address_body(&policy, index).unwrap().to_body().len(), 128);
+            assert_eq!(address_body(&policy, index).unwrap().to_body().0.len(), 128);
             assert_eq!(
                 hex::encode(address_commitment(&policy, index).unwrap().as_bytes()),
                 commitment

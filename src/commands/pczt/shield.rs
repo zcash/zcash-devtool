@@ -93,6 +93,8 @@ impl Command {
             db_data.get_transparent_balances(account.id(), target_height, confirmations_policy)?;
         let from_addrs = transparent_balances
             .into_keys()
+            // `propose_shielding` spends P2PKH and P2SH coins only.
+            .filter_map(|receiver| receiver.legacy().copied())
             .filter(|a| addresses.is_empty() || addresses.contains(a))
             .collect::<Vec<_>>();
 

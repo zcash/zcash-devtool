@@ -5,7 +5,7 @@ use clap::Args;
 use futures_util::StreamExt;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use tonic::{Code, transport::Channel};
-use tracing::info;
+use tracing::{info, warn};
 use zcash_client_backend::{
     data_api::{
         TransactionDataRequest, TransactionStatus, WalletRead, WalletWrite,
@@ -137,8 +137,16 @@ impl Command {
                             }
                         }
                     }
-                    TransactionDataRequest::TransactionsInvolvingAddress(tia) => {
-                        let address = tia.address().encode(&params);
+                    TransactionDataRequest::TransactionsInvolvingAddress(tia) => 'request: {
+                        // lightwalletd finds transactions by a P2PKH or P2SH address. It has
+                        // no query for a post-quantum receiver.
+                        let Some(address) = tia.address().legacy().map(|a| a.encode(&params))
+                        else {
+                            warn!(
+                                "Skipping a request for the transactions of a post-quantum receiver: lightwalletd cannot answer it"
+                            );
+                            break 'request;
+                        };
                         let request = service::TransparentAddressBlockFilter {
                             address: address.clone(),
                             range: Some(BlockRange {

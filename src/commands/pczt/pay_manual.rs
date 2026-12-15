@@ -21,7 +21,7 @@ use zcash_client_backend::{
 };
 use zcash_keys::address::Address;
 use zcash_primitives::transaction::{
-    Transaction,
+    Transaction, TxVersion,
     builder::{Builder, PcztResult},
     fees::zip317,
 };
@@ -234,6 +234,7 @@ impl Command {
             .compute_balance::<_, Infallible>(
                 &params,
                 target_height.into(),
+                TxVersion::suggested_for_height(&params, target_height),
                 target_height,
                 &PoolMigrationParams::new(
                     BlockSpacing::for_network(&params),

@@ -10,7 +10,10 @@ use tracing::error;
 use zcash_client_sqlite::chain::BlockMeta;
 use zcash_protocol::consensus::{self, BlockHeight, Parameters};
 #[cfg(feature = "regtest_support")]
-use zcash_protocol::local_consensus::LocalNetwork;
+use zcash_protocol::{
+    consensus::{NetworkUpgrade, UPGRADES_IN_ORDER},
+    local_consensus::{ActivationOrderError, LocalNetwork},
+};
 
 use crate::error;
 
@@ -26,12 +29,13 @@ pub(crate) enum Network {
     Main,
     /// Regtest, carrying the caller-chosen activation heights. These are
     /// fixed at `init` (from `--activation-heights`) and persisted in the
-    /// wallet config so later commands agree. The raw [`ActivationHeights`]
-    /// are kept (rather than a [`LocalNetwork`]) so persistence is verbatim:
-    /// an explicit `"never"` and an absent key both deactivate an upgrade
-    /// but must survive the round-trip distinctly.
+    /// wallet config so later commands agree. [`RegtestHeights`] keeps the
+    /// raw [`ActivationHeights`] beside the [`LocalNetwork`] that they
+    /// describe, so persistence is verbatim: an explicit `"never"` and an
+    /// absent key both deactivate an upgrade but must survive the round-trip
+    /// distinctly.
     #[cfg(feature = "regtest_support")]
-    Regtest(ActivationHeights),
+    Regtest(RegtestHeights),
 }
 
 impl Network {
@@ -78,19 +82,31 @@ impl Network {
 /// validator's makes the validator reject transactions built while the tip
 /// is inside the drifted window.
 #[cfg(feature = "regtest_support")]
-const DEFAULT_REGTEST: ActivationHeights = ActivationHeights {
-    overwinter: Some(HeightSetting::At(1)),
-    sapling: Some(HeightSetting::At(1)),
-    blossom: Some(HeightSetting::At(1)),
-    heartwood: Some(HeightSetting::At(1)),
-    canopy: Some(HeightSetting::At(1)),
-    nu5: Some(HeightSetting::At(2)),
-    nu6: Some(HeightSetting::At(2)),
-    nu6_1: Some(HeightSetting::At(2)),
-    nu6_2: Some(HeightSetting::At(2)),
-    nu6_3: Some(HeightSetting::At(2)),
-    nu7: Some(HeightSetting::At(2)),
-    nu8: Some(HeightSetting::Never),
+const DEFAULT_REGTEST: RegtestHeights = RegtestHeights {
+    stated: ActivationHeights {
+        overwinter: Some(HeightSetting::At(1)),
+        sapling: Some(HeightSetting::At(1)),
+        blossom: Some(HeightSetting::At(1)),
+        heartwood: Some(HeightSetting::At(1)),
+        canopy: Some(HeightSetting::At(1)),
+        nu5: Some(HeightSetting::At(2)),
+        nu6: Some(HeightSetting::At(2)),
+        nu6_1: Some(HeightSetting::At(2)),
+        nu6_2: Some(HeightSetting::At(2)),
+        nu6_3: Some(HeightSetting::At(2)),
+        nu7: Some(HeightSetting::At(2)),
+        nu8: Some(HeightSetting::Never),
+    },
+    // The compiler evaluates this constant, so the failure arm cannot run in the tool.
+    // The test `default_regtest_network_matches_its_stated_heights` checks that it is
+    // the network of `stated`.
+    network: match LocalNetwork::new(&[
+        (NetworkUpgrade::Canopy, BlockHeight::from_u32(1)),
+        (NetworkUpgrade::Nu7, BlockHeight::from_u32(2)),
+    ]) {
+        Ok(network) => network,
+        Err(_) => panic!("the default regtest heights respect the activation order"),
+    },
 };
 
 /// One entry in the activation-heights schema: activate at a block height, or
@@ -142,7 +158,7 @@ impl<'de> serde::Deserialize<'de> for HeightSetting {
 /// two share this type so a wallet's heights round-trip verbatim from the
 /// file the operator commits to revision control.
 #[cfg(feature = "regtest_support")]
-#[derive(Clone, Copy, Debug, Default, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ActivationHeights {
     pub(crate) overwinter: Option<HeightSetting>,
@@ -161,29 +177,67 @@ pub(crate) struct ActivationHeights {
 
 #[cfg(feature = "regtest_support")]
 impl ActivationHeights {
-    /// Consensus queries deliberately route through [`LocalNetwork`] rather
-    /// than a local `Parameters` impl: its exhaustive struct literal is the
-    /// compile-time tripwire that surfaces new network upgrades at dependency
-    /// bumps.
-    pub(crate) fn to_local_network(self) -> LocalNetwork {
-        let h = |v: Option<HeightSetting>| match v {
-            Some(HeightSetting::At(height)) => Some(BlockHeight::from_u32(height)),
-            Some(HeightSetting::Never) | None => None,
-        };
-        LocalNetwork {
-            overwinter: h(self.overwinter),
-            sapling: h(self.sapling),
-            blossom: h(self.blossom),
-            heartwood: h(self.heartwood),
-            canopy: h(self.canopy),
-            nu5: h(self.nu5),
-            nu6: h(self.nu6),
-            nu6_1: h(self.nu6_1),
-            nu6_2: h(self.nu6_2),
-            nu6_3: h(self.nu6_3),
-            nu7: h(self.nu7),
-            nu8: h(self.nu8),
+    /// Returns the setting that these heights state for `upgrade`.
+    ///
+    /// The match has one arm for each network upgrade and no wildcard arm. A
+    /// dependency bump that adds a network upgrade therefore fails to compile
+    /// here, until this schema has a key for the new upgrade.
+    fn setting(&self, upgrade: NetworkUpgrade) -> Option<HeightSetting> {
+        match upgrade {
+            NetworkUpgrade::Overwinter => self.overwinter,
+            NetworkUpgrade::Sapling => self.sapling,
+            NetworkUpgrade::Blossom => self.blossom,
+            NetworkUpgrade::Heartwood => self.heartwood,
+            NetworkUpgrade::Canopy => self.canopy,
+            NetworkUpgrade::Nu5 => self.nu5,
+            NetworkUpgrade::Nu6 => self.nu6,
+            NetworkUpgrade::Nu6_1 => self.nu6_1,
+            NetworkUpgrade::Nu6_2 => self.nu6_2,
+            NetworkUpgrade::Nu6_3 => self.nu6_3,
+            NetworkUpgrade::Nu7 => self.nu7,
+            NetworkUpgrade::Nu8 => self.nu8,
         }
+    }
+
+    /// Checks these heights against the activation order of [`Parameters`],
+    /// and returns them with the [`LocalNetwork`] that they describe.
+    ///
+    /// Consensus queries go through [`LocalNetwork`] and not through a local
+    /// `Parameters` implementation, because [`LocalNetwork`] cannot hold
+    /// heights that break the activation order.
+    ///
+    /// # Errors
+    ///
+    /// - [`ActivationHeightsError::EarlierUpgradeInactive`] if an upgrade has
+    ///   a height and an earlier upgrade has none.
+    /// - [`ActivationHeightsError::Order`] if an upgrade has a height below
+    ///   the height of an earlier upgrade.
+    pub(crate) fn checked(self) -> Result<RegtestHeights, ActivationHeightsError> {
+        let mut network = LocalNetwork::new(&[]).map_err(ActivationHeightsError::Order)?;
+        // The first upgrade that these heights leave inactive.
+        let mut inactive = None;
+        for upgrade in UPGRADES_IN_ORDER.iter().copied() {
+            match self.setting(upgrade) {
+                Some(HeightSetting::At(height)) => {
+                    if let Some(earlier) = inactive {
+                        return Err(ActivationHeightsError::EarlierUpgradeInactive {
+                            upgrade,
+                            earlier,
+                        });
+                    }
+                    network = network
+                        .activating_through(upgrade, BlockHeight::from_u32(height))
+                        .map_err(ActivationHeightsError::Order)?;
+                }
+                Some(HeightSetting::Never) | None => {
+                    inactive = inactive.or(Some(upgrade));
+                }
+            }
+        }
+        Ok(RegtestHeights {
+            stated: self,
+            network,
+        })
     }
 
     /// Warn about upgrades this binary knows that `self` leaves implicitly
@@ -219,16 +273,75 @@ impl ActivationHeights {
     }
 }
 
+/// The reason a set of [`ActivationHeights`] describes no regtest network:
+/// the heights break the activation order that [`Parameters`] requires.
+#[cfg(feature = "regtest_support")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActivationHeightsError {
+    /// A network upgrade has an activation height, and an earlier network
+    /// upgrade has none. The earlier upgrade is absent or is `"never"`.
+    EarlierUpgradeInactive {
+        /// The network upgrade that has an activation height.
+        upgrade: NetworkUpgrade,
+        /// The first earlier network upgrade that has none.
+        earlier: NetworkUpgrade,
+    },
+    /// A network upgrade has an activation height below the height of an
+    /// earlier network upgrade.
+    Order(ActivationOrderError),
+}
+
+#[cfg(feature = "regtest_support")]
+impl std::fmt::Display for ActivationHeightsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ActivationHeightsError::EarlierUpgradeInactive { upgrade, earlier } => write!(
+                f,
+                "{upgrade} has an activation height, but the earlier upgrade {earlier} has \
+                 none; network upgrades activate in order, so give {earlier} a height that \
+                 is no greater"
+            ),
+            ActivationHeightsError::Order(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+#[cfg(feature = "regtest_support")]
+impl std::error::Error for ActivationHeightsError {}
+
+/// Regtest activation heights that respect the activation order of
+/// [`Parameters`]: the heights as the operator stated them, and the
+/// [`LocalNetwork`] that they describe. [`ActivationHeights::checked`] is the
+/// only way to build a value from stated heights.
+#[cfg(feature = "regtest_support")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RegtestHeights {
+    stated: ActivationHeights,
+    network: LocalNetwork,
+}
+
+#[cfg(feature = "regtest_support")]
+impl RegtestHeights {
+    /// Returns the heights as the operator stated them. The wallet config
+    /// persists this form.
+    pub(crate) fn stated(&self) -> ActivationHeights {
+        self.stated
+    }
+}
+
 /// Load a `--activation-heights` TOML file, warning about upgrades the file
 /// leaves implicitly inactive.
+///
+/// Returns an error if the file cannot be read or parsed, or if its heights
+/// break the activation order ([`ActivationHeightsError`]).
 #[cfg(feature = "regtest_support")]
-pub(crate) fn load_activation_heights(path: &Path) -> anyhow::Result<ActivationHeights> {
+pub(crate) fn load_activation_heights(path: &Path) -> anyhow::Result<RegtestHeights> {
     let contents = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("reading activation-heights file {path:?}: {e}"))?;
     let heights: ActivationHeights = toml::from_str(&contents)
         .map_err(|e| anyhow::anyhow!("parsing activation-heights file {path:?}: {e}"))?;
     heights.warn_on_implicitly_inactive(&format!("activation-heights file {path:?}"));
-    Ok(heights)
+    Ok(heights.checked()?)
 }
 
 impl Parameters for Network {
@@ -237,7 +350,7 @@ impl Parameters for Network {
             Network::Test => consensus::Network::TestNetwork.network_type(),
             Network::Main => consensus::Network::MainNetwork.network_type(),
             #[cfg(feature = "regtest_support")]
-            Network::Regtest(heights) => heights.to_local_network().network_type(),
+            Network::Regtest(heights) => heights.network.network_type(),
         }
     }
 
@@ -246,7 +359,7 @@ impl Parameters for Network {
             Network::Test => consensus::Network::TestNetwork.activation_height(nu),
             Network::Main => consensus::Network::MainNetwork.activation_height(nu),
             #[cfg(feature = "regtest_support")]
-            Network::Regtest(heights) => heights.to_local_network().activation_height(nu),
+            Network::Regtest(heights) => heights.network.activation_height(nu),
         }
     }
 }
@@ -319,8 +432,8 @@ mod tests {
 
     #[test]
     fn activation_heights_toml_maps_to_local_network() {
-        // An explicit "never" (here nu6_2) and a missing key (here nu6_3)
-        // both leave the upgrade inactive on the resulting chain.
+        // An explicit "never" (here nu7) and a missing key (here nu8) both
+        // leave the upgrade inactive on the resulting chain.
         let toml = "\
 overwinter = 1
 sapling = 1
@@ -330,11 +443,12 @@ canopy = 1
 nu5 = 2
 nu6 = 2
 nu6_1 = 2
-nu6_2 = \"never\"
-nu8 = 10
+nu6_2 = 2
+nu6_3 = 10
+nu7 = \"never\"
 ";
         let heights: ActivationHeights = toml::from_str(toml).unwrap();
-        let net = Network::Regtest(heights);
+        let net = Network::Regtest(heights.checked().unwrap());
 
         assert_eq!(
             net.activation_height(NetworkUpgrade::Sapling),
@@ -344,12 +458,60 @@ nu8 = 10
             net.activation_height(NetworkUpgrade::Nu5),
             Some(BlockHeight::from_u32(2))
         );
-        assert_eq!(net.activation_height(NetworkUpgrade::Nu6_2), None);
-        assert_eq!(net.activation_height(NetworkUpgrade::Nu6_3), None);
         assert_eq!(
-            net.activation_height(NetworkUpgrade::Nu8),
+            net.activation_height(NetworkUpgrade::Nu6_3),
             Some(BlockHeight::from_u32(10))
         );
+        assert_eq!(net.activation_height(NetworkUpgrade::Nu7), None);
+        assert_eq!(net.activation_height(NetworkUpgrade::Nu8), None);
+    }
+
+    /// Network upgrades activate in order. Heights that give a later upgrade
+    /// a height, and an earlier upgrade none, describe no network.
+    #[test]
+    fn heights_after_an_inactive_upgrade_are_refused() {
+        // `nu6_2` is "never", `nu6_3` is absent, and `nu8` has a height.
+        let never: ActivationHeights = toml::from_str(
+            "overwinter = 1\nsapling = 1\nblossom = 1\nheartwood = 1\ncanopy = 1\n\
+             nu5 = 2\nnu6 = 2\nnu6_1 = 2\nnu6_2 = \"never\"\nnu8 = 10\n",
+        )
+        .unwrap();
+        assert_eq!(
+            never.checked(),
+            Err(ActivationHeightsError::EarlierUpgradeInactive {
+                upgrade: NetworkUpgrade::Nu8,
+                earlier: NetworkUpgrade::Nu6_2,
+            })
+        );
+
+        // Every upgrade before `nu5` is absent.
+        let absent: ActivationHeights = toml::from_str("nu5 = 7\n").unwrap();
+        assert_eq!(
+            absent.checked(),
+            Err(ActivationHeightsError::EarlierUpgradeInactive {
+                upgrade: NetworkUpgrade::Nu5,
+                earlier: NetworkUpgrade::Overwinter,
+            })
+        );
+    }
+
+    /// A later upgrade cannot activate below an earlier upgrade.
+    #[test]
+    fn heights_below_an_earlier_upgrade_are_refused() {
+        let heights: ActivationHeights = toml::from_str("overwinter = 5\nsapling = 4\n").unwrap();
+        assert!(matches!(
+            heights.checked(),
+            Err(ActivationHeightsError::Order(
+                ActivationOrderError::HeightBelowEarlierUpgrade { .. }
+            ))
+        ));
+    }
+
+    /// The constant network of the default heights is the network that the
+    /// check builds from those heights.
+    #[test]
+    fn default_regtest_network_matches_its_stated_heights() {
+        assert_eq!(DEFAULT_REGTEST.stated().checked(), Ok(DEFAULT_REGTEST));
     }
 
     #[test]
@@ -390,7 +552,7 @@ nu6_1 = 2
 nu6_2 = 2
 ";
         let heights: ActivationHeights = toml::from_str(legacy).unwrap();
-        let net = Network::Regtest(heights);
+        let net = Network::Regtest(heights.checked().unwrap());
 
         for (nu, expected) in [
             (NetworkUpgrade::Overwinter, 1),

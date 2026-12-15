@@ -21,7 +21,7 @@ use zcash_keys::{
     encoding::AddressCodec,
     keys::transparent::{
         AccountPrivKey, NonHardenedChildIndex,
-        pq::{PqKeyIndex, PqKeyOrigin, PqKeyTree, SeedPqSigner, pq_receiver},
+        pq::{PqKeyIndex, PqKeyOrigin, SeedPqSigner, pq_receiver},
     },
 };
 use zcash_primitives::transaction::{
@@ -197,8 +197,7 @@ impl KeyArgs {
     }
 
     fn origin(&self, network: Network, account: AccountId) -> anyhow::Result<PqKeyOrigin> {
-        Ok(PqKeyOrigin::new(
-            PqKeyTree::Zip333,
+        Ok(PqKeyOrigin::zip333(
             network.network_type(),
             account,
             Scope::External,

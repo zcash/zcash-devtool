@@ -69,7 +69,7 @@ RUST_LOG=debug cargo run --release -- wallet -w <wallet_dir> <command>
 ```
 ### Bonsai on NU8 Testnet and regtest
 
-Use `wallet bonsai` with a seed-derived wallet and the age identity used when creating or restoring it. The commands derive a Bonsai-only Unified Address, fund it from a wallet-owned legacy P2PKH output, and sweep a Bonsai output back to a legacy transparent address. NU8 activates at block 4,726,000 on public Testnet. For a new regtest wallet, set `nu8` in the file passed to `wallet init --activation-heights`. For an existing wallet, update `nu8` in the `[activation_heights]` table of its `keys.toml`. The node and wallet must use the same activation height.
+Use `wallet bonsai` with a seed-derived wallet and the age identity used when creating or restoring it. The commands derive a Bonsai-only Unified Address, fund it from a wallet-owned legacy P2PKH output, and sweep a Bonsai output back to a legacy transparent address. NU8 activates at block 4,726,000 on public Testnet. For a new regtest wallet, set `nu8` in the file passed to `wallet init --activation-heights`. For an existing wallet, update `nu8` in the `[activation_heights]` table of its `keys.toml`. The node and wallet must use the same activation height. Network upgrades activate in order, so every upgrade before `nu8` also needs a height, and that height is no greater than the height of `nu8`. The wallet refuses a file or a table that gives an upgrade a height while an earlier upgrade is absent or is `"never"`.
 
 ```sh
 zcash-devtool wallet -w "$wallet" bonsai address -i "$identity" --key-index 0
