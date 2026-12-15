@@ -84,10 +84,9 @@ pub(crate) enum Command {
     Address(AddressCommand),
     /// List the policies that this wallet accepted.
     List,
-    /// Pay a legacy P2PKH coin of this wallet to an address of a threshold wallet.
-    Fund(spend::Fund),
-    /// Make a PCZT that spends one coin of a threshold wallet to a legacy transparent
-    /// address. The cosigners then sign it.
+    /// Make a PCZT that spends the coins of one address of a threshold wallet to a legacy
+    /// transparent address. The cosigners then sign it. To pay to a threshold wallet, use
+    /// `wallet send` with its address.
     Propose(spend::Propose),
     /// Add this cosigner's signature to a PCZT that spends coins of a threshold wallet.
     /// This wallet signs only coins of the given policy.
@@ -241,11 +240,6 @@ pub(crate) enum MultisigError {
     /// The policy defines no address at this index.
     #[error("the policy defines no address at index {0}; use a lower index")]
     NoAddressAtIndex(u32),
-    /// This wallet has not shown the address at this index with `address`.
-    #[error(
-        "this wallet has not shown the address at index {0}; show it with `address` first, which checks that the policy is accepted and backed up"
-    )]
-    AddressNotShown(u32),
     /// The user has not confirmed a backup of the policy.
     #[error(
         "store a backup copy of the policy file, then run the command again with --policy-backed-up"
@@ -265,8 +259,7 @@ impl Command {
             Self::Accept(command) => command.run(wallet_dir.as_ref()),
             Self::Address(command) => command.run(wallet_dir.as_ref()),
             Self::List => list(wallet_dir.as_ref()),
-            Self::Fund(command) => command.run(wallet_dir.as_ref()).await,
-            Self::Propose(command) => command.run(wallet_dir.as_ref()),
+            Self::Propose(command) => command.run(wallet_dir.as_ref()).await,
             Self::Sign(command) => command.run(wallet_dir.as_ref()),
             Self::Finalize(command) => command.run(wallet_dir.as_ref()).await,
         }

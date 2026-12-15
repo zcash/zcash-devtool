@@ -1,17 +1,19 @@
 //! Payments to and from a post-quantum threshold wallet.
 //!
-//! - `fund` pays a legacy P2PKH coin of this wallet to an address of the threshold wallet.
-//! - `propose` makes a PCZT that spends one coin of the threshold wallet. It needs no key.
-//!   It gives the input a key origin for the key of each cosigner.
+//! - `propose` makes a PCZT that spends the coins of one address of the threshold wallet.
+//!   It needs no key. It asks a lightwallet server for the unspent coins of the address,
+//!   and gives each input a key origin for the key of each cosigner.
 //! - `sign` adds the signature of this cosigner to a copy of the PCZT. It finds its key of
 //!   each input by the key origin that names this wallet's seed.
 //! - `finalize` merges the signed copies and makes the transaction when enough cosigners
-//!   have signed.
+//!   have signed. It writes the transaction to a file. With `--broadcast` it also submits
+//!   it to a lightwallet server; without it, `bonsai broadcast` submits the file.
 //!
-//! `fund` and `finalize` write the transaction to a file. With `--broadcast` they also
-//! submit it to a lightwallet server; without it, `bonsai broadcast` submits the file.
+//! No command pays to the threshold wallet: `wallet send` pays to its address, like to any
+//! address. This module cannot spend with `wallet send`, because the wallet crates of
+//! librustzcash do not yet track the coins of a threshold wallet (zcash/librustzcash#3662).
 //! librustzcash builds, signs, combines and finalizes the PCZT; this module selects the
-//! coin and the keys.
+//! coins and the keys.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -32,7 +34,7 @@ use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use secrecy::ExposeSecret;
 use transparent::{
     address::TransparentAddress,
-    builder::{PqInputInfo, TransparentSigningSet},
+    builder::PqInputInfo,
     bundle::{
         OutPoint,
         pq::{
@@ -42,13 +44,8 @@ use transparent::{
     },
     pczt::PqKeyOrigin as PcztKeyOrigin,
 };
-use zcash_keys::{
-    encoding::AddressCodec,
-    keys::transparent::{
-        AccountPrivKey, NonHardenedChildIndex,
-        pq::{PqKeyIndex, SeedPqSigner},
-    },
-};
+use zcash_client_backend::proto::service;
+use zcash_keys::{encoding::AddressCodec, keys::transparent::pq::PqKeyIndex};
 use zcash_primitives::transaction::{builder::PcztResult, fees::zip317};
 use zcash_protocol::{
     consensus::{BlockHeight, NetworkConstants, NetworkUpgrade, Parameters},
@@ -66,24 +63,27 @@ use super::{
     with_store,
 };
 use crate::{
-    commands::wallet::bonsai::{
-        BroadcastArgs, Transfer, export_transaction, read_transaction, transparent_builder,
-    },
+    commands::wallet::bonsai::{BroadcastArgs, export_transaction, transparent_builder},
     config::WalletConfig,
+    remote::ConnectionArgs,
 };
 
 /// A failure of a payment command of a threshold wallet.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub(crate) enum SpendError {
-    /// The selected output is not a legacy transparent output.
-    #[error("the selected output is not a legacy transparent output")]
-    NotLegacyOutput,
-    /// The selected output is not a post-quantum output.
-    #[error("the selected output is not a post-quantum transparent output")]
-    NotPqOutput,
-    /// The selected coin does not belong to the address at the given index of the policy.
-    #[error("the selected coin is not a coin of the address at index {0} of this policy")]
+    /// The server reports no unspent coin at the address at the given index of the policy.
+    #[error("the server reports no unspent coin at the address at index {0} of this policy")]
+    NoCoinAtAddress(u32),
+    /// The server is on another network than the wallet.
+    #[error("the server reports a different network than the network of this wallet")]
+    ServerNetworkMismatch,
+    /// The server reported a chain height or a coin that cannot exist: a transaction ID
+    /// that is not 32 bytes, or a height, an output index or a value out of range.
+    #[error("the server reported a chain height or a coin that is not valid")]
+    MalformedServerCoin,
+    /// A coin does not belong to the address at the given index of the policy.
+    #[error("a coin is not a coin of the address at index {0} of this policy")]
     CoinNotOfAddress(u32),
     /// The recipient is not a legacy transparent address of the wallet's network.
     #[error("the recipient is not a legacy transparent address of this network")]
@@ -91,8 +91,8 @@ pub(crate) enum SpendError {
     /// NU8 is not active at the target height.
     #[error("NU8 is not active at the target height")]
     Nu8NotActive,
-    /// The coin cannot pay the fee and leave a positive payment.
-    #[error("the coin cannot pay the fee and leave a positive payment")]
+    /// The coins cannot pay the fee and leave a positive payment.
+    #[error("the coins cannot pay the fee and leave a positive payment")]
     CoinTooSmall,
     /// The file is not a PCZT.
     #[error("the file is not a PCZT: {0}")]
@@ -180,34 +180,6 @@ fn address_index(policy: &Policy, index: u32) -> Result<PqKeyIndex, MultisigErro
     PqKeyIndex::from_u32(index)
         .filter(|index| usize::try_from(index.to_u32()).is_ok_and(|i| i < policy.address_count()))
         .ok_or(MultisigError::NoAddressAtIndex(index))
-}
-
-/// The key index `index` of `policy`, after a check that this wallet showed the address
-/// there with `address`.
-///
-/// ZIP 48 lets a wallet show an address only after the wallet accepted the policy, the
-/// user confirmed a backup of the policy, and the wallet recorded the index. `address`
-/// makes these checks and records the index, so a recorded index passed them.
-fn shown_address_index(
-    policy: &Policy,
-    index: u32,
-    wallet_dir: Option<&String>,
-) -> anyhow::Result<PqKeyIndex> {
-    let key_index = address_index(policy, index)?;
-    let issued = with_store(
-        wallet_dir,
-        |store| Ok(store.issued_addresses(&policy.id())?),
-    )?;
-    Ok(check_shown(&issued, key_index)?)
-}
-
-/// Returns `index` if it is in `issued`.
-fn check_shown(issued: &[PqKeyIndex], index: PqKeyIndex) -> Result<PqKeyIndex, MultisigError> {
-    if issued.contains(&index) {
-        Ok(index)
-    } else {
-        Err(MultisigError::AddressNotShown(index.to_u32()))
-    }
 }
 
 /// An output of a PCZT, as `sign` shows it to the cosigner.
@@ -449,138 +421,118 @@ fn write_pczt(pczt: Pczt, path: &Path) -> anyhow::Result<()> {
 }
 
 #[derive(Debug, Args)]
-pub(crate) struct Fund {
-    /// The policy file of the threshold wallet.
-    policy: PathBuf,
-    /// The index of the address that receives the payment. This wallet must have shown the
-    /// address with `address` first.
-    #[arg(long, default_value_t = 0)]
-    index: u32,
-    #[command(flatten)]
-    transfer: Transfer,
-    /// The external BIP 44 address index of the selected P2PKH output.
-    #[arg(long, default_value_t = 0)]
-    transparent_index: u32,
-    #[command(flatten)]
-    broadcast: BroadcastArgs,
-}
-
-impl Fund {
-    pub(super) async fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
-        let (network, account, seed) = self.transfer.key.load(wallet_dir)?;
-        let policy = accepted_policy(&self.policy, wallet_dir)?;
-        let index = shown_address_index(&policy, self.index, wallet_dir)?;
-        let commitment = address_commitment(&policy, index)
-            .ok_or(MultisigError::NoAddressAtIndex(self.index))?;
-        let transparent_index = NonHardenedChildIndex::from_index(self.transparent_index)
-            .context("Transparent address index must be smaller than 2^31")?;
-        let account_key = AccountPrivKey::from_seed(&network, seed.expose_secret(), account)?;
-        let mut signing_set = TransparentSigningSet::new();
-        let pubkey =
-            signing_set.add_key(account_key.derive_external_secret_key(transparent_index)?);
-        let previous = read_transaction(&self.transfer.previous_transaction)?;
-        let output_index =
-            usize::try_from(self.transfer.output_index).map_err(|_| SpendError::NotLegacyOutput)?;
-        let coin = previous
-            .transparent_bundle()
-            .and_then(|bundle| bundle.vout().get(output_index))
-            .ok_or(SpendError::NotLegacyOutput)?;
-        let outpoint = OutPoint::new(*previous.txid().as_ref(), self.transfer.output_index);
-        // The transaction has no post-quantum input, so this signer signs nothing.
-        let signer = SeedPqSigner::new(seed)?;
-        self.transfer.build(
-            network,
-            coin.value(),
-            &signing_set,
-            &signer,
-            |builder, value| {
-                builder.add_transparent_p2pkh_input(pubkey, outpoint.clone(), coin.clone())?;
-                builder.add_transparent_pq_output(pq::Output::new(
-                    value,
-                    pq::Scheme::BONSAI,
-                    commitment,
-                ));
-                Ok(())
-            },
-        )?;
-        println!(
-            "Paid to the address at index {} of the threshold wallet {}: {}",
-            self.index,
-            policy.name(),
-            address(&policy, index).ok_or(MultisigError::NoAddressAtIndex(self.index))?
-        );
-        self.broadcast
-            .submit(&read_transaction(&self.transfer.output)?, wallet_dir)
-            .await
-    }
-}
-
-#[derive(Debug, Args)]
 pub(crate) struct Propose {
     /// The policy file of the threshold wallet.
     policy: PathBuf,
-    /// The index of the address that holds the coin.
+    /// The index of the address that holds the coins.
     #[arg(long, default_value_t = 0)]
     index: u32,
-    /// The binary-encoded transaction that contains the coin.
-    #[arg(long)]
-    previous_transaction: PathBuf,
-    /// The transaction-wide index of the coin. Legacy outputs come before Bonsai outputs.
-    #[arg(long)]
-    output_index: u32,
-    /// The legacy transparent address that receives the coin, minus the fee.
+    /// The legacy transparent address that receives the coins, minus the fee.
     #[arg(long)]
     address: String,
-    /// The next block height on the chain where the transaction will be submitted.
-    #[arg(long)]
-    target_height: u32,
     /// The new PCZT file to write, for the cosigners to sign.
     #[arg(long)]
     out: PathBuf,
+    /// The server that reports the unspent coins of the address and the chain height.
+    #[command(flatten)]
+    connection: ConnectionArgs,
+}
+
+/// One unspent coin of an address of a threshold wallet, as a lightwallet server reports
+/// it.
+///
+/// - Outputs: the outpoint and the value of the coin. [`SpendError::MalformedServerCoin`]
+///   if the transaction ID is not 32 bytes, or if the output index or the value is
+///   negative or too large.
+fn server_coin(reply: &service::GetAddressUtxosReply) -> Result<(OutPoint, Zatoshis), SpendError> {
+    let txid: [u8; 32] = reply.txid[..]
+        .try_into()
+        .map_err(|_| SpendError::MalformedServerCoin)?;
+    let index = u32::try_from(reply.index).map_err(|_| SpendError::MalformedServerCoin)?;
+    let value = Zatoshis::from_nonnegative_i64(reply.value_zat)
+        .map_err(|_| SpendError::MalformedServerCoin)?;
+    Ok((OutPoint::new(txid, index), value))
 }
 
 impl Propose {
-    pub(super) fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
+    /// Makes the PCZT that spends every unspent coin of one address of the threshold
+    /// wallet to a legacy address.
+    ///
+    /// - Inputs: the accepted policy, the address index, and the server that reports the
+    ///   coins of the address and the chain height. The command needs no key.
+    /// - Outputs: the PCZT file, with a key origin for the key of each cosigner on every
+    ///   input.
+    /// - Trust in the server: the server gives the outpoint and the value of each coin.
+    ///   The wallet computes the commitment of each coin from the policy. A signature
+    ///   commits to the value of the coin that it spends, so a value that the server
+    ///   states wrongly gives a transaction that the network refuses.
+    pub(super) async fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
         let network = WalletConfig::read(wallet_dir)?.network();
         let policy = accepted_policy(&self.policy, wallet_dir)?;
         let index = address_index(&policy, self.index)?;
         let body =
             address_body(&policy, index).ok_or(MultisigError::NoAddressAtIndex(self.index))?;
+        let group_address =
+            address(&policy, index).ok_or(MultisigError::NoAddressAtIndex(self.index))?;
         let destination = TransparentAddress::decode(&network, &self.address)
             .map_err(|_| SpendError::InvalidRecipient)?;
-        let target = BlockHeight::from_u32(self.target_height);
+
+        let mut client = self.connection.connect(network, wallet_dir).await?;
+        let info = client
+            .get_lightd_info(service::Empty {})
+            .await?
+            .into_inner();
+        if info.chain_name != network.name() {
+            return Err(SpendError::ServerNetworkMismatch.into());
+        }
+        // The transaction is for the block after the tip of the server.
+        let target = u32::try_from(info.block_height)
+            .ok()
+            .and_then(|height| height.checked_add(1))
+            .map(BlockHeight::from_u32)
+            .ok_or(SpendError::MalformedServerCoin)?;
         if !network.is_nu_active(NetworkUpgrade::Nu8, target) {
             return Err(SpendError::Nu8NotActive.into());
         }
-        let previous = read_transaction(&self.previous_transaction)?;
-        let coin = previous
-            .transparent_bundle()
-            .and_then(|bundle| {
-                bundle
-                    .pq_outputs()
-                    .iter()
-                    .enumerate()
-                    .find(|(position, _)| {
-                        bundle.pq_output_index(*position) == Some(self.output_index)
-                    })
-                    .map(|(_, coin)| coin)
+        let reported = client
+            .get_address_utxos(service::GetAddressUtxosArg {
+                addresses: vec![group_address],
+                start_height: 0,
+                max_entries: 0,
             })
-            .ok_or(SpendError::NotPqOutput)?;
-        let outpoint = OutPoint::new(*previous.txid().as_ref(), self.output_index);
-        // The record refuses a coin that does not commit to the body of this address.
-        let input = PqInputInfo::from_parts(outpoint, coin.clone(), body.to_body())
-            .map_err(|_| SpendError::CoinNotOfAddress(self.index))?;
+            .await?
+            .into_inner()
+            .address_utxos;
+        if reported.is_empty() {
+            return Err(SpendError::NoCoinAtAddress(self.index).into());
+        }
+        let commitment = body.commitment();
+        let mut inputs = Vec::with_capacity(reported.len());
+        let mut total = Zatoshis::ZERO;
+        for reply in &reported {
+            let (outpoint, value) = server_coin(reply)?;
+            total = (total + value).ok_or(SpendError::ValueOverflow)?;
+            let coin = pq::Output::new(value, pq::Scheme::BONSAI, commitment);
+            // The record refuses a coin that does not commit to the body of this address.
+            inputs.push(
+                PqInputInfo::from_parts(outpoint, coin, body.to_body())
+                    .map_err(|_| SpendError::CoinNotOfAddress(self.index))?,
+            );
+        }
+
         let rule = zip317::FeeRule::standard();
         let prepare = |value| -> anyhow::Result<_> {
             let mut builder = transparent_builder(network, target)?;
-            builder.add_transparent_pq_input(input.clone());
+            for input in &inputs {
+                builder.add_transparent_pq_input(input.clone());
+            }
             builder.add_transparent_output(&destination, value)?;
             Ok(builder)
         };
         let fee = prepare(Zatoshis::ZERO)?
             .get_fee(&rule)
             .map_err(pczt_error("calculating the fee"))?;
-        let value = (coin.value() - fee)
+        let value = (total - fee)
             .filter(|amount| *amount > Zatoshis::ZERO)
             .ok_or(SpendError::CoinTooSmall)?;
         let PcztResult { pczt_parts, .. } = prepare(value)?
@@ -589,18 +541,21 @@ impl Propose {
         let created =
             Creator::build_from_parts(pczt_parts).map_err(pczt_error("creating the PCZT"))?;
         // ZIP 48 lets a cosigner sign an input only if the key-origin map of the input
-        // names its seed. The map gets the origin of the key of each cosigner.
+        // names its seed. The map of each input gets the origin of the key of each
+        // cosigner. Every input spends a coin of the same address, so the origins are the
+        // same.
         let origins =
             input_key_origins(&policy, index).ok_or(MultisigError::NoAddressAtIndex(self.index))?;
         let coin_type = network.coin_type();
         let with_origins = Updater::new(created)
             .map_err(pczt_error("checking the new PCZT"))?
             .update_transparent_with(|mut updater| {
-                // The PCZT has one post-quantum input: the coin.
-                updater.update_pq_input_with(0, |mut input| {
-                    origins
-                        .into_iter()
-                        .try_for_each(|(key, origin)| input.set_key_origin(key, origin, coin_type))
+                (0..inputs.len()).try_for_each(|position| {
+                    updater.update_pq_input_with(position, |mut input| {
+                        origins.iter().cloned().try_for_each(|(key, origin)| {
+                            input.set_key_origin(key, origin, coin_type)
+                        })
+                    })
                 })
             })
             .map_err(pczt_error("adding the key origins"))?
@@ -609,7 +564,9 @@ impl Propose {
             .finalize_io(UnwrapErr(SysRng))
             .map_err(pczt_error("finalizing the inputs and outputs"))?;
         println!(
-            "Spends the coin at index {} of the threshold wallet {}.\nPays {} zatoshis to {}\nFee: {} zatoshis\nSignatures required: {} of {}",
+            "Spends {} coin(s) with {} zatoshis at index {} of the threshold wallet {}.\nPays {} zatoshis to {}\nFee: {} zatoshis\nSignatures required: {} of {}",
+            inputs.len(),
+            total.into_u64(),
             self.index,
             policy.name(),
             value.into_u64(),
@@ -773,8 +730,8 @@ mod tests {
     use zip32::{AccountId, fingerprint::SeedFingerprint};
 
     use super::{
-        MultisigError, PUBLIC_KEY_BYTES, PcztKeyOrigin, SpendError, SpentCoin, change_index,
-        check_shown, input_key_origins, own_key_of_input,
+        OutPoint, PUBLIC_KEY_BYTES, PcztKeyOrigin, SpendError, SpentCoin, Zatoshis, change_index,
+        input_key_origins, own_key_of_input, server_coin, service,
     };
     use crate::commands::wallet::bonsai::multisig::{
         CosignerKeys, address_commitment,
@@ -906,18 +863,29 @@ mod tests {
         // A transaction that spends no coin of the policy has no change.
         assert_eq!(change_index(FORMAT, SCHEME, &commitment(0), &[]), None);
     }
-
     #[test]
-    fn fund_refuses_an_address_that_was_not_shown() {
-        let index = |i| PqKeyIndex::from_u32(i).unwrap();
-        assert_eq!(check_shown(&[index(0)], index(0)), Ok(index(0)));
-        assert_eq!(
-            check_shown(&[index(0)], index(1)),
-            Err(MultisigError::AddressNotShown(1))
-        );
-        assert_eq!(
-            check_shown(&[], index(0)),
-            Err(MultisigError::AddressNotShown(0))
-        );
+    fn a_coin_from_the_server_is_read_or_refused() {
+        let reply = |txid: Vec<u8>, index: i32, value_zat: i64| service::GetAddressUtxosReply {
+            address: String::new(),
+            txid,
+            index,
+            script: vec![],
+            value_zat,
+            height: 7,
+        };
+        let (outpoint, value) = server_coin(&reply(vec![9; 32], 3, 50_000)).unwrap();
+        assert_eq!(outpoint, OutPoint::new([9; 32], 3));
+        assert_eq!(value, Zatoshis::const_from_u64(50_000));
+        // A transaction ID that is not 32 bytes, a negative index and a negative value.
+        for malformed in [
+            reply(vec![9; 31], 0, 1),
+            reply(vec![9; 32], -1, 1),
+            reply(vec![9; 32], 0, -1),
+        ] {
+            assert_eq!(
+                server_coin(&malformed),
+                Err(SpendError::MalformedServerCoin)
+            );
+        }
     }
 }

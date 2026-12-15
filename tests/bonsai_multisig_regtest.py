@@ -167,21 +167,11 @@ ephemeral = true
         line.split(": ", 1)[1] for line in derivation.stdout.splitlines()
         if line.startswith(" - P2PKH address: ")
     )
-    source_block, = rpc(rpc_port, "generatetoaddress", 1, address)
-    source_txid = rpc(rpc_port, "getblock", source_block)["tx"][0]
-    source = rpc(rpc_port, "getrawtransaction", source_txid, 1)
-    source_coin, = [
-        item for item in source["vout"] if address in item["scriptPubKey"]["addresses"]
-    ]
-    source_file = directory / "source.bin"
-    source_file.write_bytes(bytes.fromhex(source["hex"]))
+    rpc(rpc_port, "generatetoaddress", 1, address)
     rpc(rpc_port, "generate", 100)
     tip = rpc(rpc_port, "getblockchaininfo")
     assert tip["blocks"] >= NU8_HEIGHT
     assert tip["consensus"]["chaintip"] == NU8_BRANCH
-
-    def next_height():
-        return rpc(rpc_port, "getblockcount") + 1
 
     def server_at_tip():
         tip_height = rpc(rpc_port, "getblockcount")
@@ -210,25 +200,63 @@ ephemeral = true
         print(f"{label} mined at height {tip_height + 1}: {txid}", flush=True)
         return tx
 
-    # Alice pays her legacy coin to the threshold address, and submits the transaction.
-    fund_file = directory / "fund.bin"
-    server_at_tip()
-    fund = mine("fund", multisig(
-        "Alice", "fund", policy, "--index", "0", "-i", identity("Alice"),
-        "--previous-transaction", source_file, "--output-index", str(source_coin["n"]),
-        "--target-height", str(next_height()), "--output", fund_file,
-        "--broadcast", "-s", server,
-    ), fund_file)
-    coin, = fund["pqvout"]
-    assert coin["parameterSet"] == "bonsai"
+    def sync(name):
+        """Syncs the wallet until it has scanned the tip of the node."""
+        tip_height = server_at_tip()
 
-    # Bob proposes a payment out of the threshold wallet. A proposal needs no key.
+        def scanned_tip():
+            done = wallet(name, "sync", "-s", server)
+            # The block cache of lightwalletd can be behind the node for a moment.
+            return f"Latest block height is {tip_height}" in done.stdout + done.stderr
+
+        wait_until_ready(lightwalletd, scanned_tip)
+
+    def pay(value):
+        """Alice pays `value` zatoshis to the threshold address with the normal `send`."""
+        sync("Alice")
+        sent = wallet(
+            "Alice", "send", "-i", identity("Alice"), "--address", threshold_address,
+            "--value", str(value), "-s", server,
+        )
+        txid = sent.stdout.strip().splitlines()[-1]
+        block, = rpc(rpc_port, "generate", 1)
+        assert txid in rpc(rpc_port, "getblock", block)["tx"], (txid, block)
+        tx = rpc(rpc_port, "getrawtransaction", txid, 1)
+        assert tx["version"] == 7
+        coin, = tx["pqvout"]
+        assert coin["parameterSet"] == "bonsai" and coin["valueZat"] == value, coin
+        print(f"payment of {value} zatoshis mined: {txid}", flush=True)
+        return (txid, coin["n"])
+
+    # No command of the threshold wallet pays to it. Alice shields her coin, then pays to
+    # the threshold address twice with `wallet send`, as to any address.
+    sync("Alice")
+    wallet("Alice", "shield", "-i", identity("Alice"), "-s", server)
+    # A shielded note is spendable after 10 confirmations.
+    rpc(rpc_port, "generate", 10)
+    payments = (60_000_000, 40_000_000)
+    coins = set()
+    for value in payments:
+        coins.add(pay(value))
+        # The change of a payment is spendable after 3 confirmations.
+        rpc(rpc_port, "generate", 3)
+
+    # Bob proposes a payment out of the threshold wallet. A proposal needs no key: the
+    # wallet asks the server for the coins of the address, and spends both.
     proposal = directory / "spend.pczt"
-    multisig(
-        "Bob", "propose", policy, "--index", "0",
-        "--previous-transaction", fund_file, "--output-index", str(coin["n"]),
-        "--address", address, "--target-height", str(next_height()), "--out", proposal,
+    server_at_tip()
+    proposed = multisig(
+        "Bob", "propose", policy, "--index", "0", "--address", address,
+        "--out", proposal, "-s", server,
     )
+    assert f"Spends 2 coin(s) with {sum(payments)} zatoshis" in proposed.stdout, proposed.stdout
+
+    # An address with no coin gives no proposal.
+    empty = multisig(
+        "Bob", "propose", policy, "--index", "1", "--address", address,
+        "--out", directory / "empty.pczt", "-s", server, check=False,
+    )
+    assert empty.returncode != 0 and "no unspent coin" in empty.stderr, empty.stderr
 
     def sign(name):
         signed = directory / f"spend.{name}.pczt"
@@ -237,15 +265,6 @@ ephemeral = true
         assert f"zatoshis to {address}" in shown.stdout, shown.stdout
         assert "pays a fee of" in shown.stdout, shown.stdout
         return signed
-
-    # Fund refuses an address that this wallet has not shown.
-    unshown = multisig(
-        "Alice", "fund", policy, "--index", "1", "-i", identity("Alice"),
-        "--previous-transaction", source_file, "--output-index", str(source_coin["n"]),
-        "--target-height", str(next_height()), "--output", directory / "unshown.bin",
-        check=False,
-    )
-    assert unshown.returncode != 0 and "has not shown" in unshown.stderr, unshown.stderr
 
     signed_by_alice = sign("Alice")
     signed_by_carol = sign("Carol")
@@ -273,20 +292,18 @@ ephemeral = true
         "Alice", "finalize", signed_by_alice, signed_by_carol, "--output", spend_file,
         "--broadcast", "-s", server,
     ), spend_file)
-    spent, = spend["pqvin"]
-    assert (spent["txid"], spent["vout"]) == (fund["txid"], coin["n"])
+    spent = spend["pqvin"]
+    assert {(coin["txid"], coin["vout"]) for coin in spent} == coins
     returned, = spend["vout"]
     assert address in returned["scriptPubKey"]["addresses"]
-    fee = coin["valueZat"] - returned["valueZat"]
-    # ZIP 317 Revision 3: a 2-of-3 threshold input counts as 20 logical actions.
-    assert fee == 20_000, fee
+    fee = sum(payments) - returned["valueZat"]
     print(
-        f"Two of three cosigners spent {coin['valueZat']} zatoshis from the threshold "
-        f"wallet. Fee: {fee} zatoshis. Input script: {len(spent['scriptSig']['hex']) // 2} bytes."
-        if "scriptSig" in spent else
-        f"Two of three cosigners spent {coin['valueZat']} zatoshis from the threshold "
-        f"wallet. Fee: {fee} zatoshis."
+        f"Two of three cosigners spent {len(spent)} coins with {sum(payments)} zatoshis "
+        f"from the threshold wallet. Fee: {fee} zatoshis.",
+        flush=True,
     )
+    # ZIP 317 Revision 3: a 2-of-3 threshold input counts as 20 logical actions.
+    assert fee == 40_000, fee
 
 
 def main():
