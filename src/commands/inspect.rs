@@ -3,6 +3,7 @@ use std::io::Cursor;
 use std::path::PathBuf;
 use std::process;
 
+use anyhow::ensure;
 use bech32::Bech32;
 use bech32::primitives::decode::CheckedHrpstring;
 use clap::Args;
@@ -14,7 +15,10 @@ use zcash_address::{
     unified::{self, Encoding},
 };
 use zcash_keys::constants;
-use zcash_primitives::{block::BlockHeader, transaction::Transaction};
+use zcash_primitives::{
+    block::BlockHeader,
+    transaction::{Transaction, TxId},
+};
 use zcash_proofs::{ZcashParameters, default_params_folder, load_parameters};
 use zcash_protocol::{
     consensus::{BranchId, NetworkType},
@@ -25,7 +29,11 @@ use zip321::TransactionRequest;
 mod context;
 use context::{Context, ZUint256};
 
-use crate::ui::format_zec;
+use crate::{
+    data::Network,
+    remote::{ConnectionArgs, Servers},
+    ui::format_zec,
+};
 
 pub(crate) mod address;
 pub(crate) mod block;
@@ -52,7 +60,20 @@ pub(crate) struct Command {
     #[arg(short, long)]
     lookup: bool,
 
-    /// Supply a binary previous transaction for offline V7 PQ spend verification. Repeat as needed.
+    /// Network to use with --lookup (main, test, or regtest with regtest support).
+    /// By default, try main then test for hosted servers, or use the custom server's network.
+    #[arg(short, long, requires = "lookup", value_parser = Network::parse)]
+    network: Option<Network>,
+
+    /// Activation heights for a custom regtest chain, when looking up pre-V5 transactions by ID.
+    #[cfg(feature = "regtest_support")]
+    #[arg(long, requires = "network")]
+    activation_heights: Option<PathBuf>,
+
+    #[command(flatten)]
+    connection: ConnectionArgs,
+
+    /// Supply a binary previous transaction to resolve spent outputs. Repeat as needed.
     #[arg(long, value_name = "FILE")]
     previous_transaction: Vec<PathBuf>,
 
@@ -73,7 +94,29 @@ impl Command {
         } else if let Ok(request) = TransactionRequest::from_uri(&opts.data) {
             inspect_zip321(request);
         } else if let Ok(bytes) = hex::decode(&opts.data) {
-            inspect_bytes(bytes, opts.context, opts.lookup, &opts.previous_transaction).await;
+            let lookup = if opts.lookup {
+                let network = opts.network;
+                #[cfg(feature = "regtest_support")]
+                let network = if let Some(path) = &opts.activation_heights {
+                    ensure!(
+                        matches!(network, Some(Network::Regtest(_))),
+                        "--activation-heights requires --network regtest"
+                    );
+                    Some(Network::Regtest(crate::data::load_activation_heights(
+                        path,
+                    )?))
+                } else {
+                    network
+                };
+                Some(Lookup::new(
+                    &opts.connection,
+                    network,
+                    opts.context.as_ref(),
+                )?)
+            } else {
+                None
+            };
+            inspect_bytes(bytes, opts.context, lookup, &opts.previous_transaction).await;
         } else if let Ok(addr) = ZcashAddress::try_from_encoded(&opts.data) {
             address::inspect(addr);
         } else if let Some(addr) = foreign_address::detect(&opts.data) {
@@ -132,6 +175,38 @@ impl Command {
     }
 }
 
+struct Lookup<'a> {
+    connection: &'a ConnectionArgs,
+    networks: Vec<Option<Network>>,
+}
+
+impl<'a> Lookup<'a> {
+    fn new(
+        connection: &'a ConnectionArgs,
+        network: Option<Network>,
+        context: Option<&Context>,
+    ) -> anyhow::Result<Self> {
+        let context_network = context.and_then(Context::network);
+        if let Some((network, context)) = network.zip(context_network) {
+            ensure!(
+                network.name() == context.name(),
+                "--network disagrees with the inspection context"
+            );
+        }
+        let networks = if let Some(network) = network.or(context_network) {
+            vec![Some(network)]
+        } else if matches!(connection.server, Servers::Custom(_)) {
+            vec![None]
+        } else {
+            vec![Some(Network::Main), Some(Network::Test)]
+        };
+        Ok(Self {
+            connection,
+            networks,
+        })
+    }
+}
+
 /// Ensures that the given reader completely consumes the given bytes.
 fn complete<F, T>(bytes: &[u8], f: F) -> Option<T>
 where
@@ -145,7 +220,7 @@ where
 async fn inspect_bytes(
     bytes: Vec<u8>,
     context: Option<Context>,
-    lookup: bool,
+    lookup: Option<Lookup<'_>>,
     previous_transactions: &[PathBuf],
 ) {
     if let Some(block) = complete(&bytes, |r| block::Block::read(r)) {
@@ -155,12 +230,15 @@ async fn inspect_bytes(
     } else if let Some(tx) = complete(&bytes, |r| Transaction::read(r, BranchId::Nu5)) {
         // TODO: Take the branch ID used above from the context if present.
         // https://github.com/zcash/zcash/issues/6831
-        let context = if lookup {
-            with_looked_up_coins(&tx, context).await
+        let mut previous = transaction::read_previous_transactions(previous_transactions);
+        let context = if let Some(lookup) = &lookup {
+            lookup_raw_prevouts(&tx, context, &mut previous, lookup).await
         } else {
             context
         };
-        transaction::inspect(tx, context, None, previous_transactions);
+        transaction::inspect(tx, context, None, &previous);
+    } else if let (Some(lookup), Ok(hash)) = (&lookup, <[u8; 32]>::try_from(bytes.as_slice())) {
+        inspect_possible_hash(hash, context, lookup, previous_transactions).await;
     } else if let Ok(script) =
         zcash_script::script::FromChain::parse(&zcash_script::script::Code(bytes.clone()))
     {
@@ -168,15 +246,7 @@ async fn inspect_bytes(
     } else {
         // It's not a known variable-length format. check fixed-length data formats.
         match bytes.len() {
-            32 => {
-                inspect_possible_hash(
-                    bytes.try_into().unwrap(),
-                    context,
-                    lookup,
-                    previous_transactions,
-                )
-                .await
-            }
+            32 => describe_possible_hash(bytes.try_into().unwrap()),
             64 => {
                 // Could be a signature
                 eprintln!("This is most likely a signature.");
@@ -253,130 +323,129 @@ fn render_memo(memo_bytes: &MemoBytes) -> String {
     }
 }
 
-/// Whether `tx` spends transparent inputs whose coins the context does not already provide.
-fn needs_coins(tx: &Transaction, context: &Option<Context>) -> bool {
-    tx.transparent_bundle().is_some_and(|b| !b.vin().is_empty())
-        && context
-            .as_ref()
-            .and_then(|c| c.transparent_coins())
-            .is_none()
-}
-
-/// With `--lookup`, fetches the coins spent by `tx`'s transparent inputs from `lwd`, so that
-/// their signatures and the fee can be checked without passing `transparentcoins` by hand.
-async fn coins_from(
-    lwd: &mut lookup::Lightwalletd,
+async fn lookup_raw_prevouts(
     tx: &Transaction,
     context: Option<Context>,
+    previous: &mut transaction::PreviousTransactions,
+    lookup: &Lookup<'_>,
 ) -> Option<Context> {
-    if !needs_coins(tx, &context) {
+    let txids = transaction::missing_previous_transactions(tx, context.as_ref(), previous);
+    if txids.is_empty() {
         return context;
     }
-    match lwd.lookup_prevouts(tx).await {
-        Some(coins) => Some(Context::with_looked_up_coins(context, lwd.network(), coins)),
-        None => {
-            eprintln!(
-                "⚠️  Could not look up the coins spent by this transaction's transparent inputs"
-            );
-            context
+    // Merge fetched data only after all required transactions were found on the same server.
+    let mut last_error = None;
+    for network in &lookup.networks {
+        let result = async {
+            let mut lwd = lookup::Lightwalletd::connect(lookup.connection, *network).await?;
+            Ok::<_, anyhow::Error>((lwd.network(), lwd.lookup_prevouts(&txids).await?))
         }
-    }
-}
-
-/// Like [`coins_from`] for a transaction whose network is unknown: tries mainnet, then testnet.
-async fn with_looked_up_coins(tx: &Transaction, context: Option<Context>) -> Option<Context> {
-    if !needs_coins(tx, &context) {
-        return context;
-    }
-    for mainnet in [true, false] {
-        let lwd = if mainnet {
-            lookup::Lightwalletd::mainnet().await
-        } else {
-            lookup::Lightwalletd::testnet().await
-        };
-        match lwd {
-            Ok(mut lwd) => {
-                if let Some(coins) = lwd.lookup_prevouts(tx).await {
-                    return Some(Context::with_looked_up_coins(context, lwd.network(), coins));
-                }
+        .await;
+        match result {
+            Ok((network, fetched)) => {
+                previous.extend(fetched);
+                return Some(Context::with_network(context, network));
             }
-            Err(e) => eprintln!("Error: Failed to connect to lightwalletd: {e:?}"),
+            Err(error) => last_error = Some(error),
         }
     }
-    eprintln!("⚠️  Could not look up the coins spent by this transaction's transparent inputs");
+    if let Some(error) = last_error {
+        eprintln!("⚠️  Could not look up transparent previous outputs: {error:#}");
+    }
     context
 }
 
 async fn inspect_possible_hash(
     bytes: [u8; 32],
     context: Option<Context>,
-    lookup: bool,
+    lookup: &Lookup<'_>,
     previous_transactions: &[PathBuf],
 ) {
-    let mut maybe_mainnet_block_hash = bytes.iter().take(4).all(|c| c == &0);
-
-    if lookup {
-        // Block hashes and txids are byte-reversed; we didn't do this when parsing the
-        // original hex because other hex byte encodings are not byte-reversed.
-        let mut candidate = bytes;
-        candidate.reverse();
-
-        let found = async {
-            match lookup::Lightwalletd::mainnet().await {
-                Err(e) => eprintln!("Error: Failed to connect to mainnet lightwalletd: {e:?}"),
-                Ok(mut mainnet) => {
-                    if let Some(block) = mainnet.lookup_block_hash(candidate).await {
-                        block::inspect_block_hash(&block, "main");
-                        return true;
-                    } else {
-                        maybe_mainnet_block_hash = false;
-                    }
-
-                    if let Some((tx, mined_height)) = mainnet.lookup_txid(candidate).await {
-                        let context = coins_from(&mut mainnet, &tx, context).await;
-                        transaction::inspect(
-                            tx,
-                            context,
-                            mined_height.map(|h| ("mainnet", h)),
-                            previous_transactions,
-                        );
-                        return true;
-                    }
-                }
-            };
-
-            match lookup::Lightwalletd::testnet().await {
-                Err(e) => eprintln!("Error: Failed to connect to testnet lightwalletd: {e:?}"),
-                Ok(mut testnet) => {
-                    if let Some(block) = testnet.lookup_block_hash(candidate).await {
-                        block::inspect_block_hash(&block, "test");
-                        return true;
-                    }
-
-                    if let Some((tx, mined_height)) = testnet.lookup_txid(candidate).await {
-                        let context = coins_from(&mut testnet, &tx, context).await;
-                        transaction::inspect(
-                            tx,
-                            context,
-                            mined_height.map(|h| ("testnet", h)),
-                            previous_transactions,
-                        );
-                        return true;
-                    }
-                }
-            };
-
-            false
+    // Block hashes and txids are displayed in reverse byte order.
+    let mut candidate = bytes;
+    candidate.reverse();
+    for network in &lookup.networks {
+        let mut lwd = match lookup::Lightwalletd::connect(lookup.connection, *network).await {
+            Ok(lwd) => lwd,
+            Err(error) => {
+                eprintln!("⚠️  Could not connect to lightwalletd for lookup: {error:#}");
+                continue;
+            }
+        };
+        let network = lwd.network();
+        if let Some(block) = lwd.lookup_block_hash(candidate).await {
+            block::inspect_block_hash(&block, network.name());
+            return;
         }
-        .await;
-
-        if found {
+        if let Ok((tx, mined_height)) = lwd.lookup_txid(TxId::from_bytes(candidate)).await {
+            let mut previous = transaction::read_previous_transactions(previous_transactions);
+            let txids =
+                transaction::missing_previous_transactions(&tx, context.as_ref(), &previous);
+            match lwd.lookup_prevouts(&txids).await {
+                Ok(fetched) => previous.extend(fetched),
+                Err(error) => {
+                    eprintln!("⚠️  Could not look up transparent previous outputs: {error:#}");
+                }
+            }
+            transaction::inspect(
+                tx,
+                Some(Context::with_network(context, network)),
+                mined_height.map(|height| (network.name(), height)),
+                &previous,
+            );
             return;
         }
     }
+    describe_possible_hash(bytes);
+}
 
+fn describe_possible_hash(bytes: [u8; 32]) {
     eprintln!("This is most likely a hash of some sort, or maybe a commitment or nullifier.");
-    if maybe_mainnet_block_hash {
+    if bytes.starts_with(&[0; 4]) {
         eprintln!("- It could be a mainnet block hash.");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::ConnectionMode;
+
+    #[test]
+    fn lookup_only_falls_back_when_no_network_or_custom_server_is_given() {
+        let connection = ConnectionArgs {
+            server: Servers::parse("zecrocks").unwrap(),
+            connection: ConnectionMode::Direct,
+            disable_tor: false,
+        };
+        let context: Context = r#"{"network":"test"}"#.parse().unwrap();
+        let candidates = |connection, network, context| {
+            Lookup::new(connection, network, context).map(|lookup| {
+                lookup
+                    .networks
+                    .iter()
+                    .map(|network| network.as_ref().map(Network::name))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(
+            candidates(&connection, None, None).unwrap(),
+            [Some("main"), Some("test")]
+        );
+        assert_eq!(
+            candidates(&connection, None, Some(&context)).unwrap(),
+            [Some("test")]
+        );
+        assert!(Lookup::new(&connection, Some(Network::Main), Some(&context)).is_err());
+
+        let local = ConnectionArgs {
+            server: Servers::parse("127.0.0.1:19067").unwrap(),
+            ..connection.clone()
+        };
+        assert_eq!(candidates(&local, None, None).unwrap(), [None]);
+        assert_eq!(
+            candidates(&local, Some(Network::Test), None).unwrap(),
+            [Some("test")]
+        );
     }
 }

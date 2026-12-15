@@ -120,13 +120,16 @@ Select Bonsai outputs by outpoint. Automatic discovery, balance reporting, and o
 
 ```sh
 zcash-devtool inspect "$spend_hex" --previous-transaction bonsai-fund.bin
+zcash-devtool inspect --lookup --server "$server" "$spend_txid"
 ```
 
-`inspect` displays the PQ outpoints and outputs. PQ spend verification uses the binary transactions that created every transparent input, including legacy inputs in a mixed transaction. Pass each previous transaction with `--previous-transaction` in any order; `inspect` matches files by transaction ID and output index. It reports verified or invalid spends, or identifies missing data. `--lookup` does not yet fetch previous transactions (see zcash/zcash-devtool#244).
+`inspect` displays the PQ outpoints and outputs. PQ spend verification uses the transactions that created every transparent input, including legacy inputs in a mixed transaction. With `--lookup`, it fetches missing previous transactions from lightwalletd. A transaction ID uses the same server for the transaction and its previous outputs. For raw bytes, hosted lookup tries Mainnet, then Testnet, keeping all fetched previous transactions on one network. Use `--server HOST:PORT` to select a server, including a local regtest server, and optionally `--network` to require a specific network. A failed lookup leaves the transaction available for inspection.
+
+For offline verification, pass binary files with `--previous-transaction` in any order. `inspect` matches them by transaction ID and output index. Files take precedence over lookup; legacy coins supplied in the `transparentcoins` JSON context take precedence for legacy inputs. `inspect` reports verified or invalid PQ spends, or identifies missing data.
 
 #### Run the NU8 regtest round trip
 
-Use Zebra [v8.0.0-rc.0](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0-rc.0) and the [NU8 lightwalletd build at `8e77e25`](https://github.com/zcashlabs/lightwalletd/commit/8e77e2518aa668c4c0e65ca37405a267ea8bef69). The test starts both services on loopback with a fresh chain and two wallets. It covers binary-file sweeps, exact-amount funding from two P2PKH coins, and exact-amount Bonsai spends to transparent and Ironwood destinations. It checks the mined transactions, their outpoints, values, fees and change, and verifies the PQ spends with `inspect`.
+Use Zebra [v8.0.0-rc.0](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0-rc.0) and the [NU8 lightwalletd build at `8e77e25`](https://github.com/zcashlabs/lightwalletd/commit/8e77e2518aa668c4c0e65ca37405a267ea8bef69). The test starts both services on loopback with a fresh chain and two wallets. It covers binary-file sweeps, exact-amount funding from two P2PKH coins, and exact-amount Bonsai spends to transparent and Ironwood destinations. It checks the mined transactions, their outpoints, values, fees and change, and exercises `inspect` with both local lookup and offline verification.
 
 ```sh
 cargo build --locked --features regtest_support

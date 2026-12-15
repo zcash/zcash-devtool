@@ -49,7 +49,7 @@ impl Network {
         }
     }
 
-    pub(crate) fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &'static str {
         match self {
             Network::Test => "test",
             Network::Main => "main",

@@ -1,46 +1,17 @@
-use tonic::transport::{Channel, ClientTlsConfig};
-use transparent::bundle::TxOut;
+use std::path::Path;
+
+use anyhow::{Context, anyhow, ensure};
+use tonic::transport::Channel;
 use zcash_client_backend::proto::{
     compact_formats::CompactBlock,
-    service::{BlockId, TxFilter, compact_tx_streamer_client::CompactTxStreamerClient},
+    service::{BlockId, Empty, TxFilter, compact_tx_streamer_client::CompactTxStreamerClient},
 };
-use zcash_primitives::transaction::Transaction;
-use zcash_protocol::{
-    consensus::{BlockHeight, BranchId, Network},
-    value::Zatoshis,
-};
+use zcash_primitives::transaction::{Transaction, TxId};
+use zcash_protocol::consensus::{BlockHeight, BranchId};
 
-const MAINNET: Server = Server {
-    host: "zec.rocks",
-    port: 443,
-};
+use crate::{data::Network, remote::ConnectionArgs};
 
-const TESTNET: Server = Server {
-    host: "testnet.zec.rocks",
-    port: 443,
-};
-
-struct Server {
-    host: &'static str,
-    port: u16,
-}
-
-impl Server {
-    fn endpoint(&self) -> String {
-        format!("https://{}:{}", self.host, self.port)
-    }
-}
-
-async fn connect(server: &Server) -> anyhow::Result<CompactTxStreamerClient<Channel>> {
-    let channel = Channel::from_shared(server.endpoint())?;
-
-    let tls = ClientTlsConfig::new()
-        .domain_name(server.host.to_string())
-        .with_webpki_roots();
-    let channel = channel.tls_config(tls)?;
-
-    Ok(CompactTxStreamerClient::new(channel.connect().await?))
-}
+use super::{complete, transaction::PreviousTransactions};
 
 #[derive(Debug)]
 pub(crate) struct Lightwalletd {
@@ -49,17 +20,27 @@ pub(crate) struct Lightwalletd {
 }
 
 impl Lightwalletd {
-    pub(crate) async fn mainnet() -> anyhow::Result<Self> {
+    pub(super) async fn connect(
+        connection: &ConnectionArgs,
+        expected: Option<Network>,
+    ) -> anyhow::Result<Self> {
+        // Custom endpoints are independent of the network passed to the server selector.
+        let mut inner = connection
+            .connect(expected.unwrap_or(Network::Main), None::<&Path>)
+            .await?;
+        let info = inner.get_lightd_info(Empty {}).await?.into_inner();
+        let reported = Network::parse(&info.chain_name).map_err(|error| anyhow!(error))?;
+        if let Some(expected) = expected {
+            ensure!(
+                reported.name() == expected.name(),
+                "lightwalletd reports network {}, expected {}",
+                reported.name(),
+                expected.name()
+            );
+        }
         Ok(Self {
-            inner: connect(&MAINNET).await?,
-            parameters: Network::MainNetwork,
-        })
-    }
-
-    pub(crate) async fn testnet() -> anyhow::Result<Self> {
-        Ok(Self {
-            inner: connect(&TESTNET).await?,
-            parameters: Network::TestNetwork,
+            inner,
+            parameters: expected.unwrap_or(reported),
         })
     }
 
@@ -75,24 +56,20 @@ impl Lightwalletd {
             .map(|b| b.into_inner())
     }
 
-    /// Looks up the coins spent by `tx`'s transparent inputs, in input order. Returns `None`
-    /// if any of them cannot be found on this network.
-    pub(crate) async fn lookup_prevouts(
+    /// Fetches the previous transactions as a set from this server.
+    pub(super) async fn lookup_prevouts(
         &mut self,
-        tx: &Transaction,
-    ) -> Option<Vec<TxOut<Zatoshis>>> {
-        let mut coins = vec![];
-        for txin in tx.transparent_bundle().map(|b| b.vin()).unwrap_or(&[]) {
-            let prevout = txin.prevout();
-            let (prev_tx, _) = self.lookup_txid(*prevout.hash()).await?;
-            let coin = prev_tx
-                .transparent_bundle()?
-                .vout()
-                .get(usize::try_from(prevout.n()).ok()?)?
-                .clone();
-            coins.push(coin);
+        txids: &[TxId],
+    ) -> anyhow::Result<PreviousTransactions> {
+        let mut previous = PreviousTransactions::new();
+        for txid in txids {
+            let (tx, _) = self
+                .lookup_txid(*txid)
+                .await
+                .with_context(|| format!("missing previous transaction {txid}"))?;
+            previous.insert(*txid, tx);
         }
-        Some(coins)
+        Ok(previous)
     }
 
     pub(crate) fn network(&self) -> Network {
@@ -101,26 +78,61 @@ impl Lightwalletd {
 
     pub(crate) async fn lookup_txid(
         &mut self,
-        candidate: [u8; 32],
-    ) -> Option<(Transaction, Option<BlockHeight>)> {
+        candidate: TxId,
+    ) -> anyhow::Result<(Transaction, Option<BlockHeight>)> {
         let request = TxFilter {
-            hash: candidate.into(),
+            hash: (*candidate.as_ref()).into(),
             ..Default::default()
         };
-        let response = self.inner.get_transaction(request).await.ok()?.into_inner();
+        let response = self.inner.get_transaction(request).await?.into_inner();
 
         // `RawTransaction.height` has type u64 in the protobuf format, but is documented
         // as using -1 for the "not mined" sentinel. Given that we only support u32 block
         // heights, -1 in two's complement will fall outside that range.
         let mined_height = response.height.try_into().ok();
 
-        Transaction::read(
-            &response.data[..],
-            mined_height
-                .map(|height| BranchId::for_height(&self.parameters, height))
-                .unwrap_or(BranchId::Nu5),
-        )
-        .ok()
-        .map(|tx| (tx, mined_height))
+        let branch = mined_height
+            .map(|height| BranchId::for_height(&self.parameters, height))
+            .unwrap_or(BranchId::Nu5);
+        Ok((
+            read_checked_transaction(&response.data, branch, candidate)?,
+            mined_height,
+        ))
+    }
+}
+
+fn read_checked_transaction(
+    data: &[u8],
+    branch: BranchId,
+    expected: TxId,
+) -> anyhow::Result<Transaction> {
+    let tx = complete(data, |reader| Transaction::read(reader, branch))
+        .context("lightwalletd returned invalid transaction bytes")?;
+    ensure!(
+        tx.txid() == expected,
+        "lightwalletd returned transaction {}, expected {expected}",
+        tx.txid()
+    );
+    Ok(tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previous_transactions_must_match_the_requested_id_and_consume_all_bytes() {
+        let mut bytes = hex::decode("01000000000000000000").unwrap();
+        let txid = Transaction::read(bytes.as_slice(), BranchId::Sprout)
+            .unwrap()
+            .txid();
+        assert!(read_checked_transaction(&bytes, BranchId::Sprout, txid).is_ok());
+        let wrong = TxId::from_bytes([0; 32]);
+        let error = read_checked_transaction(&bytes, BranchId::Sprout, wrong).unwrap_err();
+        assert!(error.to_string().contains(&format!("expected {wrong}")));
+
+        bytes.push(0);
+        let error = read_checked_transaction(&bytes, BranchId::Sprout, txid).unwrap_err();
+        assert!(error.to_string().contains("invalid transaction bytes"));
     }
 }

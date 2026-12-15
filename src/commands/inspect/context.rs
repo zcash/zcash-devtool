@@ -12,11 +12,13 @@ use ::transparent::{
     bundle::{self as transparent, TxOut},
 };
 use zcash_protocol::{
-    consensus::{Network, NetworkType},
+    consensus::{NetworkType, Parameters},
     value::Zatoshis,
 };
 use zcash_script::script;
 use zip32::AccountId;
+
+use crate::data::Network;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct JsonNetwork(Network);
@@ -35,8 +37,8 @@ impl Visitor<'_> for JsonNetworkVisitor {
         E: serde::de::Error,
     {
         match v {
-            "main" => Ok(JsonNetwork(Network::MainNetwork)),
-            "test" => Ok(JsonNetwork(Network::TestNetwork)),
+            "main" => Ok(JsonNetwork(Network::Main)),
+            "test" => Ok(JsonNetwork(Network::Test)),
             _ => Err(serde::de::Error::invalid_value(
                 Unexpected::Str(v),
                 &"either \"main\" or \"test\"",
@@ -281,7 +283,7 @@ impl From<TxOut<Zatoshis>> for ZTxOut {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub(crate) struct Context {
     network: Option<JsonNetwork>,
     accounts: Option<Vec<JsonAccountId>>,
@@ -303,10 +305,7 @@ impl Context {
     }
 
     pub(crate) fn addr_network(&self) -> Option<NetworkType> {
-        self.network().map(|params| match params {
-            Network::MainNetwork => NetworkType::Main,
-            Network::TestNetwork => NetworkType::Test,
-        })
+        self.network().map(|params| params.network_type())
     }
 
     pub(crate) fn accounts(&self) -> Option<Vec<AccountId>> {
@@ -315,24 +314,14 @@ impl Context {
             .map(|accounts| accounts.iter().map(|id| id.0).collect())
     }
 
-    /// Returns this context (or an empty one) with the given transparent coins, which the
-    /// caller looked up from the chain, and the network they were found on. Coins the user
-    /// already supplied are kept.
-    pub(crate) fn with_looked_up_coins(
-        base: Option<Context>,
-        network: Network,
-        coins: Vec<TxOut<Zatoshis>>,
-    ) -> Context {
-        let mut ctx = base.unwrap_or(Context {
-            network: None,
-            accounts: None,
-            chainhistoryroot: None,
-            transparentcoins: None,
-        });
-        ctx.network.get_or_insert(JsonNetwork(network));
-        ctx.transparentcoins
-            .get_or_insert_with(|| coins.into_iter().map(ZTxOut::from).collect());
-        ctx
+    pub(super) fn with_network(base: Option<Context>, network: Network) -> Context {
+        let mut context = base.unwrap_or_default();
+        context.network.get_or_insert(JsonNetwork(network));
+        context
+    }
+
+    pub(super) fn has_transparent_coins(&self) -> bool {
+        self.transparentcoins.is_some()
     }
 
     pub(crate) fn transparent_coins(&self) -> Option<Vec<transparent::TxOut<Zatoshis>>> {

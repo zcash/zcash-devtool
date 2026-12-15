@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     convert::{TryFrom, TryInto},
     fs,
     path::PathBuf,
@@ -130,7 +130,7 @@ pub(crate) fn inspect(
     tx: Transaction,
     context: Option<Context>,
     mined_height: Option<(&'static str, BlockHeight)>,
-    previous_transactions: &[PathBuf],
+    previous_transactions: &PreviousTransactions,
 ) {
     eprintln!("Zcash transaction");
     eprintln!(" - ID: {}", tx.txid());
@@ -158,6 +158,15 @@ pub(crate) fn inspect(
         tx.transparent_bundle().is_some_and(|b| !b.vin().is_empty()),
         context.as_ref().and_then(|ctx| ctx.transparent_coins()),
     ) {
+        (true, None) if !is_coinbase && !previous_transactions.is_empty() => {
+            match legacy_coins(&tx, previous_transactions) {
+                Ok(coins) => Some(coins),
+                Err(error) => {
+                    eprintln!("  🔎 Could not resolve legacy transparent inputs: {error:#}");
+                    None
+                }
+            }
+        }
         (true, coins) => coins,
         (false, Some(_)) => {
             eprintln!(
@@ -242,7 +251,12 @@ pub(crate) fn inspect(
                 );
             }
             if !bundle.pq_inputs().is_empty()
-                && let Err(error) = verify_pq_spends(&tx, bundle, previous_transactions)
+                && let Err(error) = verify_pq_spends(
+                    &tx,
+                    bundle,
+                    transparent_coins.as_deref(),
+                    previous_transactions,
+                )
             {
                 eprintln!("  🔎 PQ spends not verified: {error:#}");
             }
@@ -393,12 +407,22 @@ pub(crate) fn inspect(
                 if !is_v7 {
                     eprintln!("     The following transparent inputs are required:");
                 }
-                for txin in bundle.vin() {
+                for (index, txin) in bundle.vin().iter().enumerate() {
                     eprintln!(
                         "   - prevout: txid {}, index {}",
                         TxId::from_bytes(*txin.prevout().hash()),
                         txin.prevout().n()
-                    )
+                    );
+                    if is_v7
+                        && let Some(coin) = transparent_coins
+                            .as_ref()
+                            .and_then(|coins| coins.get(index))
+                    {
+                        eprintln!(
+                            "     - Previous output: {}",
+                            serde_json::to_string(&ZTxOut::from(coin.clone())).unwrap()
+                        );
+                    }
                 }
             }
         }
@@ -618,50 +642,112 @@ pub(crate) fn inspect(
     }
 }
 
-fn verify_pq_spends(
-    tx: &Transaction,
-    bundle: &transparent::Bundle<transparent::Authorized, Zatoshis>,
-    previous_transactions: &[PathBuf],
-) -> anyhow::Result<()> {
-    let mut previous = HashMap::new();
-    for path in previous_transactions {
-        let bytes = fs::read(path).with_context(|| format!("Reading {}", path.display()))?;
-        // Older transactions do not encode their branch ID, but their txid is
-        // independent of the branch used to decode them.
-        let transaction = super::complete(&bytes, |r| Transaction::read(r, BranchId::Nu5))
-            .with_context(|| format!("Invalid binary transaction in {}", path.display()))?;
-        previous.insert(transaction.txid(), transaction);
+pub(super) type PreviousTransactions = HashMap<TxId, Transaction>;
+
+pub(super) fn read_previous_transactions(paths: &[PathBuf]) -> PreviousTransactions {
+    let mut previous = PreviousTransactions::new();
+    for path in paths {
+        match fs::read(path) {
+            Ok(bytes) => {
+                // The txid of a pre-V5 transaction is independent of the branch used to read it.
+                if let Some(tx) = super::complete(&bytes, |r| Transaction::read(r, BranchId::Nu5)) {
+                    previous.insert(tx.txid(), tx);
+                } else {
+                    eprintln!("⚠️  Invalid binary transaction in {}", path.display());
+                }
+            }
+            Err(error) => eprintln!("⚠️  Could not read {}: {error}", path.display()),
+        }
     }
-    let prev_bundle = |outpoint: &transparent::OutPoint| {
-        let txid = TxId::from_bytes(*outpoint.hash());
-        previous
-            .get(&txid)
-            .with_context(|| {
-                format!(
-                    "missing previous transaction {txid}; supply it with --previous-transaction"
-                )
-            })?
-            .transparent_bundle()
-            .with_context(|| format!("previous transaction {txid} has no transparent outputs"))
+    previous
+}
+
+pub(super) fn missing_previous_transactions(
+    tx: &Transaction,
+    context: Option<&Context>,
+    previous: &PreviousTransactions,
+) -> Vec<TxId> {
+    let Some(bundle) = tx.transparent_bundle().filter(|_| !is_coinbase(tx)) else {
+        return vec![];
     };
+    // Explicit legacy coins take precedence over files and lookup. PQ coins must still
+    // be resolved independently.
     let legacy = bundle
         .vin()
         .iter()
+        .filter(|_| !context.is_some_and(Context::has_transparent_coins));
+    legacy
+        .map(transparent::TxIn::prevout)
+        .chain(
+            bundle
+                .pq_inputs()
+                .iter()
+                .map(transparent::pq::Input::prevout),
+        )
+        .map(|outpoint| TxId::from_bytes(*outpoint.hash()))
+        .filter(|txid| !previous.contains_key(txid))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn previous_bundle<'a>(
+    previous: &'a PreviousTransactions,
+    outpoint: &transparent::OutPoint,
+) -> anyhow::Result<&'a transparent::Bundle<transparent::Authorized, Zatoshis>> {
+    let txid = TxId::from_bytes(*outpoint.hash());
+    previous
+        .get(&txid)
+        .with_context(|| {
+            format!("missing previous transaction {txid}; use --lookup or --previous-transaction")
+        })?
+        .transparent_bundle()
+        .with_context(|| format!("previous transaction {txid} has no transparent outputs"))
+}
+
+fn legacy_coins(
+    tx: &Transaction,
+    previous: &PreviousTransactions,
+) -> anyhow::Result<Vec<transparent::TxOut<Zatoshis>>> {
+    tx.transparent_bundle()
+        .into_iter()
+        .flat_map(|bundle| bundle.vin())
         .map(|input| {
             let outpoint = input.prevout();
-            let coin = prev_bundle(outpoint)?
+            previous_bundle(previous, outpoint)?
                 .vout()
                 .get(outpoint.n() as usize)
-                .with_context(|| format!("{outpoint:?} is not a legacy transparent output"))?;
-            Ok((outpoint.clone(), coin.clone()))
+                .cloned()
+                .with_context(|| format!("{outpoint:?} is not a legacy transparent output"))
         })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+        .collect()
+}
+
+fn verify_pq_spends(
+    tx: &Transaction,
+    bundle: &transparent::Bundle<transparent::Authorized, Zatoshis>,
+    transparent_coins: Option<&[transparent::TxOut<Zatoshis>]>,
+    previous: &PreviousTransactions,
+) -> anyhow::Result<()> {
+    let legacy = transparent_coins.unwrap_or_default();
+    anyhow::ensure!(
+        legacy.len() == bundle.vin().len(),
+        "missing or incorrect number of legacy previous outputs: have {}, need {}",
+        legacy.len(),
+        bundle.vin().len()
+    );
+    let legacy = bundle
+        .vin()
+        .iter()
+        .zip(legacy)
+        .map(|(input, coin)| (input.prevout().clone(), coin.clone()))
+        .collect();
     let pq = bundle
         .pq_inputs()
         .iter()
         .map(|input| {
             let outpoint = input.prevout();
-            let previous = prev_bundle(outpoint)?;
+            let previous = previous_bundle(previous, outpoint)?;
             let coin = (outpoint.n() as usize)
                 .checked_sub(previous.vout().len())
                 .and_then(|index| previous.pq_outputs().get(index))
