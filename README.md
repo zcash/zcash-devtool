@@ -138,7 +138,9 @@ zcash-devtool wallet -w "$wallet" bonsai multisig address treasury.policy \
 zcash-devtool wallet -w "$wallet" bonsai multisig list
 ```
 
-The messages are files or text blocks (`--format text`, the default), so a chat or an email can carry them. A key batch holds the cosigner's seed fingerprint and account, as ZIP 48 requires. Every cosigner must keep the policy with the seed backup: the seed alone does not recover any address.
+The messages are files or text blocks (`--format text`, the default). A key batch must travel over a channel that authenticates the cosigner as its sender, as ZIP 48 requires. A plain email or a chat message does not authenticate the sender. If someone replaced a key batch on the way, the `accept` of that cosigner fails, and that cosigner must tell the others. A key batch holds the cosigner's seed fingerprint and account, as ZIP 48 requires. Every cosigner must keep the policy with the seed backup: the seed alone does not recover any address.
+
+The byte encoding of a key batch and of a policy, and the policy ID, are provisional. ZIP 48 does not specify them yet ([zcash/zips#1578](https://github.com/zcash/zips/issues/1578)), so the `ZPQM` message format and the policy ID are devtool's own, and other wallets cannot read them. They will change when ZIP 48 specifies an encoding and librustzcash has the policy and key batch types ([zcash/librustzcash#3657](https://github.com/zcash/librustzcash/issues/3657)).
 
 To pay to the threshold wallet and to spend from it:
 
@@ -149,11 +151,12 @@ zcash-devtool wallet -w "$wallet" bonsai multisig fund treasury.policy --index 0
   --previous-transaction source.bin --output-index 0 --target-height "$height" --output fund.bin
 zcash-devtool wallet -w "$wallet" bonsai broadcast --transaction fund.bin -s "$server"
 # 7. A cosigner proposes a payment of that coin to a legacy address. This needs no key.
+#    The PCZT names the key of each cosigner for the input, by seed fingerprint and path.
 zcash-devtool wallet -w "$wallet" bonsai multisig propose treasury.policy --index 0 \
   --previous-transaction fund.bin --output-index 0 --address "$recipient" \
   --target-height "$height" --out spend.pczt
-# 8. Each signing cosigner signs its own copy. The command signs only coins of this policy,
-#    and shows each payment and the fee first.
+# 8. Each signing cosigner signs its own copy. The command signs only coins of this policy
+#    for which the PCZT names this wallet's key, and shows each payment and the fee first.
 zcash-devtool wallet -w "$wallet" bonsai multisig sign -i "$identity" treasury.policy spend.pczt \
   --out spend.alice.pczt
 # 9. Anyone merges k signed copies, makes the transaction and broadcasts it.
@@ -162,7 +165,7 @@ zcash-devtool wallet -w "$wallet" bonsai multisig finalize spend.combined.pczt -
 zcash-devtool wallet -w "$wallet" bonsai broadcast --transaction spend.bin -s "$server"
 ```
 
-`sign` checks that each input is a coin of the policy. It then shows each output that is not change to this policy as a payment, with its address and amount, and the fee. It does not ask before it signs: if a payment is wrong, delete the signed file and do not give it to the other cosigners. `sign` refuses a PCZT with a Sapling, Orchard or Ironwood part, because it cannot show that part.
+`propose` gives the input a key origin for the key of each cosigner: the seed fingerprint of the cosigner and the path of the key. `sign` signs an input only if all of these hold: the input has a key origin for this wallet's key of the policy, the coin is the address of the policy at the key index of that origin, and the wallet's seed derives that key. `sign` then shows each output and the fee. An output is change only if it pays to the address of a coin of this policy that the transaction spends. `sign` shows every other output as a payment, with its address and amount. An output to another address of the policy is also a payment. It does not ask before it signs: if a payment is wrong, delete the signed file and do not give it to the other cosigners. `sign` refuses a PCZT with a Sapling, Orchard or Ironwood part, because it cannot show that part.
 
 The regtest test runs this whole flow with three wallets and a 2-of-3 policy, and checks that one signature is not sufficient. It needs the same Zebra and lightwalletd builds as the single-key test:
 

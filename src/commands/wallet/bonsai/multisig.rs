@@ -96,7 +96,8 @@ pub(crate) enum Command {
 /// The form of a message written to a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Format {
-    /// Base64 between BEGIN and END lines, for a chat or an email.
+    /// Base64 between BEGIN and END lines, for a text message. Send a key batch only over
+    /// a channel that authenticates the sender.
     Text,
     /// The bytes of the message.
     Binary,

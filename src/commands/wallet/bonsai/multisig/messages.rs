@@ -1,7 +1,16 @@
 //! The setup messages of a post-quantum threshold wallet, independent of the transport.
 //!
 //! The draft Revision 1 of ZIP 48 specifies the fields of a key batch and of a policy, but
-//! not their byte encoding. Every message here is a byte string that starts with a header:
+//! not their byte encoding. The encoding here and the policy ID ([`Policy::id`]) are
+//! therefore provisional and devtool's own: other wallets cannot read them.
+//! [zcash/zips#1578] asks ZIP 48 to specify the encoding, and [zcash/librustzcash#3657]
+//! adds the policy and key batch types to librustzcash. This module then moves to those
+//! types.
+//!
+//! [zcash/zips#1578]: https://github.com/zcash/zips/issues/1578
+//! [zcash/librustzcash#3657]: https://github.com/zcash/librustzcash/issues/3657
+//!
+//! Every message here is a byte string that starts with a header:
 //!
 //! ```text
 //! header = "ZPQM" || version (01) || type || network (00 Mainnet, 01 Testnet, 02 Regtest)
@@ -10,9 +19,10 @@
 //! The version, the type and the network are one byte each.
 //!
 //! A message has two forms. The text form is Base64 between a `BEGIN` line and an `END`
-//! line (see [`armor`]); a chat, an email or a file can hold it, and it is the default
+//! line (see [`armor`]); a text message or a file can hold it, and it is the default
 //! form of a file. The binary form is the bytes as they are. A later transport carries
-//! the same bytes.
+//! the same bytes. ZIP 48 requires a channel that authenticates the cosigner as the sender
+//! of its key batch; the text form does not authenticate anyone.
 //!
 //! Encoding rules:
 //! - An account, a script type and a key index are `u32` values in little-endian order.
@@ -25,7 +35,10 @@
 use std::fmt;
 use std::io::{self, Cursor, Read, Write};
 
-use transparent::bundle::pq::bonsai::PublicKey;
+use transparent::bundle::pq::{
+    bonsai::{KeyMode, PUBLIC_KEY_BYTES, PublicKey},
+    threshold::{MAX_KEYS, MIN_KEYS},
+};
 use zcash_encoding::CompactSize;
 use zcash_keys::keys::transparent::pq::PqKeyIndex;
 use zcash_protocol::consensus::NetworkType;
@@ -38,23 +51,13 @@ pub(crate) const MAGIC: [u8; 4] = *b"ZPQM";
 pub(crate) const VERSION: u8 = 1;
 
 /// `PQScriptType` of the draft Revision 1 of ZIP 48. Provisional.
+///
+/// librustzcash holds this value in a private constant. The test
+/// `the_script_type_is_the_path_element_of_librustzcash` compares the two.
 pub(crate) const PQ_SCRIPT_TYPE: u32 = 133_273;
-
-/// The mode byte of regular Bonsai keys, the only mode that devtool derives.
-pub(crate) const MODE_REGULAR: u8 = 0;
-
-/// The size of a Bonsai public key.
-const PUBLIC_KEY_BYTES: usize = 40;
 
 /// The longest name of a cosigner or of a threshold wallet, in bytes of UTF-8.
 pub(crate) const MAX_NAME_BYTES: usize = 32;
-
-/// The fewest cosigners of a threshold wallet.
-pub(crate) const MIN_COSIGNERS: usize = 2;
-
-/// The most cosigners of a threshold wallet: `MaxCosigners` of the draft Revision 1 of
-/// ZIP 48.
-pub(crate) const MAX_COSIGNERS: usize = 20;
 
 /// The most keys in one key batch. ZIP 48 sets no bound; this one bounds the size of a
 /// message and the time that a hardware signer needs to derive the keys.
@@ -130,8 +133,8 @@ pub(crate) enum MessageError {
     /// The key batches are for different networks.
     #[error("the key batches are for different networks")]
     NetworkMismatch,
-    /// A policy has fewer than [`MIN_COSIGNERS`] or more than [`MAX_COSIGNERS`] cosigners.
-    #[error("a policy has {0} cosigners; it must have {MIN_COSIGNERS} to {MAX_COSIGNERS}")]
+    /// A policy has fewer than [`MIN_KEYS`] or more than [`MAX_KEYS`] cosigners.
+    #[error("a policy has {0} cosigners; it must have {MIN_KEYS} to {MAX_KEYS}")]
     CosignerCount(usize),
     /// The threshold is 0, or more than the number of cosigners.
     #[error("a threshold of {required} is invalid for {cosigners} cosigners")]
@@ -384,7 +387,7 @@ impl CosignerId {
 /// Writes the script type and the mode of a key list.
 fn write_key_type<W: Write>(mut writer: W) -> io::Result<()> {
     writer.write_all(&PQ_SCRIPT_TYPE.to_le_bytes())?;
-    writer.write_all(&[MODE_REGULAR])
+    writer.write_all(&[KeyMode::Regular.to_byte()])
 }
 
 /// Reads the script type and the mode of a key list, and checks them.
@@ -393,8 +396,9 @@ fn read_key_type<R: Read>(mut reader: R) -> Result<(), MessageError> {
     if script_type != PQ_SCRIPT_TYPE {
         return Err(MessageError::WrongScriptType(script_type));
     }
+    // Devtool derives regular Bonsai keys only.
     match read_byte(&mut reader)? {
-        MODE_REGULAR => Ok(()),
+        mode if mode == KeyMode::Regular.to_byte() => Ok(()),
         other => Err(MessageError::UnsupportedMode(other)),
     }
 }
@@ -616,7 +620,7 @@ impl Policy {
         required: u8,
         cosigners: Vec<Cosigner>,
     ) -> Result<Self, MessageError> {
-        if !(MIN_COSIGNERS..=MAX_COSIGNERS).contains(&cosigners.len()) {
+        if !(MIN_KEYS..=MAX_KEYS).contains(&cosigners.len()) {
             return Err(MessageError::CosignerCount(cosigners.len()));
         }
         if required == 0 || usize::from(required) > cosigners.len() {
@@ -679,7 +683,7 @@ impl Policy {
     pub(crate) fn write<W: Write>(&self, mut writer: W) -> io::Result<()> {
         write_header(&mut writer, MessageType::Policy, self.network)?;
         self.name.write(&mut writer)?;
-        // A policy has at most `MAX_COSIGNERS` (20) cosigners, so the count fits in a byte.
+        // A policy has at most `MAX_KEYS` (20) cosigners, so the count fits in a byte.
         let count = u8::try_from(self.cosigners.len()).unwrap_or(u8::MAX);
         writer.write_all(&[self.required, count])?;
         for cosigner in &self.cosigners {
@@ -693,7 +697,7 @@ impl Policy {
         let name = Name::read(&mut reader)?;
         let required = read_byte(&mut reader)?;
         let count = usize::from(read_byte(&mut reader)?);
-        if !(MIN_COSIGNERS..=MAX_COSIGNERS).contains(&count) {
+        if !(MIN_KEYS..=MAX_KEYS).contains(&count) {
             return Err(MessageError::CosignerCount(count));
         }
         let mut cosigners = Vec::with_capacity(count);
@@ -712,6 +716,9 @@ impl Policy {
     }
 
     /// The ID that cosigners compare to check that they hold the same policy.
+    ///
+    /// Provisional: ZIP 48 specifies no policy ID. This one is a hash of devtool's own
+    /// encoding of the policy.
     pub(crate) fn id(&self) -> PolicyId {
         let hash = blake2b_simd::Params::new()
             .hash_length(32)
