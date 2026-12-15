@@ -448,6 +448,101 @@ A mnemonic phrase and an `identity.txt` file never leave the folder of a member.
 A signed copy is about 8 kB for each coin that the transaction spends, because a Bonsai
 signature is large.
 
+A member with a hardware signer
+-------------------------------
+
+A *hardware signer* is a separate device that holds the mnemonic phrase of a member, for
+example a Keystone. The devtool wallet of that member holds no mnemonic phrase. It asks
+the device for public keys and for signatures, and the device shows each request on its
+screen before the member confirms it.
+
+The wallet and the device exchange data as QR codes:
+
+- `pczt to-qr` draws a file as an animated QR code in the terminal, and the member scans
+  it with the camera of the device.
+- `pczt from-qr` and `keystone read-accounts` read the animated QR code that the device
+  shows, with a camera of the computer. They need a build with the `pczt-qr` feature:
+  `cargo build --locked --features regtest_support,pczt-qr`. The terminal shows the camera
+  image with a frame in the middle. Hold the device so that it fills the frame. The frame
+  is green while the command sees a code, and the command ends when it has read all parts.
+
+The device needs firmware that supports Bonsai keys and the key request of the `pczt`
+crate.
+
+In this section, Alice uses a hardware signer. Four steps change for her. Bob and Carol
+run the tutorial as before, and so does every step that is not listed here.
+
+**Step 1 for Alice: a wallet without a mnemonic phrase.** On the device, open the screen
+that connects a software wallet, and choose the Zcash wallet. The device shows its
+accounts as an animated QR code. Read it:
+
+```sh
+"$Z" keystone read-accounts --network regtest
+```
+
+The command prints the *seed fingerprint* of the device, which is a hash that names its
+mnemonic phrase, and the *viewing key* of each account, which lets a wallet see the funds
+of the account and cannot spend them. Make Alice's wallet from the two values:
+
+```sh
+"$Z" wallet -w "$C/alice" init-fvk --name Alice --fvk "<Viewing key (Regtest)>" \
+  --seed-fingerprint "<Seed fingerprint>" --hd-account-index 0 \
+  --activation-heights "$C/chain/activation-heights.toml" -s "$S"
+```
+
+**Step 2 for Alice: the device gives the key batch.** The wallet writes a request for two
+keys, and shows it to the device:
+
+```sh
+"$Z" wallet -w "$C/alice" bonsai multisig hardware-key-request --name Alice --count 2 \
+  --out "$C/alice/key-request.pczt"
+"$Z" pczt to-qr "$C/alice/key-request.pczt"
+```
+
+Scan the code with the device, then stop `to-qr` with Ctrl-C. The device shows the page
+"Export Public Keys", with the kind of wallet, the network, the account and the key
+indices. It signs nothing in this step. Confirm on the device, and read its answer:
+
+```sh
+"$Z" pczt from-qr --output "$C/alice/key-answer.pczt"
+"$Z" wallet -w "$C/alice" bonsai multisig hardware-key-batch "$C/alice/key-answer.pczt" \
+  --out "$C/alice/Alice.batch"
+```
+
+Scan the answer straight from the screen of the device, and do not take it from another
+person: nothing in the answer proves which device wrote the keys. `hardware-key-batch`
+prints the batch digest of Alice, as `key-batch` does for the other members.
+
+**Steps 6 and 8 for Alice: `--hardware` in place of the identity file.** `check` and
+`accept` compare the policy with the keys that the device gave in step 2.
+
+```sh
+"$Z" wallet -w "$C/alice" bonsai multisig check --hardware "$C/alice/treasury.policy"
+"$Z" wallet -w "$C/alice" bonsai multisig accept --hardware "$C/alice/treasury.policy" \
+  --policy-id "$ID" --threshold 2-of-3 --confirmed Bob --confirmed Carol
+```
+
+**Step 15 for Alice: the device signs.** Alice shows the proposal to the device:
+
+```sh
+"$Z" pczt to-qr "$C/alice/spend.pczt"
+```
+
+Scan the code with the device, then stop `to-qr` with Ctrl-C. The device shows the
+transaction: the threshold wallet that pays, the address that receives, the amount and
+the fee. Check them, and confirm. Then read the signed copy from the device:
+
+```sh
+"$Z" pczt from-qr --output "$C/alice/spend.alice.pczt"
+```
+
+A signed copy is about 8 kB for each coin, which the device shows as about 45 QR codes.
+Reading them takes from 20 seconds to a minute, so put the device down in front of the
+camera.
+
+Alice's wallet cannot pay with `wallet send`, because it holds no mnemonic phrase. In
+phase 3, another wallet pays to the address.
+
 What changes on Testnet
 -----------------------
 

@@ -257,7 +257,7 @@ python3 tests/bonsai_multisig_regtest.py --devtool target/debug/zcash-devtool \
 
 A *hardware signer* is a separate device that holds the seed of a cosigner, for example a Keystone. The devtool wallet of that cosigner holds no seed: make it with `wallet init-fvk`, with the seed fingerprint of the device (`--seed-fingerprint`) and `--hd-account-index`. On regtest, also give `--activation-heights`, as for `wallet init`. The device needs firmware that supports Bonsai keys and the key request of the `pczt` crate.
 
-The hardware signer and the wallet exchange PCZTs as QR codes. `pczt to-qr` and `pczt from-qr` need a build with the `pczt-qr` feature.
+The hardware signer and the wallet exchange PCZTs as QR codes. `pczt to-qr` and `pczt from-qr` need a build with the `pczt-qr` feature. The [threshold wallet tutorial](doc/threshold-wallet-tutorial.md#a-member-with-a-hardware-signer) has these steps in full, with what the device shows.
 
 Three steps change for this cosigner. The other steps are the same.
 
