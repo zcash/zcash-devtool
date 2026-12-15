@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, anyhow, ensure};
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use secrecy::{ExposeSecret, SecretVec};
 use transparent::{
@@ -48,7 +48,7 @@ use crate::{
 pub(crate) enum Command {
     /// Derive the Testnet or regtest Bonsai-only Unified Address at a ZIP 333 key index.
     /// Reusing an index for the same account links payments to that receiver publicly.
-    Address(KeyArgs),
+    Address(AddressArgs),
     /// Sweep one wallet-owned legacy P2PKH output to the wallet's Bonsai address, minus the fee.
     Fund(Fund),
     /// Sweep one wallet-owned Bonsai output to a legacy transparent address, minus the fee.
@@ -58,7 +58,22 @@ pub(crate) enum Command {
 }
 
 #[derive(Debug, Args)]
-pub(crate) struct KeyArgs {
+pub(crate) struct AddressArgs {
+    #[command(flatten)]
+    key: KeyArgs,
+    /// Print the public key, single-key body, and receiver bytes as hex, alongside the UA.
+    #[arg(long)]
+    details: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum KeyMode {
+    Regular,
+    HighVolume,
+}
+
+#[derive(Debug, Args)]
+struct KeyArgs {
     /// The UUID of the account, required if the wallet has more than one account.
     #[arg(long)]
     account: Option<Uuid>,
@@ -68,6 +83,9 @@ pub(crate) struct KeyArgs {
     /// The external ZIP 333 key index. Record this index so you can recover the output.
     #[arg(long, default_value_t = 0)]
     key_index: u32,
+    /// The ZIP 333 mode for this account. Use the same mode for address derivation and spending.
+    #[arg(long, value_enum, default_value = "regular")]
+    key_mode: KeyMode,
 }
 
 #[derive(Debug, Args)]
@@ -150,7 +168,10 @@ impl KeyArgs {
             PqKeyIndex::from_u32(self.key_index)
                 .context("ZIP 333 key index must be smaller than 2^31")?,
             pq::Scheme::BONSAI,
-            pq::bonsai::KeyMode::default(),
+            match self.key_mode {
+                KeyMode::Regular => pq::bonsai::KeyMode::Regular,
+                KeyMode::HighVolume => pq::bonsai::KeyMode::HighVolume,
+            },
         ))
     }
 }
@@ -158,14 +179,20 @@ impl KeyArgs {
 impl Command {
     pub(crate) async fn run(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
         match self {
-            Self::Address(key) => {
+            Self::Address(AddressArgs { key, details }) => {
                 let (network, account, seed) = key.load(wallet_dir.as_ref())?;
                 let key = SeedPqSigner::new(seed)?.public_key(&key.origin(network, account)?)?;
-                println!(
-                    "{}",
-                    UnifiedAddress::from_pq_p2sh_receiver(None, pq_receiver(&key), None, None)
-                        .encode(&network)
-                );
+                let receiver = pq_receiver(&key);
+                let address = UnifiedAddress::from_pq_p2sh_receiver(None, receiver, None, None)
+                    .encode(&network);
+                if details {
+                    println!("Public key: {}", hex::encode(key.as_bytes()));
+                    println!("Single-key body: {}", hex::encode(key.single_key_body()));
+                    println!("Receiver: {}", hex::encode(receiver.to_bytes()));
+                    println!("Unified Address: {address}");
+                } else {
+                    println!("{address}");
+                }
                 Ok(())
             }
             Self::Fund(command) => command.run(wallet_dir.as_ref()),
@@ -456,6 +483,7 @@ mod tests {
                 account: None,
                 identity: String::new(),
                 key_index: 0,
+                key_mode: KeyMode::Regular,
             },
             previous_transaction: dir.join("fund.bin"),
             output_index: 0,
