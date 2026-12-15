@@ -26,12 +26,13 @@
 //!
 //! The coordinator makes the policy, so it could replace keys or change the threshold.
 //! Three checks protect a cosigner:
-//! - `accept` derives this wallet's keys from its seed and compares them with the policy,
-//!   as ZIP 48 requires. A replaced own key is refused.
+//! - `check` derives this wallet's keys from its seed and compares them with the policy,
+//!   as ZIP 48 requires. A replaced own key is refused. `check` records nothing.
+//! - `check` prints the threshold, the cosigners and the policy ID. Only the user can see
+//!   an extra cosigner or a lower threshold that every cosigner received.
 //! - `accept` records a policy only with the policy ID that the cosigners compared over a
-//!   second channel. A policy that differs between two cosigners has two IDs.
-//! - `accept` prints the threshold and the cosigners. Only the user can see an extra
-//!   cosigner or a lower threshold that every cosigner received.
+//!   second channel. A policy that differs between two cosigners has two IDs. `accept`
+//!   makes the key check of `check` again before it records the policy.
 //!
 //! No cosigner sends a confirmation to the others: ZIP 48 has no such message, and a
 //! confirmation that is signed by a key of the policy proves nothing against the party
@@ -72,8 +73,11 @@ pub(crate) enum Command {
     /// Make the policy of a threshold wallet from the key batches of its cosigners
     /// (coordinator).
     Create(Create),
-    /// Check this wallet's keys in a policy and print the policy ID. With `--policy-id`,
-    /// also record the policy.
+    /// Check this wallet's keys in a policy, and print the policy and its ID. This records
+    /// nothing. Compare the ID with every other cosigner, then run `accept`.
+    Check(Check),
+    /// Record a policy in this wallet, after the cosigners compared its ID. Run `check`
+    /// first to get the ID.
     Accept(Accept),
     /// Record the address index and print the address of an accepted policy. Run `accept`
     /// first.
@@ -88,8 +92,8 @@ pub(crate) enum Command {
     /// Add this cosigner's signature to a PCZT that spends coins of a threshold wallet.
     /// This wallet signs only coins of the given policy.
     Sign(spend::Sign),
-    /// Make the transaction from a PCZT that holds the signatures of enough cosigners.
-    /// Merge the signed copies with `pczt combine` first.
+    /// Make the transaction from the signed copies of a PCZT, when enough cosigners
+    /// signed. With `--broadcast`, also submit it.
     Finalize(spend::Finalize),
 }
 
@@ -161,16 +165,23 @@ pub(crate) struct Create {
 }
 
 #[derive(Debug, Args)]
+pub(crate) struct Check {
+    #[command(flatten)]
+    seed: SeedArgs,
+    /// The policy file from the coordinator.
+    policy: PathBuf,
+}
+
+#[derive(Debug, Args)]
 pub(crate) struct Accept {
     #[command(flatten)]
     seed: SeedArgs,
     /// The policy file from the coordinator.
     policy: PathBuf,
-    /// The policy ID that you compared with every other cosigner over a second channel.
-    /// Without this option, the command only checks the policy and prints its ID. With it,
-    /// the command records the policy.
+    /// The policy ID that `check` printed, after you compared it with every other
+    /// cosigner over a second channel.
     #[arg(long)]
-    policy_id: Option<String>,
+    policy_id: String,
 }
 
 #[derive(Debug, Args)]
@@ -223,7 +234,9 @@ pub(crate) enum MultisigError {
     )]
     PolicyIdMismatch,
     /// This wallet has not accepted the policy.
-    #[error("this wallet has not accepted the policy; run `accept` first")]
+    #[error(
+        "this wallet has not accepted the policy; run `check`, compare the policy ID with the other cosigners, then run `accept`"
+    )]
     NotAccepted,
     /// The policy defines no address at this index.
     #[error("the policy defines no address at index {0}; use a lower index")]
@@ -248,13 +261,14 @@ impl Command {
         match self {
             Self::KeyBatch(command) => command.run(wallet_dir.as_ref()),
             Self::Create(command) => command.run(),
+            Self::Check(command) => command.run(wallet_dir.as_ref()),
             Self::Accept(command) => command.run(wallet_dir.as_ref()),
             Self::Address(command) => command.run(wallet_dir.as_ref()),
             Self::List => list(wallet_dir.as_ref()),
-            Self::Fund(command) => command.run(wallet_dir.as_ref()),
+            Self::Fund(command) => command.run(wallet_dir.as_ref()).await,
             Self::Propose(command) => command.run(wallet_dir.as_ref()),
             Self::Sign(command) => command.run(wallet_dir.as_ref()),
-            Self::Finalize(command) => command.run(),
+            Self::Finalize(command) => command.run(wallet_dir.as_ref()).await,
         }
     }
 }
@@ -419,7 +433,7 @@ impl Create {
         test_network(policy.network())?;
         print_policy(&policy);
         eprintln!(
-            "Send the policy to every cosigner. Each cosigner runs `accept`, compares the policy ID with the others over a second channel, then runs `accept --policy-id <ID>`."
+            "Send the policy to every cosigner. Each cosigner runs `check`, compares the policy ID with the others over a second channel, then runs `accept --policy-id <ID>`."
         );
         write_message(&self.output, MessageType::Policy, &policy.encode())
     }
@@ -442,37 +456,57 @@ fn own_cosigner<'a>(
     }
 }
 
+/// Checks the keys of the wallet `wallet` in `policy`, as ZIP 48 requires before a wallet
+/// accepts a policy. `check` and `accept` both make this check.
+///
+/// - Inputs: `wallet` holds the seed that the keys are derived from.
+/// - Outputs: the cosigner of `policy` that has the seed fingerprint of `wallet`. An error
+///   if the policy is for another network than the wallet, if no cosigner or more than
+///   one cosigner has that seed fingerprint, or if the seed does not derive a key that the
+///   policy holds for that cosigner.
+/// - Side effects: none.
+fn check_own_keys<'a>(wallet: &WalletSeed, policy: &'a Policy) -> anyhow::Result<&'a Cosigner> {
+    if policy.network() != wallet.network.network_type() {
+        return Err(MultisigError::WalletNetworkMismatch.into());
+    }
+    let own = own_cosigner(policy, &wallet.fingerprint)?;
+    // ZIP 48 requires the check at every index that defines an address; devtool checks
+    // every own key of the policy.
+    for (index, key) in (0..).zip(own.keys()) {
+        let index = PqKeyIndex::from_u32(index).ok_or(MessageError::IndexOutOfRange)?;
+        let derived = CosignerKeys::new(
+            wallet.seed.expose_secret(),
+            wallet.network.network_type(),
+            own.id().account(),
+        )
+        .and_then(|cosigner| cosigner.public_key(index))
+        .map_err(MultisigError::from)?;
+        if derived != *key {
+            return Err(MultisigError::KeyMismatch(index.to_u32()).into());
+        }
+    }
+    Ok(own)
+}
+
+impl Check {
+    fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
+        let wallet = self.seed.load(wallet_dir)?;
+        let policy = Policy::decode(&read_message(&self.policy, MessageType::Policy)?)?;
+        check_own_keys(&wallet, &policy)?;
+        print_policy(&policy);
+        eprintln!(
+            "This wallet's keys in the policy are correct. Nothing is recorded. Compare the policy ID with every other cosigner over a second channel, then run `accept --policy-id <ID>`."
+        );
+        Ok(())
+    }
+}
+
 impl Accept {
     fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
         let wallet = self.seed.load(wallet_dir)?;
         let policy = Policy::decode(&read_message(&self.policy, MessageType::Policy)?)?;
-        if policy.network() != wallet.network.network_type() {
-            return Err(MultisigError::WalletNetworkMismatch.into());
-        }
-        let own = own_cosigner(&policy, &wallet.fingerprint)?;
-        // ZIP 48 requires the check at every index that defines an address; devtool checks
-        // every own key of the policy.
-        for (index, key) in (0..).zip(own.keys()) {
-            let index = PqKeyIndex::from_u32(index).ok_or(MessageError::IndexOutOfRange)?;
-            let derived = CosignerKeys::new(
-                wallet.seed.expose_secret(),
-                wallet.network.network_type(),
-                own.id().account(),
-            )
-            .and_then(|cosigner| cosigner.public_key(index))
-            .map_err(MultisigError::from)?;
-            if derived != *key {
-                return Err(MultisigError::KeyMismatch(index.to_u32()).into());
-            }
-        }
-        let Some(compared) = &self.policy_id else {
-            print_policy(&policy);
-            eprintln!(
-                "This wallet's keys in the policy are correct. Nothing is recorded yet. Compare the policy ID with every other cosigner over a second channel, then run `accept` again with --policy-id <ID>."
-            );
-            return Ok(());
-        };
-        let compared: [u8; 32] = hex::decode(compared)
+        let own = check_own_keys(&wallet, &policy)?;
+        let compared: [u8; 32] = hex::decode(&self.policy_id)
             .ok()
             .and_then(|bytes| bytes.try_into().ok())
             .ok_or(MultisigError::MalformedPolicyId)?;

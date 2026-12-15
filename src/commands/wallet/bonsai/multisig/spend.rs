@@ -5,11 +5,13 @@
 //!   It gives the input a key origin for the key of each cosigner.
 //! - `sign` adds the signature of this cosigner to a copy of the PCZT. It finds its key of
 //!   each input by the key origin that names this wallet's seed.
-//! - `finalize` makes the transaction when enough cosigners have signed.
+//! - `finalize` merges the signed copies and makes the transaction when enough cosigners
+//!   have signed.
 //!
-//! The cosigners merge their signed copies with `pczt combine`, between `sign` and
-//! `finalize`. librustzcash builds, signs, combines and finalizes the PCZT; this module
-//! selects the coin and the keys.
+//! `fund` and `finalize` write the transaction to a file. With `--broadcast` they also
+//! submit it to a lightwallet server; without it, `bonsai broadcast` submits the file.
+//! librustzcash builds, signs, combines and finalizes the PCZT; this module selects the
+//! coin and the keys.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -21,7 +23,7 @@ use clap::Args;
 use pczt::{
     Pczt,
     roles::{
-        creator::Creator, io_finalizer::IoFinalizer, signer::Signer,
+        combiner::Combiner, creator::Creator, io_finalizer::IoFinalizer, signer::Signer,
         spend_finalizer::SpendFinalizer, tx_extractor::TransactionExtractor, updater::Updater,
         verifier::Verifier,
     },
@@ -65,7 +67,7 @@ use super::{
 };
 use crate::{
     commands::wallet::bonsai::{
-        Transfer, export_transaction, read_transaction, transparent_builder,
+        BroadcastArgs, Transfer, export_transaction, read_transaction, transparent_builder,
     },
     config::WalletConfig,
 };
@@ -459,10 +461,12 @@ pub(crate) struct Fund {
     /// The external BIP 44 address index of the selected P2PKH output.
     #[arg(long, default_value_t = 0)]
     transparent_index: u32,
+    #[command(flatten)]
+    broadcast: BroadcastArgs,
 }
 
 impl Fund {
-    pub(super) fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
+    pub(super) async fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
         let (network, account, seed) = self.transfer.key.load(wallet_dir)?;
         let policy = accepted_policy(&self.policy, wallet_dir)?;
         let index = shown_address_index(&policy, self.index, wallet_dir)?;
@@ -505,7 +509,9 @@ impl Fund {
             policy.name(),
             address(&policy, index).ok_or(MultisigError::NoAddressAtIndex(self.index))?
         );
-        Ok(())
+        self.broadcast
+            .submit(&read_transaction(&self.transfer.output)?, wallet_dir)
+            .await
     }
 }
 
@@ -723,17 +729,26 @@ impl Sign {
 
 #[derive(Debug, Args)]
 pub(crate) struct Finalize {
-    /// The PCZT file that holds the signatures of enough cosigners. Merge the signed
-    /// copies with `pczt combine` first.
-    pczt: PathBuf,
-    /// The new file to write: the signed binary transaction, for `bonsai broadcast`.
+    /// The signed copies of one PCZT, one file from each cosigner that signed. The command
+    /// merges them. One file that already holds enough signatures is also accepted.
+    #[arg(required = true)]
+    pczts: Vec<PathBuf>,
+    /// The new file to write: the signed binary transaction.
     #[arg(long)]
     output: PathBuf,
+    #[command(flatten)]
+    broadcast: BroadcastArgs,
 }
 
 impl Finalize {
-    pub(super) fn run(self) -> anyhow::Result<()> {
-        let pczt = read_pczt(&self.pczt)?;
+    pub(super) async fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
+        let mut copies = Vec::with_capacity(self.pczts.len());
+        for path in &self.pczts {
+            copies.push(read_pczt(path)?);
+        }
+        let pczt = Combiner::new(copies).combine().map_err(pczt_error(
+            "merging the signed copies (are they copies of one PCZT?)",
+        ))?;
         let finalized = SpendFinalizer::new(pczt)
             .finalize_spends()
             .map_err(pczt_error(
@@ -744,7 +759,7 @@ impl Finalize {
             .map_err(pczt_error("extracting the transaction"))?;
         export_transaction(&tx, &self.output)?;
         println!("Transaction ID: {}", tx.txid());
-        Ok(())
+        self.broadcast.submit(&tx, wallet_dir).await
     }
 }
 

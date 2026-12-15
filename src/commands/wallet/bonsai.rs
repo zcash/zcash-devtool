@@ -121,6 +121,51 @@ pub(crate) struct Broadcast {
     connection: ConnectionArgs,
 }
 
+/// The option of a command that builds a transaction to also submit it, and the server
+/// that receives it.
+#[derive(Debug, Args)]
+pub(crate) struct BroadcastArgs {
+    /// Also submit the transaction to the lightwallet server, as `bonsai broadcast` does.
+    /// The command still writes the transaction file. `--server` and `--connection` have
+    /// no effect without this option.
+    #[arg(long)]
+    broadcast: bool,
+    /// The server and the connection mode. Ignored without `--broadcast`.
+    #[command(flatten)]
+    connection: ConnectionArgs,
+}
+
+impl BroadcastArgs {
+    /// Returns the connection that the user selected for the broadcast, or `None` if the
+    /// user did not ask for a broadcast.
+    fn target(&self) -> Option<&ConnectionArgs> {
+        self.broadcast.then_some(&self.connection)
+    }
+
+    /// Submits `tx` to the lightwallet server if the user asked for a broadcast.
+    ///
+    /// - Inputs: `tx` is a Bonsai v7 transaction of the NU8 branch. `wallet_dir` is the
+    ///   wallet whose configuration gives the network.
+    /// - Outputs: an error if the user asked for a broadcast and the wallet has no
+    ///   configuration, the server is on another network or branch, or the server
+    ///   refuses the transaction.
+    /// - Side effects: with `--broadcast`, one request to the server, and one line on the
+    ///   standard error stream. Without it, none.
+    pub(crate) async fn submit(
+        &self,
+        tx: &Transaction,
+        wallet_dir: Option<&String>,
+    ) -> anyhow::Result<()> {
+        let Some(connection) = self.target() else {
+            return Ok(());
+        };
+        let network = WalletConfig::read(wallet_dir)?.network();
+        broadcast_transaction(tx, connection, network, wallet_dir).await?;
+        eprintln!("The server accepted the transaction.");
+        Ok(())
+    }
+}
+
 /// A failure to load the seed of a wallet account for a Bonsai command.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -385,37 +430,54 @@ impl Transfer {
 impl Broadcast {
     async fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
         let network = WalletConfig::read(wallet_dir)?.network();
-        ensure_test_network(network)?;
         let tx = read_transaction(&self.transaction)?;
-        ensure!(
-            tx.version() == TxVersion::V7
-                && tx.consensus_branch_id() == BranchId::Nu8
-                && tx
-                    .transparent_bundle()
-                    .is_some_and(|bundle| bundle.has_pq()),
-            "Expected a Bonsai v7 transaction on the NU8 branch"
-        );
-        let mut client = self.connection.connect(network, wallet_dir).await?;
-        let info = client
-            .get_lightd_info(service::Empty {})
-            .await?
-            .into_inner();
-        check_broadcast_target(network, &info, tx.expiry_height())?;
-        let mut data = Vec::new();
-        tx.write(&mut data)?;
-        let response = client
-            .send_transaction(service::RawTransaction { data, height: 0 })
-            .await?
-            .into_inner();
-        ensure!(
-            response.error_code == 0,
-            "Broadcast failed ({}): {}",
-            response.error_code,
-            response.error_message
-        );
+        broadcast_transaction(&tx, &self.connection, network, wallet_dir).await?;
         println!("{}", tx.txid());
         Ok(())
     }
+}
+
+/// Submits the Bonsai transaction `tx` to the lightwallet server of `connection`.
+///
+/// - Inputs: `network` is the network of the wallet in `wallet_dir`.
+/// - Outputs: an error if `network` is Mainnet, `tx` is not a Bonsai v7 transaction of the
+///   NU8 branch, the server reports another network or branch, the transaction has
+///   expired, or the server refuses it.
+/// - Side effects: two requests to the server.
+async fn broadcast_transaction(
+    tx: &Transaction,
+    connection: &ConnectionArgs,
+    network: Network,
+    wallet_dir: Option<&String>,
+) -> anyhow::Result<()> {
+    ensure_test_network(network)?;
+    ensure!(
+        tx.version() == TxVersion::V7
+            && tx.consensus_branch_id() == BranchId::Nu8
+            && tx
+                .transparent_bundle()
+                .is_some_and(|bundle| bundle.has_pq()),
+        "Expected a Bonsai v7 transaction on the NU8 branch"
+    );
+    let mut client = connection.connect(network, wallet_dir).await?;
+    let info = client
+        .get_lightd_info(service::Empty {})
+        .await?
+        .into_inner();
+    check_broadcast_target(network, &info, tx.expiry_height())?;
+    let mut data = Vec::new();
+    tx.write(&mut data)?;
+    let response = client
+        .send_transaction(service::RawTransaction { data, height: 0 })
+        .await?
+        .into_inner();
+    ensure!(
+        response.error_code == 0,
+        "Broadcast failed ({}): {}",
+        response.error_code,
+        response.error_message
+    );
+    Ok(())
 }
 
 fn transparent_builder(

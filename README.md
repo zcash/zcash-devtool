@@ -112,6 +112,26 @@ Terms: a *cosigner* is one of the n parties. The *coordinator* is the cosigner w
 
 Each cosigner uses a new multisig account for each threshold wallet. The wallet database records the multisig accounts, so no multisig account serves two threshold wallets. This holds only while the wallet database is kept. A restore from the seed alone loses the record, and `key-batch` then issues multisig account 0 again. `wallet reset` also deletes the wallet database, so it refuses to run while the wallet records a multisig account, unless you pass `--erase-multisig-records`. The key at index `i` of a multisig account is at `m_pq / 48' / coin_type' / account' / 133273' / 0' / (i', [01, 00])`, where 01 is the Bonsai scheme and 00 is the regular key mode. The address at index `i` requires k signatures from the cosigners' keys at `i`. The script type 133273 and the derivation are provisional.
 
+The setup runs once for each threshold wallet:
+
+| Step | Who | Command | Result |
+| --- | --- | --- | --- |
+| 1 | Each cosigner | `key-batch` | A new multisig account and a key batch file for the coordinator |
+| 2 | Coordinator | `create` | The policy file, for every cosigner |
+| 3 | Each cosigner | `check` | A check of this wallet's keys in the policy, and the policy ID on the screen. Nothing is recorded. |
+| 4 | Each cosigner | `accept --policy-id` | The policy is recorded in this wallet, after the cosigners compared the ID |
+| 5 | Each cosigner | `address` | The address at an index of the accepted policy |
+
+A payment out of the threshold wallet needs three commands:
+
+| Step | Who | Command | Result |
+| --- | --- | --- | --- |
+| 7 | Any cosigner | `propose` | A PCZT that spends one coin, for the cosigners |
+| 8 | k cosigners | `sign` | A copy of the PCZT with the signature of that cosigner |
+| 9 | Anyone | `finalize --broadcast` | The transaction, made from the k signed copies and submitted |
+
+Step 6, `fund`, pays a coin of a devtool wallet to the threshold wallet, for a test.
+
 The example sets up a 2-of-3 threshold wallet of Alice, Bob and Carol. Alice is the coordinator.
 
 ```sh
@@ -122,12 +142,13 @@ zcash-devtool wallet -w "$wallet" bonsai multisig key-batch -i "$identity" --nam
 # 2. The coordinator makes the policy from all key batches and sends it to every cosigner.
 zcash-devtool wallet bonsai multisig create --name Treasury --required 2 \
   alice.batch bob.batch carol.batch --out treasury.policy
-# 3. Each cosigner (the coordinator too) runs accept. It checks the cosigner's own keys and
-#    prints the policy and its ID. It records nothing. Check the number of signatures and the
-#    cosigners that it prints.
-zcash-devtool wallet -w "$wallet" bonsai multisig accept -i "$identity" treasury.policy
+# 3. Each cosigner (the coordinator too) runs check. It checks the cosigner's own keys and
+#    prints the policy and its ID. It records nothing. Read the number of signatures and
+#    the cosigners that it prints.
+zcash-devtool wallet -w "$wallet" bonsai multisig check -i "$identity" treasury.policy
 # 4. The cosigners compare the policy ID over a second channel, for example a call. Each
-#    cosigner then runs accept again with that ID. This records the policy in its wallet.
+#    cosigner then runs accept with that ID. This checks the keys again and records the
+#    policy in its wallet.
 zcash-devtool wallet -w "$wallet" bonsai multisig accept -i "$identity" treasury.policy \
   --policy-id "$policy_id"
 # 5. Each cosigner stores a backup copy of the policy file. Then, in its own wallet, it
@@ -138,7 +159,7 @@ zcash-devtool wallet -w "$wallet" bonsai multisig address treasury.policy \
 zcash-devtool wallet -w "$wallet" bonsai multisig list
 ```
 
-The messages are files or text blocks (`--format text`, the default). A key batch must travel over a channel that authenticates the cosigner as its sender, as ZIP 48 requires. A plain email or a chat message does not authenticate the sender. If someone replaced a key batch on the way, the `accept` of that cosigner fails, and that cosigner must tell the others. A key batch holds the cosigner's seed fingerprint and account, as ZIP 48 requires. Every cosigner must keep the policy with the seed backup: the seed alone does not recover any address.
+The messages are files or text blocks (`--format text`, the default). A key batch must travel over a channel that authenticates the cosigner as its sender, as ZIP 48 requires. A plain email or a chat message does not authenticate the sender. If someone replaced a key batch on the way, the `check` of that cosigner fails, and that cosigner must tell the others. A key batch holds the cosigner's seed fingerprint and account, as ZIP 48 requires. Every cosigner must keep the policy with the seed backup: the seed alone does not recover any address.
 
 The byte encoding of a key batch and of a policy, and the policy ID, are provisional. ZIP 48 does not specify them yet ([zcash/zips#1578](https://github.com/zcash/zips/issues/1578)), so the `ZPQM` message format and the policy ID are devtool's own, and other wallets cannot read them. They will change when ZIP 48 specifies an encoding and librustzcash has the policy and key batch types ([zcash/librustzcash#3657](https://github.com/zcash/librustzcash/issues/3657)).
 
@@ -146,10 +167,11 @@ To pay to the threshold wallet and to spend from it:
 
 ```sh
 # 6. A cosigner pays a legacy P2PKH coin of its own wallet to the address at index 0.
-#    The wallet must have shown that address with `address` (step 5).
+#    The wallet must have shown that address with `address` (step 5). The command writes
+#    the transaction to fund.bin. With --broadcast, it also submits it to the server.
 zcash-devtool wallet -w "$wallet" bonsai multisig fund treasury.policy --index 0 -i "$identity" \
-  --previous-transaction source.bin --output-index 0 --target-height "$height" --output fund.bin
-zcash-devtool wallet -w "$wallet" bonsai broadcast --transaction fund.bin -s "$server"
+  --previous-transaction source.bin --output-index 0 --target-height "$height" --output fund.bin \
+  --broadcast -s "$server"
 # 7. A cosigner proposes a payment of that coin to a legacy address. This needs no key.
 #    The PCZT names the key of each cosigner for the input, by seed fingerprint and path.
 zcash-devtool wallet -w "$wallet" bonsai multisig propose treasury.policy --index 0 \
@@ -159,11 +181,13 @@ zcash-devtool wallet -w "$wallet" bonsai multisig propose treasury.policy --inde
 #    for which the PCZT names this wallet's key, and shows each payment and the fee first.
 zcash-devtool wallet -w "$wallet" bonsai multisig sign -i "$identity" treasury.policy spend.pczt \
   --out spend.alice.pczt
-# 9. Anyone merges k signed copies, makes the transaction and broadcasts it.
-zcash-devtool pczt combine -i spend.alice.pczt -i spend.carol.pczt -o spend.combined.pczt
-zcash-devtool wallet -w "$wallet" bonsai multisig finalize spend.combined.pczt --output spend.bin
-zcash-devtool wallet -w "$wallet" bonsai broadcast --transaction spend.bin -s "$server"
+# 9. Anyone gives k signed copies to finalize. The command merges them, makes the
+#    transaction, writes it to spend.bin and, with --broadcast, submits it to the server.
+zcash-devtool wallet -w "$wallet" bonsai multisig finalize spend.alice.pczt spend.carol.pczt \
+  --output spend.bin --broadcast -s "$server"
 ```
+
+Without `--broadcast`, `fund` and `finalize` only write the transaction file. Read the file, then submit it with `zcash-devtool wallet -w "$wallet" bonsai broadcast --transaction spend.bin -s "$server"`. `finalize` also accepts one file that already holds enough signatures, for example the output of `pczt combine`.
 
 `propose` gives the input a key origin for the key of each cosigner: the seed fingerprint of the cosigner and the path of the key. `sign` signs an input only if all of these hold: the input has a key origin for this wallet's key of the policy, the coin is the address of the policy at the key index of that origin, and the wallet's seed derives that key. `sign` then shows each output and the fee. An output is change only if it pays to the address of a coin of this policy that the transaction spends. `sign` shows every other output as a payment, with its address and amount. An output to another address of the policy is also a payment. It does not ask before it signs: if a payment is wrong, delete the signed file and do not give it to the other cosigners. `sign` refuses a PCZT with a Sapling, Orchard or Ironwood part, because it cannot show that part.
 

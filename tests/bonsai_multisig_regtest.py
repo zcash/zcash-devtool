@@ -136,14 +136,15 @@ ephemeral = true
     )
     policy_ids = set()
     for name in COSIGNERS:
-        shown = multisig(name, "accept", "-i", identity(name), policy).stdout
+        shown = multisig(name, "check", "-i", identity(name), policy).stdout
         assert f"Signatures required: {REQUIRED} of {len(COSIGNERS)}" in shown
         policy_ids.add(
             next(line.split(": ", 1)[1] for line in shown.splitlines()
                  if line.startswith("Policy ID: "))
         )
     policy_id, = policy_ids
-    # A wallet shows no address of a policy that it has not accepted.
+    # `check` records nothing: a wallet shows no address of a policy that it has not
+    # accepted.
     early = multisig(
         "Alice", "address", policy, "--index", "0", "--policy-backed-up", check=False,
     )
@@ -182,7 +183,7 @@ ephemeral = true
     def next_height():
         return rpc(rpc_port, "getblockcount") + 1
 
-    def broadcast_and_mine(label, transaction):
+    def server_at_tip():
         tip_height = rpc(rpc_port, "getblockcount")
         # GetLightdInfo is cached by lightwalletd, including its branch ID.
         wait_until_ready(
@@ -190,9 +191,16 @@ ephemeral = true
             lambda: json.loads(wallet("Alice", "get-info", "-s", server).stdout)["chain_tip_height"]
             == tip_height,
         )
-        txid = wallet(
-            "Alice", "bonsai", "broadcast", "--transaction", transaction, "-s", server
-        ).stdout.strip()
+        return tip_height
+
+    def mine(label, shown, transaction):
+        """Mines the transaction that a command with `--broadcast` wrote and submitted."""
+        tip_height = rpc(rpc_port, "getblockcount")
+        txid = next(
+            line.split(": ", 1)[1] for line in shown.stdout.splitlines()
+            if line.startswith("Transaction ID: ")
+        )
+        assert "The server accepted the transaction." in shown.stderr, shown.stderr
         block, = rpc(rpc_port, "generate", 1)
         assert txid in rpc(rpc_port, "getblock", block)["tx"], (label, txid, block)
         tx = rpc(rpc_port, "getrawtransaction", txid, 1)
@@ -202,14 +210,15 @@ ephemeral = true
         print(f"{label} mined at height {tip_height + 1}: {txid}", flush=True)
         return tx
 
-    # Alice pays her legacy coin to the threshold address.
+    # Alice pays her legacy coin to the threshold address, and submits the transaction.
     fund_file = directory / "fund.bin"
-    multisig(
+    server_at_tip()
+    fund = mine("fund", multisig(
         "Alice", "fund", policy, "--index", "0", "-i", identity("Alice"),
         "--previous-transaction", source_file, "--output-index", str(source_coin["n"]),
         "--target-height", str(next_height()), "--output", fund_file,
-    )
-    fund = broadcast_and_mine("fund", fund_file)
+        "--broadcast", "-s", server,
+    ), fund_file)
     coin, = fund["pqvout"]
     assert coin["parameterSet"] == "bonsai"
 
@@ -248,11 +257,22 @@ ephemeral = true
     assert refused.returncode != 0, refused.stdout
     assert not (directory / "refused.bin").exists()
 
+    # Without --broadcast, finalize only writes the file. It accepts one file that holds
+    # enough signatures, such as the output of `pczt combine`.
     combined = directory / "spend.combined.pczt"
     devtool("pczt", "combine", "-i", signed_by_alice, "-i", signed_by_carol, "-o", combined)
+    unsent_file = directory / "unsent.bin"
+    unsent = multisig("Alice", "finalize", combined, "--output", unsent_file)
+    assert "The server accepted" not in unsent.stderr, unsent.stderr
+    assert unsent_file.exists()
+
+    # finalize merges the two signed copies, makes the transaction and submits it.
     spend_file = directory / "spend.bin"
-    multisig("Alice", "finalize", combined, "--output", spend_file)
-    spend = broadcast_and_mine("spend", spend_file)
+    server_at_tip()
+    spend = mine("spend", multisig(
+        "Alice", "finalize", signed_by_alice, signed_by_carol, "--output", spend_file,
+        "--broadcast", "-s", server,
+    ), spend_file)
     spent, = spend["pqvin"]
     assert (spent["txid"], spent["vout"]) == (fund["txid"], coin["n"])
     returned, = spend["vout"]
