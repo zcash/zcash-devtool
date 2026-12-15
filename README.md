@@ -69,7 +69,31 @@ RUST_LOG=debug cargo run --release -- wallet -w <wallet_dir> <command>
 ```
 ### Bonsai on NU8 Testnet and regtest
 
-Use `wallet bonsai` with a seed-derived wallet and the age identity used when creating or restoring it. The commands derive a Bonsai-only Unified Address, fund it from a wallet-owned legacy P2PKH output, and sweep a Bonsai output back to a legacy transparent address. NU8 activates at block 4,726,000 on public Testnet. For a new regtest wallet, set `nu8` in the file passed to `wallet init --activation-heights`. For an existing wallet, update `nu8` in the `[activation_heights]` table of its `keys.toml`. The node and wallet must use the same activation height.
+Use `wallet bonsai` with a seed-derived wallet and the age identity used when creating or restoring it. NU8 activates at block 4,726,000 on public Testnet. For a new regtest wallet, set `nu8` in the file passed to `wallet init --activation-heights`. For an existing wallet, update `nu8` in the `[activation_heights]` table of its `keys.toml`. The node and wallet must use the same activation height.
+
+#### Pay and spend an exact amount
+
+```sh
+bob_ua=$(zcash-devtool wallet -w "$bob" bonsai address -i "$bob_identity" --key-index 7)
+zcash-devtool wallet -w "$bob" bonsai address -i "$bob_identity" --key-index 7 --details
+zcash-devtool wallet -w "$alice" bonsai fund -i "$alice_identity" \
+  --input "$txid1:$vout1:$value1:external:0" --input "$txid2:$vout2:$value2:external:1" \
+  --address "$bob_ua" --amount 100000 --target-height "$next_height" --broadcast -s "$server"
+# After confirmation, get the new height and the PQ outpoint from your node.
+zcash-devtool wallet -w "$bob" bonsai spend -i "$bob_identity" --key-index 7 \
+  --input "$fund_txid:$pq_vout:100000" --address "$alice_address" \
+  --amount 20000 --target-height "$next_height" --output bonsai-spend.bin
+```
+
+`address` prints a PQ-only Unified Address. `--details` also prints the public key, single-key body and receiver bytes as hex. ZIP 333 supports the external scope; use the same key index and `--key-mode` (`regular` by default, or `high-volume`) to derive and spend.
+
+`fund` selects the PQ receiver even if the Unified Address also holds an Orchard receiver. Its inputs use the selected wallet account and a BIP 44 `external` or `internal` child index for each coin. A positive remainder after the ZIP 317 fee returns to the first input's P2PKH address. `spend` returns positive change to the same PQ receiver. All values and amounts are in zatoshis. Use your node's transaction-wide output index: legacy outputs come first, followed by PQ outputs. The provided values and derivations must match the actual coins. If the payment leaves a remainder that cannot cover a change output and its fee, choose a different amount.
+
+`spend` accepts legacy P2PKH and P2SH recipients and supported Unified Addresses. An Orchard receiver is paid through Ironwood at NU8. A standalone Sapling address or a Unified Address whose preferred receiver is Sapling cannot receive this payment: NU8 forbids a net Sapling deposit. TEX is unsupported; `wallet send` does not submit the required multi-transaction proposal for TEX.
+
+By default `fund` and `spend` print signed hex to stdout. `--output` writes a binary file for later submission. `--broadcast -s "$server"` submits directly and prints the transaction ID after the server accepts the payment.
+
+#### Sweep a coin from a previous transaction file
 
 ```sh
 zcash-devtool wallet -w "$wallet" bonsai address -i "$identity" --key-index 0
@@ -84,11 +108,11 @@ zcash-devtool wallet -w "$wallet" bonsai spend -i "$identity" --key-index 0 \
 zcash-devtool wallet -w "$wallet" bonsai broadcast --transaction bonsai-spend.bin -s "$server"
 ```
 
-`--previous-transaction` takes raw binary transaction bytes. Use the actual output index returned by your node. The index counts legacy outputs first, followed by the Bonsai outputs. `--transparent-index` is the BIP 44 external address index, independent of the transaction output index. `fund` and `spend` spend the entire selected output minus the calculated fee. Confirm the fee printed before broadcasting. Record the ZIP 333 key index so you can rederive the address and spend its output. Bonsai amounts and transactions are public.
+`--previous-transaction` takes raw binary transaction bytes. `--transparent-index` is the BIP 44 external address index, independent of the transaction output index. A sweep pays the entire selected output minus the ZIP 317 fee.
 
 Bonsai funding exports a raw transaction outside the wallet database, so ordinary sends can still select the source coin. Wait for the funding transaction to be mined, then run `wallet sync` before making another payment from the same wallet.
 
-The same seed, network, account, and ZIP 333 key index derive the same receiver. Reusing a receiver publicly links its payments. This manual workflow leaves address issuance and reuse decisions to the operator. Record each issued index, use separate receivers for independent payments, and track distinct signing digests per key across copies and restores. Count alternatives signed for the same outpoint too. Regular Bonsai keys must stay within their lifetime limit of 2^21 signatures.
+The same seed, network, account, ZIP 333 key index and key mode derive the same receiver. Reusing a receiver publicly links its payments. This manual workflow leaves address issuance and reuse decisions to the operator. Record each issued index and account key mode, use separate receivers for independent payments, and track distinct signing digests per key across copies and restores. Count alternatives signed for the same outpoint too. Regular and high-volume Bonsai keys must stay within their lifetime limits of 2^21 and 2^28 signatures, respectively.
 
 Select Bonsai outputs by outpoint. Automatic discovery, balance reporting, and ordinary note selection depend on upstream Bonsai wallet support. This workflow requires an NU8 server for `broadcast`, and the key derivation is available only on Testnet and regtest.
 
