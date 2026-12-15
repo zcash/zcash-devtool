@@ -306,11 +306,8 @@ impl Fund {
         let mut signing_set = TransparentSigningSet::new();
         let signer = SeedPqSigner::new(seed)?;
         let (inputs, receiver, change_address, expiry) = if let Some(address) = &self.address {
-            let address = UnifiedAddress::decode(&network, address)?;
-            let receiver = *address
-                .pq_p2sh()
-                .context("The Unified Address has no PQ receiver")?;
-            let expiry = address_expiry(&address, self.transfer.target_height.into())?;
+            let (receiver, expiry) =
+                fund_receiver(network, address, self.transfer.target_height.into())?;
             let mut outpoints = BTreeSet::new();
             let mut inputs = Vec::with_capacity(self.input.len());
             let mut change_address = None;
@@ -444,6 +441,18 @@ impl Spend {
 enum SpendDestination {
     Transparent(TransparentAddress),
     Ironwood(orchard::Address),
+}
+
+fn fund_receiver(
+    network: Network,
+    encoded: &str,
+    target: BlockHeight,
+) -> anyhow::Result<(PqP2shReceiver, Option<BlockHeight>)> {
+    let address = UnifiedAddress::decode(&network, encoded)?;
+    let receiver = *address
+        .pq_p2sh()
+        .context("The Unified Address has no PQ receiver")?;
+    Ok((receiver, address_expiry(&address, target)?))
 }
 
 fn spend_destination(
@@ -922,6 +931,33 @@ mod tests {
         let bundle = tx.transparent_bundle().unwrap();
         assert_eq!(bundle.vout()[0].value(), value(1));
         assert_eq!(bundle.pq_outputs()[0].value(), value(96_999));
+    }
+
+    #[test]
+    fn mixed_unified_address_uses_pq_for_funding_and_ironwood_for_spending() {
+        let orchard_key = orchard::keys::SpendingKey::from_bytes([7; 32]).unwrap();
+        let orchard_address = orchard::keys::FullViewingKey::from(&orchard_key)
+            .address_at(0u32, orchard::keys::Scope::External);
+        let receiver = PqP2shReceiver::from_bytes([1; 33]);
+        let address = UnifiedAddress::from_pq_p2sh_receiver(
+            Some(orchard_address),
+            receiver,
+            Some(4_726_005.into()),
+            None,
+        );
+        let encoded = address.encode(&Network::Test);
+        let height = 4_726_000.into();
+        assert_eq!(
+            fund_receiver(Network::Test, &encoded, height).unwrap(),
+            (receiver, address.expiry_height())
+        );
+        assert!(fund_receiver(Network::Main, &encoded, height).is_err());
+        assert!(fund_receiver(Network::Test, &encoded, 4_726_006.into()).is_err());
+        assert!(matches!(
+            spend_destination(Network::Test, &encoded, height).unwrap(),
+            (SpendDestination::Ironwood(to), expiry)
+                if to == orchard_address && expiry == address.expiry_height()
+        ));
     }
 
     #[cfg(feature = "regtest_support")]

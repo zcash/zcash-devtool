@@ -126,7 +126,7 @@ zcash-devtool inspect "$spend_hex" --previous-transaction bonsai-fund.bin
 
 #### Run the NU8 regtest round trip
 
-Use Zebra [v8.0.0-rc.0](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0-rc.0) and the [NU8 lightwalletd build at `8e77e25`](https://github.com/zcashlabs/lightwalletd/commit/8e77e2518aa668c4c0e65ca37405a267ea8bef69). The test starts both services on loopback with a fresh chain and wallet, mines a legacy P2PKH output, and builds, broadcasts, and mines both Bonsai transactions. It checks the exact outpoint spent, the fees, and the payment back to the wallet's transparent receiver.
+Use Zebra [v8.0.0-rc.0](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0-rc.0) and the [NU8 lightwalletd build at `8e77e25`](https://github.com/zcashlabs/lightwalletd/commit/8e77e2518aa668c4c0e65ca37405a267ea8bef69). The test starts both services on loopback with a fresh chain and two wallets. It covers binary-file sweeps, exact-amount funding from two P2PKH coins, and exact-amount Bonsai spends to transparent and Ironwood destinations. It checks the mined transactions, their outpoints, values, fees and change, and verifies the PQ spends with `inspect`.
 
 ```sh
 cargo build --locked --features regtest_support
