@@ -294,6 +294,33 @@ ephemeral = true
     assert "0 post-quantum transparent input(s)" in fund_inspect
     assert "output 1: 200000 zatoshis" in fund_inspect and bob_commitment in fund_inspect
 
+    def inspect_lookup(data, *options):
+        return devtool("inspect", "--lookup", "--server", server, data, *options).stderr
+
+    # Raw transactions use the server's reported network. The txid form uses that
+    # same server for both the transaction and its previous outputs.
+    for data in (fund["hex"], fund["txid"]):
+        looked_up = inspect_lookup(data)
+        assert f"ID: {fund['txid']}" in looked_up and "Explicit fee: 3000 zatoshis" in looked_up
+        assert "output 1: 200000 zatoshis" in looked_up
+        resolved = [
+            json.loads(line.split("Previous output: ", 1)[1])
+            for line in looked_up.splitlines()
+            if "Previous output: " in line
+        ]
+        assert resolved == [
+            {"value": coin["valueZat"], "script_pubkey": coin["scriptPubKey"]["hex"]}
+            for coin in (first_coin, second_coin)
+        ]
+
+    explicit_coins = {"transparentcoins": [
+        {"value": 1, "script_pubkey": first_coin["scriptPubKey"]["hex"]},
+        {"value": 2, "script_pubkey": second_coin["scriptPubKey"]["hex"]},
+    ]}
+    explicit = inspect_lookup(fund["hex"], json.dumps(explicit_coins))
+    assert 'Previous output: {"value":1,' in explicit
+    assert 'Previous output: {"value":2,' in explicit
+
     tip_height = rpc(rpc_port, "getblockcount")
     wait_for_tip(tip_height)
     txid = wallet(
@@ -323,6 +350,24 @@ ephemeral = true
     assert "output 1: 97000 zatoshis" in checked
     assert "PQ spend 0 verified" in checked
     assert "missing previous transaction" in inspect_spend(spend["hex"])
+
+    for data in (spend["hex"], spend["txid"]):
+        looked_up = inspect_lookup(data, "--network", "regtest")
+        assert f"ID: {spend['txid']}" in looked_up and "Explicit fee: 53000 zatoshis" in looked_up
+        assert f"prevout: txid {fund['txid']}, index 1" in looked_up
+        assert "output 1: 97000 zatoshis" in looked_up
+        assert "PQ spend 0 verified" in looked_up
+
+    different_network = inspect_lookup(spend["hex"], "--network", "test")
+    assert "lightwalletd reports network regtest, expected test" in different_network
+    assert f"ID: {spend['txid']}" in different_network
+    assert "missing previous transaction" in different_network
+    assert "PQ spend 0 verified" not in different_network
+    from_file = inspect_lookup(
+        spend["hex"], "--network", "test", "--previous-transaction", explicit_fund_file,
+    )
+    assert "PQ spend 0 verified" in from_file
+    assert "Could not look up transparent previous outputs" not in from_file
 
     # Changing a byte within the signature push leaves the outpoint and script body intact.
     unlock = spent["scriptSig"]["hex"]
