@@ -1,15 +1,19 @@
 use std::{
     collections::HashMap,
     convert::{TryFrom, TryInto},
+    fs,
+    path::PathBuf,
 };
 
+use anyhow::Context as _;
 use group::GroupEncoding;
 use sapling::{SaplingVerificationContext, note_encryption::SaplingDomain};
 
 use ::transparent::{
     address::{Script, TransparentAddress},
     bundle as transparent,
-    sighash::{SighashType, TransparentAuthorizingContext},
+    bundle::pq::verification::BonsaiSignatureChecker,
+    sighash::{SighashType, TransparentAuthorizingContext, TransparentSigningContext},
 };
 use orchard::note_encryption::OrchardDomain;
 use zcash_address::{
@@ -21,10 +25,10 @@ use zcash_note_encryption::try_output_recovery_with_ovk;
 use zcash_primitives::transaction::{
     Authorization, Transaction, TransactionData, TxId, TxVersion,
     components::sapling as sapling_serialization,
-    sighash::{PrecomputedSighashData, SignableInput},
+    sighash::{PrecomputedSighashData, SignableInput, V7SighashData, V7SignatureContext},
 };
 use zcash_protocol::{
-    consensus::BlockHeight,
+    consensus::{BlockHeight, BranchId},
     memo::{Memo, MemoBytes},
     value::Zatoshis,
 };
@@ -126,6 +130,7 @@ pub(crate) fn inspect(
     tx: Transaction,
     context: Option<Context>,
     mined_height: Option<(&'static str, BlockHeight)>,
+    previous_transactions: &[PathBuf],
 ) {
     eprintln!("Zcash transaction");
     eprintln!(" - ID: {}", tx.txid());
@@ -166,7 +171,7 @@ pub(crate) fn inspect(
     let is_v7 = tx.version() == TxVersion::V7;
     let missing_transparent_coins = !is_v7 && transparent_coins.is_none();
     if is_v7 {
-        eprintln!("  🔎 Raw transaction signature checks currently support pre-v7 transactions.");
+        eprintln!("  🔎 V7 legacy and shielded signature checks are not supported.");
     }
     let sighash_data = transparent_coins.as_ref().and_then(|coins| {
         if is_v7 {
@@ -235,6 +240,11 @@ pub(crate) fn inspect(
                     TxId::from_bytes(*input.prevout().hash()),
                     input.prevout().n()
                 );
+            }
+            if !bundle.pq_inputs().is_empty()
+                && let Err(error) = verify_pq_spends(&tx, bundle, previous_transactions)
+            {
+                eprintln!("  🔎 PQ spends not verified: {error:#}");
             }
             eprintln!(
                 " - {} post-quantum transparent output(s)",
@@ -606,4 +616,79 @@ pub(crate) fn inspect(
             eprintln!("⚠️  Orchard proof is invalid: {e:?}");
         }
     }
+}
+
+fn verify_pq_spends(
+    tx: &Transaction,
+    bundle: &transparent::Bundle<transparent::Authorized, Zatoshis>,
+    previous_transactions: &[PathBuf],
+) -> anyhow::Result<()> {
+    let mut previous = HashMap::new();
+    for path in previous_transactions {
+        let bytes = fs::read(path).with_context(|| format!("Reading {}", path.display()))?;
+        // Older transactions do not encode their branch ID, but their txid is
+        // independent of the branch used to decode them.
+        let transaction = super::complete(&bytes, |r| Transaction::read(r, BranchId::Nu5))
+            .with_context(|| format!("Invalid binary transaction in {}", path.display()))?;
+        previous.insert(transaction.txid(), transaction);
+    }
+    let prev_bundle = |outpoint: &transparent::OutPoint| {
+        let txid = TxId::from_bytes(*outpoint.hash());
+        previous
+            .get(&txid)
+            .with_context(|| {
+                format!(
+                    "missing previous transaction {txid}; supply it with --previous-transaction"
+                )
+            })?
+            .transparent_bundle()
+            .with_context(|| format!("previous transaction {txid} has no transparent outputs"))
+    };
+    let legacy = bundle
+        .vin()
+        .iter()
+        .map(|input| {
+            let outpoint = input.prevout();
+            let coin = prev_bundle(outpoint)?
+                .vout()
+                .get(outpoint.n() as usize)
+                .with_context(|| format!("{outpoint:?} is not a legacy transparent output"))?;
+            Ok((outpoint.clone(), coin.clone()))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let pq = bundle
+        .pq_inputs()
+        .iter()
+        .map(|input| {
+            let outpoint = input.prevout();
+            let previous = prev_bundle(outpoint)?;
+            let coin = (outpoint.n() as usize)
+                .checked_sub(previous.vout().len())
+                .and_then(|index| previous.pq_outputs().get(index))
+                .with_context(|| format!("{outpoint:?} is not a PQ transparent output"))?;
+            Ok((outpoint.clone(), coin.clone()))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let signing_context = TransparentSigningContext::new(legacy, pq);
+    let sighashes = V7SighashData::from_transaction(tx, &(), &signing_context)
+        .context("could not compute the V7 signature data")?;
+    for (index, (input, (_, coin))) in bundle
+        .pq_inputs()
+        .iter()
+        .zip(signing_context.spent_pq_outputs())
+        .enumerate()
+    {
+        match sighashes.signature_hash(&V7SignatureContext::Pq { index }) {
+            Ok(digest) => {
+                let checker =
+                    BonsaiSignatureChecker::new(*digest.as_ref(), tx.lock_time(), input.sequence());
+                match coin.verify_spend(input.script_sig(), &checker) {
+                    Ok(()) => eprintln!("    - PQ spend {index} verified"),
+                    Err(error) => eprintln!("    ⚠️  PQ spend {index} is invalid: {error}"),
+                }
+            }
+            Err(error) => eprintln!("    ⚠️  Could not compute PQ spend {index} sighash: {error}"),
+        }
+    }
+    Ok(())
 }

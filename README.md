@@ -116,6 +116,14 @@ The same seed, network, account, ZIP 333 key index and key mode derive the same 
 
 Select Bonsai outputs by outpoint. Automatic discovery, balance reporting, and ordinary note selection depend on upstream Bonsai wallet support. This workflow requires an NU8 server for `broadcast`, and the key derivation is available only on Testnet and regtest.
 
+#### Inspect a V7 transaction and verify its PQ spends
+
+```sh
+zcash-devtool inspect "$spend_hex" --previous-transaction bonsai-fund.bin
+```
+
+`inspect` displays the PQ outpoints and outputs. PQ spend verification uses the binary transactions that created every transparent input, including legacy inputs in a mixed transaction. Pass each previous transaction with `--previous-transaction` in any order; `inspect` matches files by transaction ID and output index. It reports verified or invalid spends, or identifies missing data. `--lookup` does not yet fetch previous transactions (see zcash/zcash-devtool#244).
+
 #### Run the NU8 regtest round trip
 
 Use Zebra [v8.0.0-rc.0](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0-rc.0) and the [NU8 lightwalletd build at `8e77e25`](https://github.com/zcashlabs/lightwalletd/commit/8e77e2518aa668c4c0e65ca37405a267ea8bef69). The test starts both services on loopback with a fresh chain and wallet, mines a legacy P2PKH output, and builds, broadcasts, and mines both Bonsai transactions. It checks the exact outpoint spent, the fees, and the payment back to the wallet's transparent receiver.

@@ -1,5 +1,6 @@
 use std::io;
 use std::io::Cursor;
+use std::path::PathBuf;
 use std::process;
 
 use bech32::Bech32;
@@ -51,6 +52,10 @@ pub(crate) struct Command {
     #[arg(short, long)]
     lookup: bool,
 
+    /// Supply a binary previous transaction for offline V7 PQ spend verification. Repeat as needed.
+    #[arg(long, value_name = "FILE")]
+    previous_transaction: Vec<PathBuf>,
+
     /// String or hex-encoded bytes to inspect
     data: String,
 
@@ -68,7 +73,7 @@ impl Command {
         } else if let Ok(request) = TransactionRequest::from_uri(&opts.data) {
             inspect_zip321(request);
         } else if let Ok(bytes) = hex::decode(&opts.data) {
-            inspect_bytes(bytes, opts.context, opts.lookup).await;
+            inspect_bytes(bytes, opts.context, opts.lookup, &opts.previous_transaction).await;
         } else if let Ok(addr) = ZcashAddress::try_from_encoded(&opts.data) {
             address::inspect(addr);
         } else if let Some(addr) = foreign_address::detect(&opts.data) {
@@ -137,7 +142,12 @@ where
     res.ok().filter(|_| cursor.position() >= bytes.len() as u64)
 }
 
-async fn inspect_bytes(bytes: Vec<u8>, context: Option<Context>, lookup: bool) {
+async fn inspect_bytes(
+    bytes: Vec<u8>,
+    context: Option<Context>,
+    lookup: bool,
+    previous_transactions: &[PathBuf],
+) {
     if let Some(block) = complete(&bytes, |r| block::Block::read(r)) {
         block::inspect(&block, context);
     } else if let Some(header) = complete(&bytes, |r| BlockHeader::read(r)) {
@@ -145,7 +155,7 @@ async fn inspect_bytes(bytes: Vec<u8>, context: Option<Context>, lookup: bool) {
     } else if let Some(tx) = complete(&bytes, |r| Transaction::read(r, BranchId::Nu5)) {
         // TODO: Take the branch ID used above from the context if present.
         // https://github.com/zcash/zcash/issues/6831
-        transaction::inspect(tx, context, None);
+        transaction::inspect(tx, context, None, previous_transactions);
     } else if let Ok(script) =
         zcash_script::script::FromChain::parse(&zcash_script::script::Code(bytes.clone()))
     {
@@ -153,7 +163,15 @@ async fn inspect_bytes(bytes: Vec<u8>, context: Option<Context>, lookup: bool) {
     } else {
         // It's not a known variable-length format. check fixed-length data formats.
         match bytes.len() {
-            32 => inspect_possible_hash(bytes.try_into().unwrap(), context, lookup).await,
+            32 => {
+                inspect_possible_hash(
+                    bytes.try_into().unwrap(),
+                    context,
+                    lookup,
+                    previous_transactions,
+                )
+                .await
+            }
             64 => {
                 // Could be a signature
                 eprintln!("This is most likely a signature.");
@@ -230,7 +248,12 @@ fn render_memo(memo_bytes: &MemoBytes) -> String {
     }
 }
 
-async fn inspect_possible_hash(bytes: [u8; 32], context: Option<Context>, lookup: bool) {
+async fn inspect_possible_hash(
+    bytes: [u8; 32],
+    context: Option<Context>,
+    lookup: bool,
+    previous_transactions: &[PathBuf],
+) {
     let mut maybe_mainnet_block_hash = bytes.iter().take(4).all(|c| c == &0);
 
     if lookup {
@@ -251,7 +274,12 @@ async fn inspect_possible_hash(bytes: [u8; 32], context: Option<Context>, lookup
                     }
 
                     if let Some((tx, mined_height)) = mainnet.lookup_txid(candidate).await {
-                        transaction::inspect(tx, context, mined_height.map(|h| ("mainnet", h)));
+                        transaction::inspect(
+                            tx,
+                            context,
+                            mined_height.map(|h| ("mainnet", h)),
+                            previous_transactions,
+                        );
                         return true;
                     }
                 }
@@ -266,7 +294,12 @@ async fn inspect_possible_hash(bytes: [u8; 32], context: Option<Context>, lookup
                     }
 
                     if let Some((tx, mined_height)) = testnet.lookup_txid(candidate).await {
-                        transaction::inspect(tx, context, mined_height.map(|h| ("testnet", h)));
+                        transaction::inspect(
+                            tx,
+                            context,
+                            mined_height.map(|h| ("testnet", h)),
+                            previous_transactions,
+                        );
                         return true;
                     }
                 }
