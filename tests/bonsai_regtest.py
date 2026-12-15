@@ -215,7 +215,8 @@ ephemeral = true
     assert (spent["txid"], spent["vout"]) == (fund["txid"], coin["n"])
     returned, = spend["vout"]
     assert address in returned["scriptPubKey"]["addresses"]
-    assert coin["valueZat"] - returned["valueZat"] == 53_000
+    # ZIP 317 Revision 3: a single-key Bonsai input counts as 10 logical actions.
+    assert coin["valueZat"] - returned["valueZat"] == 10_000
     print(f"Returned {returned['valueZat']} zatoshis to the original wallet receiver.")
 
 

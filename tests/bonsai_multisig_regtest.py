@@ -258,6 +258,8 @@ ephemeral = true
     returned, = spend["vout"]
     assert address in returned["scriptPubKey"]["addresses"]
     fee = coin["valueZat"] - returned["valueZat"]
+    # ZIP 317 Revision 3: a 2-of-3 threshold input counts as 20 logical actions.
+    assert fee == 20_000, fee
     print(
         f"Two of three cosigners spent {coin['valueZat']} zatoshis from the threshold "
         f"wallet. Fee: {fee} zatoshis. Input script: {len(spent['scriptSig']['hex']) // 2} bytes."
