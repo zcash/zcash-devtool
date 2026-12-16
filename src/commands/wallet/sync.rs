@@ -42,7 +42,6 @@ use {
     },
     zcash_client_backend::wallet::WalletTransparentOutput,
     zcash_client_sqlite::AccountUuid,
-    zcash_keys::encoding::AddressCodec,
     zcash_protocol::value::Zatoshis,
     zcash_script::script,
 };
@@ -814,18 +813,29 @@ async fn refresh_utxos<P: Parameters>(
     account_id: AccountUuid,
     start_height: BlockHeight,
 ) -> Result<(), anyhow::Error> {
-    let addresses = db_data
-        .get_transparent_receivers(account_id, true, true)?
-        .into_keys()
-        .filter_map(|receiver| receiver.legacy().map(|addr| addr.encode(params)))
-        .collect::<Vec<_>>();
+    // The server finds the coins of each receiver by the address that the wallet looks up for
+    // it: a transparent address for a legacy receiver, and the post-quantum-only Unified
+    // Address for a post-quantum receiver.
+    let receivers: std::collections::HashMap<String, zcash_keys::address::TransparentReceiver> =
+        db_data
+            .get_transparent_receivers(account_id, true, true)?
+            .into_keys()
+            .map(|receiver| {
+                (
+                    zcash_keys::address::Address::from(receiver)
+                        .to_zcash_address(params)
+                        .encode(),
+                    receiver,
+                )
+            })
+            .collect();
 
-    if addresses.is_empty() {
+    if receivers.is_empty() {
         return Ok(());
     }
 
     let request = service::GetAddressUtxosArg {
-        addresses,
+        addresses: receivers.keys().cloned().collect(),
         start_height: start_height.into(),
         max_entries: 0,
     };
@@ -838,23 +848,37 @@ async fn refresh_utxos<P: Parameters>(
             .await?
             .into_inner()
             .map_err(anyhow::Error::from)
-            .and_then(|reply| async move {
-                WalletTransparentOutput::from_parts(
-                    OutPoint::new(reply.txid[..].try_into()?, reply.index.try_into()?),
-                    TxOut::new(
-                        Zatoshis::from_nonnegative_i64(reply.value_zat)?,
-                        Script(script::Code(reply.script)),
-                    ),
-                    Some(BlockHeight::from(u32::try_from(reply.height)?)),
-                    // A UTXO fetched from lightwalletd carries no wallet-account
-                    // context; the wallet associates it on store.
-                    None,
-                    None,
-                    None,
-                )
-                .ok_or(anyhow!(
-                    "Received UTXO that doesn't correspond to a valid P2PKH or P2SH address"
-                ))
+            .and_then(|reply| {
+                let receivers = &receivers;
+                async move {
+                    let outpoint =
+                        OutPoint::new(reply.txid[..].try_into()?, reply.index.try_into()?);
+                    let value = Zatoshis::from_nonnegative_i64(reply.value_zat)?;
+                    let height = Some(BlockHeight::from(u32::try_from(reply.height)?));
+                    // A UTXO fetched from lightwalletd carries no wallet-account context; the
+                    // wallet associates it on store.
+                    match receivers.get(&reply.address).and_then(|r| r.pq_p2sh()) {
+                        Some(pq) => Ok(WalletTransparentOutput::from_pq_coin(
+                            outpoint,
+                            zcash_keys::keys::transparent::pq::receiver_output(pq, value),
+                            height,
+                            None,
+                            None,
+                            None,
+                        )),
+                        None => WalletTransparentOutput::from_parts(
+                            outpoint,
+                            TxOut::new(value, Script(script::Code(reply.script))),
+                            height,
+                            None,
+                            None,
+                            None,
+                        )
+                        .ok_or(anyhow!(
+                            "Received UTXO that doesn't correspond to a valid P2PKH or P2SH address"
+                        )),
+                    }
+                }
             })
             .try_for_each(|output| {
                 let res = db_data.put_received_transparent_utxo(&output).map(|_| ());

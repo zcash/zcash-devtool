@@ -5,7 +5,7 @@ use clap::Args;
 use futures_util::StreamExt;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use tonic::{Code, transport::Channel};
-use tracing::{info, warn};
+use tracing::info;
 use zcash_client_backend::{
     data_api::{
         TransactionDataRequest, TransactionStatus, WalletRead, WalletWrite,
@@ -16,7 +16,6 @@ use zcash_client_backend::{
     },
 };
 use zcash_client_sqlite::{WalletDb, util::SystemClock};
-use zcash_keys::encoding::AddressCodec;
 use zcash_primitives::transaction::{Transaction, TxId};
 use zcash_protocol::consensus::{BlockHeight, BranchId, Parameters};
 
@@ -137,25 +136,11 @@ impl Command {
                             }
                         }
                     }
-                    TransactionDataRequest::TransactionsInvolvingAddress(tia) => 'request: {
-                        // lightwalletd finds the transactions of a P2PKH or P2SH address by
-                        // its transparent address, and those of a post-quantum receiver by
-                        // the post-quantum-only Unified Address of the receiver.
-                        let address = match (tia.address().legacy(), tia.address().pq_p2sh()) {
-                            (Some(address), _) => address.encode(&params),
-                            (None, Some(pq)) => {
-                                zcash_keys::address::UnifiedAddress::from_pq_p2sh_receiver(
-                                    None, *pq, None, None,
-                                )
-                                .encode(&params)
-                            }
-                            (None, None) => {
-                                warn!(
-                                    "Skipping a request for the transactions of a transparent receiver of an unknown kind"
-                                );
-                                break 'request;
-                            }
-                        };
+                    TransactionDataRequest::TransactionsInvolvingAddress(tia) => {
+                        // The backend names the address to look up: a transparent address for
+                        // a legacy receiver, or the post-quantum-only Unified Address of a
+                        // post-quantum receiver.
+                        let address = tia.lookup_address(&params).encode();
                         let request = service::TransparentAddressBlockFilter {
                             address: address.clone(),
                             range: Some(BlockRange {
