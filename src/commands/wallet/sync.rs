@@ -67,6 +67,11 @@ pub(crate) struct Command {
     #[command(flatten)]
     connection: ConnectionArgs,
 
+    /// After each scan pass, service the wallet's transaction data requests, as
+    /// `wallet enhance` does
+    #[arg(long)]
+    enhance: bool,
+
     #[cfg(feature = "tui")]
     #[arg(long)]
     pub(crate) defrag: bool,
@@ -118,6 +123,7 @@ impl Command {
             fsblockdb_root: &Path,
             db_cache: &mut FsBlockDb,
             db_data: &mut WalletDb<rusqlite::Connection, P, SystemClock, UnwrapErr<SysRng>>,
+            enhance: bool,
             #[cfg(feature = "tui")] tui_handle: Option<&defrag::AppHandle>,
         ) -> Result<bool, anyhow::Error> {
             // 3) Download chain tip metadata from lightwalletd
@@ -354,7 +360,22 @@ impl Command {
             for deletion in block_deletions {
                 deletion.await?;
             }
-            Ok(false)
+
+            if enhance {
+                info!("Servicing transaction data requests");
+                super::enhance::run_enhance(client, params, db_data).await?;
+            }
+
+            // Scanning can add ranges, such as `FoundNote` ranges, that this pass did not
+            // reach; another pass scans them.
+            let has_remaining = db_data
+                .suggest_scan_ranges()?
+                .iter()
+                .any(|range| !range.is_empty());
+            if has_remaining {
+                info!("Scan ranges remain after the pass; starting another pass");
+            }
+            Ok(has_remaining && !shutdown.requested())
         }
 
         while running(
@@ -364,6 +385,7 @@ impl Command {
             fsblockdb_root,
             &mut db_cache,
             &mut db_data,
+            self.enhance,
             #[cfg(feature = "tui")]
             tui_handle.as_ref(),
         )
