@@ -6,12 +6,11 @@ use uuid::Uuid;
 
 use zip321::TransactionRequest;
 
-use zcash_client_backend::data_api::wallet::input_selection::SpendPolicy;
 use zcash_primitives::transaction::TxVersion;
 
 use crate::{
     commands::wallet::{
-        propose::SpendPolicyArgs,
+        propose::{FundingPolicy, SpendPolicyArgs},
         send::{PaymentContext, pay},
     },
     remote::ConnectionArgs,
@@ -84,8 +83,8 @@ impl PaymentContext for Command {
         None
     }
 
-    fn spend_policy(&self) -> anyhow::Result<SpendPolicy> {
-        self.spend_policy.spend_policy()
+    fn funding_policy(&self) -> anyhow::Result<FundingPolicy> {
+        self.spend_policy.funding_policy()
     }
 }
 

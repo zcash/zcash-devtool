@@ -16,7 +16,10 @@ use zcash_client_backend::{
             propose_transfer,
         },
     },
-    fees::{DustOutputPolicy, SplitPolicy, StandardFeeRule, standard::MultiOutputChangeStrategy},
+    fees::{
+        DustOutputPolicy, SplitPolicy, StandardFeeRule, TransparentChangePolicy,
+        standard::MultiOutputChangeStrategy,
+    },
     proposal::{MaxTransactionSize, Proposal},
 };
 use zcash_client_sqlite::{
@@ -104,6 +107,42 @@ impl From<NoteSelectionArg> for NoteSelection {
     }
 }
 
+/// Where a payment returns change that would otherwise go to a shielded pool.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum TransparentChange {
+    /// Return change to a shielded pool.
+    #[default]
+    Shield,
+    /// Return change to the transparent pool when the transaction has only transparent
+    /// inputs and outputs.
+    Allowed,
+    /// Return change to the transparent pool when the transaction has no shielded inputs,
+    /// even if it has shielded outputs.
+    FromTransparentInputs,
+}
+
+impl From<TransparentChange> for TransparentChangePolicy {
+    fn from(change: TransparentChange) -> Self {
+        match change {
+            TransparentChange::Shield => TransparentChangePolicy::ShieldChange,
+            TransparentChange::Allowed => TransparentChangePolicy::TransparentChangeAllowed,
+            TransparentChange::FromTransparentInputs => {
+                TransparentChangePolicy::TransparentChangeFromTransparentInputs
+            }
+        }
+    }
+}
+
+/// The notes and coins that may fund a payment, and where its change goes.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FundingPolicy {
+    /// The pools, notes and transparent coins that may fund the payment.
+    pub(crate) spend: SpendPolicy,
+    /// Whether change may stay transparent. With transparent change from a transaction that
+    /// spends a post-quantum coin, the change goes to the post-quantum receiver at key index 0.
+    pub(crate) transparent_change: TransparentChangePolicy,
+}
+
 /// The options that choose which notes fund a payment.
 #[derive(Debug, Clone, Args)]
 pub(crate) struct SpendPolicyArgs {
@@ -120,19 +159,24 @@ pub(crate) struct SpendPolicyArgs {
     /// pools. Without the option, the payment spends no transparent coin.
     #[arg(long, value_enum)]
     spend_transparent: Option<SpendTransparent>,
+
+    /// Where the payment returns change that would otherwise go to a shielded pool.
+    #[arg(long, value_enum, default_value_t = TransparentChange::Shield)]
+    transparent_change: TransparentChange,
 }
 
 impl SpendPolicyArgs {
-    /// Returns the spend policy of these options.
+    /// Returns the funding policy of these options.
     ///
     /// - Preconditions: None.
     /// - Inputs: None.
-    /// - Outputs: a policy that permits the pools of `--from-pool` (none for `none`), or
+    /// - Outputs: a spend policy that permits the pools of `--from-pool` (none for `none`), or
     ///   every shielded pool without the option; the note selection of `--note-selection`;
-    ///   and the transparent coins of `--spend-transparent`, or none without the option.
-    ///   An error if `--from-pool none` is combined with a pool.
+    ///   and the transparent coins of `--spend-transparent`, or none without the option. The
+    ///   transparent change policy of `--transparent-change`. An error if `--from-pool none`
+    ///   is combined with a pool.
     /// - Side effects: None.
-    pub(crate) fn spend_policy(&self) -> anyhow::Result<SpendPolicy> {
+    pub(crate) fn funding_policy(&self) -> anyhow::Result<FundingPolicy> {
         let pools: Vec<ShieldedPool> = self
             .from_pools
             .iter()
@@ -153,7 +197,7 @@ impl SpendPolicyArgs {
             (false, false) => SpendPolicy::shielded_pools(pools),
         }
         .with_note_selection(self.note_selection.into());
-        Ok(match self.spend_transparent {
+        let spend = match self.spend_transparent {
             None => policy,
             Some(SpendTransparent::Legacy) => {
                 policy.with_transparent(TransparentSpendPolicy::any_account_addr())
@@ -164,6 +208,10 @@ impl SpendPolicyArgs {
             Some(SpendTransparent::Any) => {
                 policy.with_transparent(TransparentSpendPolicy::any_account_receiver())
             }
+        };
+        Ok(FundingPolicy {
+            spend,
+            transparent_change: self.transparent_change.into(),
         })
     }
 }
@@ -188,7 +236,7 @@ impl Command {
             request,
             split_policy(self.target_note_count, self.min_split_output_value)?,
             ConfirmationsPolicy::default(),
-            &self.spend_policy.spend_policy()?,
+            &self.spend_policy.funding_policy()?,
             None,
         )?;
 
@@ -224,7 +272,7 @@ pub(super) fn propose_payment(
     request: TransactionRequest,
     split_policy: SplitPolicy,
     confirmations_policy: ConfirmationsPolicy,
-    spend_policy: &SpendPolicy,
+    funding: &FundingPolicy,
     tx_version: Option<TxVersion>,
 ) -> anyhow::Result<Proposal<StandardFeeRule, ReceivedNoteId>> {
     let change_strategy = MultiOutputChangeStrategy::new(
@@ -233,7 +281,8 @@ pub(super) fn propose_payment(
         ShieldedPool::Orchard,
         DustOutputPolicy::default(),
         split_policy,
-    );
+    )
+    .with_transparent_change_policy(funding.transparent_change);
     let input_selector = GreedyInputSelector::new();
 
     let params = db_data.params().clone();
@@ -245,7 +294,7 @@ pub(super) fn propose_payment(
         &change_strategy,
         request,
         confirmations_policy,
-        spend_policy,
+        &funding.spend,
         MaxTransactionSize::ZIP_273_DEFAULT,
         None,
         tx_version,
@@ -310,7 +359,7 @@ mod tests {
                 request.clone(),
                 split_policy(4, 10_000_000).unwrap(),
                 ConfirmationsPolicy::default(),
-                &SpendPolicy::default(),
+                &FundingPolicy::default(),
                 version,
             )
         };

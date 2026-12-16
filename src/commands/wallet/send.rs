@@ -12,10 +12,7 @@ use zcash_address::ZcashAddress;
 use zcash_client_backend::{
     data_api::{
         Account, WalletRead,
-        wallet::{
-            ConfirmationsPolicy, SpendingKeys, create_proposed_transactions,
-            input_selection::SpendPolicy,
-        },
+        wallet::{ConfirmationsPolicy, SpendingKeys, create_proposed_transactions},
     },
     proto::service,
     wallet::OvkPolicy,
@@ -33,7 +30,7 @@ use zip321::{Payment, TransactionRequest};
 use crate::{
     commands::{
         select_account,
-        wallet::propose::{SpendPolicyArgs, propose_payment, split_policy},
+        wallet::propose::{FundingPolicy, SpendPolicyArgs, propose_payment, split_policy},
     },
     config::WalletConfig,
     data::get_db_paths,
@@ -107,10 +104,10 @@ pub(crate) trait PaymentContext {
     fn confirmations_policy(&self) -> ConfirmationsPolicy {
         ConfirmationsPolicy::default()
     }
-    /// The pools and the note selection that the payment may draw on. By default, every
-    /// shielded pool, accumulating the oldest notes.
-    fn spend_policy(&self) -> anyhow::Result<SpendPolicy> {
-        Ok(SpendPolicy::default())
+    /// The notes and coins that may fund the payment, and where its change goes. By default,
+    /// every shielded pool, accumulating the oldest notes, with shielded change.
+    fn funding_policy(&self) -> anyhow::Result<FundingPolicy> {
+        Ok(FundingPolicy::default())
     }
 }
 
@@ -152,8 +149,8 @@ impl PaymentContext for Command {
         )
     }
 
-    fn spend_policy(&self) -> anyhow::Result<SpendPolicy> {
-        self.spend_policy.spend_policy()
+    fn funding_policy(&self) -> anyhow::Result<FundingPolicy> {
+        self.spend_policy.funding_policy()
     }
 }
 
@@ -238,7 +235,7 @@ pub(crate) async fn pay<C: PaymentContext>(
             context.min_split_output_value(),
         )?,
         context.confirmations_policy(),
-        &context.spend_policy()?,
+        &context.funding_policy()?,
         context.tx_version(),
     )?;
 
