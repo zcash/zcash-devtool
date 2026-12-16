@@ -91,6 +91,7 @@ impl Command {
                 "orchard_spendable": balance.orchard_balance().spendable_value().into_u64(),
                 "ironwood_spendable": balance.ironwood_balance().spendable_value().into_u64(),
                 "transparent_spendable": balance.unshielded_balance().spendable_value().into_u64(),
+                "pq_spendable": balance.pq_balance().spendable_value().into_u64(),
                 "chain_tip_height": u32::from(wallet_summary.chain_tip_height()),
             });
             println!("{}", serde_json::to_string(&json)?);
@@ -141,6 +142,10 @@ impl Command {
             println!(
                 "  Unshielded Spendable: {}",
                 printer.format(balance.unshielded_balance().spendable_value(), net),
+            );
+            println!(
+                "Post-quantum Spendable: {}",
+                printer.format(balance.pq_balance().spendable_value(), net),
             );
         } else {
             println!("Insufficient information to build a wallet summary.");
