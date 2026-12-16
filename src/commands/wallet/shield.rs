@@ -133,13 +133,12 @@ impl Command {
         let confirmations_policy = ConfirmationsPolicy::MIN;
         let transparent_balances =
             db_data.get_transparent_balances(account.id(), target_height, confirmations_policy)?;
-        // This command shields P2PKH and P2SH coins only.
+        // Every receiver with a balance, post-quantum ones included; with `--address`,
+        // only the named legacy addresses.
         let from_receivers = transparent_balances
             .into_keys()
             .filter(|receiver| {
-                receiver
-                    .legacy()
-                    .is_some_and(|a| addresses.is_empty() || addresses.contains(a))
+                addresses.is_empty() || receiver.legacy().is_some_and(|a| addresses.contains(a))
             })
             .collect::<Vec<_>>();
 
@@ -158,6 +157,14 @@ impl Command {
         )
         .map_err(error::Error::Shield)?;
 
+        // The signer for post-quantum inputs needs every recorded post-quantum key.
+        let spending_keys = crate::commands::wallet::send::with_pq_signer(
+            SpendingKeys::from_unified_spending_key(usk),
+            &db_data,
+            account.id(),
+            &seed,
+        )?;
+
         let txids = create_proposed_transactions(
             &mut db_data,
             &params,
@@ -165,7 +172,7 @@ impl Command {
             &mut UnwrapErr(SysRng),
             &prover,
             &prover,
-            &SpendingKeys::from_unified_spending_key(usk),
+            &spending_keys,
             OvkPolicy::Sender,
             &proposal,
             // Use the builder-derived expiry (no override).

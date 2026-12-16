@@ -316,7 +316,7 @@ pub(crate) async fn pay<C: PaymentContext>(
 ///   `WalletRead::get_pq_spending_key_origins` returns registered with its origin. An error if
 ///   `seed` is not a ZIP 32 seed, or if the wallet cannot return the origins.
 /// - Side effects: None.
-fn with_pq_signer<W: WalletRead>(
+pub(crate) fn with_pq_signer<W: WalletRead>(
     keys: SpendingKeys,
     wallet: &W,
     account: W::AccountId,
