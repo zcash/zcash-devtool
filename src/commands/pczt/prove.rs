@@ -65,9 +65,13 @@ impl Command {
             }
 
             impl PgkSource {
+                /// Returns the proof generation key for a spent note: the one of the
+                /// external scope, or of the internal scope if only that key's viewing key
+                /// owns `recipient`, the payment address of the note.
                 fn proof_generation_key(
                     &self,
                     derivation: Option<([u8; 32], Vec<zip32::ChildIndex>)>,
+                    recipient: Option<sapling::PaymentAddress>,
                 ) -> anyhow::Result<ProofGenerationKey> {
                     match self {
                         PgkSource::Provided(proof_generation_key) => {
@@ -99,11 +103,34 @@ impl Command {
                                         account_index,
                                     )?;
 
-                                    Ok(usk
+                                    let extsk = usk
                                         .sapling()
-                                        .ok_or(Error::MissingSpendingKey(PoolType::SAPLING))?
+                                        .ok_or(Error::MissingSpendingKey(PoolType::SAPLING))?;
+                                    let external = extsk.expsk().proof_generation_key();
+                                    let owns = |pgk: &ProofGenerationKey| {
+                                        recipient.is_none_or(|recipient| {
+                                            pgk.to_viewing_key()
+                                                .to_payment_address(*recipient.diversifier())
+                                                == Some(recipient)
+                                        })
+                                    };
+                                    if owns(&external) {
+                                        return Ok(external);
+                                    }
+                                    let internal = extsk
+                                        .derive_internal()
+                                        .ok_or(anyhow!(
+                                            "Cannot derive the internal Sapling spending key"
+                                        ))?
                                         .expsk()
-                                        .proof_generation_key())
+                                        .proof_generation_key();
+                                    if owns(&internal) {
+                                        Ok(internal)
+                                    } else {
+                                        Err(anyhow!(
+                                            "Neither the external nor the internal Sapling key of the account owns the spent note"
+                                        ))
+                                    }
                                 } else {
                                     Err(anyhow!(
                                         "Invalid ZIP 32 derivation path for PCZT Sapling spend"
@@ -175,15 +202,18 @@ impl Command {
                                     .zip32_derivation()
                                     .as_ref()
                                     .map(|d| (*d.seed_fingerprint(), d.derivation_path().clone())),
+                                *spend.recipient(),
                             )
                         })
                         .collect::<Vec<_>>();
 
                     // Assume all non-dummy spent notes are from the same account.
-                    for (index, derivation) in non_dummy_spends {
+                    for (index, derivation, recipient) in non_dummy_spends {
                         updater.update_spend_with(index, |mut spend_updater| {
                             spend_updater.set_proof_generation_key(
-                                pkg_source.proof_generation_key(derivation).unwrap(),
+                                pkg_source
+                                    .proof_generation_key(derivation, recipient)
+                                    .unwrap(),
                             )
                         })?;
                     }

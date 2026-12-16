@@ -182,15 +182,24 @@ impl Command {
                             })?;
                     }
                     KeyRef::Sapling { index } => {
+                        // A Sapling note received at the internal (change) scope needs the
+                        // spend authorizing key of the internal key, and the ZIP 32 derivation
+                        // in the PCZT does not name the scope. The signer refuses a key that
+                        // does not match the note, so try the external key, then the internal
+                        // key.
+                        let extsk = usk
+                            .sapling()
+                            .ok_or(Error::MissingSpendingKey(PoolType::SAPLING))?;
+                        let external = extsk.expsk().ask().clone();
+                        let internal = extsk
+                            .derive_internal()
+                            .ok_or(anyhow!("Cannot derive the internal Sapling spending key"))?
+                            .expsk()
+                            .ask()
+                            .clone();
                         signer
-                            .sign_sapling(
-                                UnwrapErr(SysRng),
-                                index,
-                                usk.sapling()
-                                    .ok_or(Error::MissingSpendingKey(PoolType::SAPLING))?
-                                    .expsk()
-                                    .ask(),
-                            )
+                            .sign_sapling(UnwrapErr(SysRng), index, &external)
+                            .or_else(|_| signer.sign_sapling(UnwrapErr(SysRng), index, &internal))
                             .map_err(|e| {
                                 anyhow!("Failed to sign Sapling spend {index}: {:?}", e)
                             })?;
