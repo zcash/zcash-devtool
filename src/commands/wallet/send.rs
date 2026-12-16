@@ -249,6 +249,12 @@ pub(crate) async fn pay<C: PaymentContext>(
     };
 
     if confirmed {
+        let spending_keys = with_pq_signer(
+            SpendingKeys::from_unified_spending_key(usk),
+            &db_data,
+            account.id(),
+            &seed,
+        )?;
         let txids = create_proposed_transactions(
             &mut db_data,
             &params,
@@ -256,12 +262,7 @@ pub(crate) async fn pay<C: PaymentContext>(
             &mut UnwrapErr(SysRng),
             &prover,
             &prover,
-            &with_pq_signer(
-                SpendingKeys::from_unified_spending_key(usk),
-                &params,
-                &seed,
-                derivation.account_index(),
-            )?,
+            &spending_keys,
             OvkPolicy::Sender,
             &proposal,
             // Use the builder-derived expiry (no override).
@@ -305,39 +306,35 @@ pub(crate) async fn pay<C: PaymentContext>(
     Ok(())
 }
 
-/// Adds to `keys` a post-quantum signer for the post-quantum receiver at key index 0 of the
-/// account, so that a payment can spend post-quantum coins of that receiver.
+/// Adds to `keys` a post-quantum signer for every post-quantum key that the wallet records for
+/// the account, so that a payment can spend the account's post-quantum coins.
 ///
 /// - Preconditions: None.
-/// - Inputs: `keys` are the spending keys of the account. `params` names the network.
-///   `seed` and `account_index` locate the account's ZIP 333 keys.
-/// - Outputs: `keys` with a signer that holds the seed and has the key at key index 0
-///   registered, in the regular key mode. An error if `seed` is not a ZIP 32 seed, or if the
-///   key cannot be derived.
+/// - Inputs: `keys` are the spending keys of the account. `wallet` is the wallet database.
+///   `account` is the account. `seed` is the wallet seed.
+/// - Outputs: `keys` with a signer that holds the seed and has each key that
+///   `WalletRead::get_pq_spending_key_origins` returns registered with its origin. An error if
+///   `seed` is not a ZIP 32 seed, or if the wallet cannot return the origins.
 /// - Side effects: None.
-fn with_pq_signer(
+fn with_pq_signer<W: WalletRead>(
     keys: SpendingKeys,
-    params: &impl zcash_protocol::consensus::Parameters,
+    wallet: &W,
+    account: W::AccountId,
     seed: &secrecy::SecretVec<u8>,
-    account_index: zip32::AccountId,
-) -> anyhow::Result<SpendingKeys> {
+) -> anyhow::Result<SpendingKeys>
+where
+    W::Error: std::fmt::Debug,
+{
     use secrecy::ExposeSecret as _;
-    use transparent::bundle::pq::{Scheme, bonsai::KeyMode};
-    use zcash_keys::keys::transparent::pq::{PqKeyIndex, PqKeyOrigin, SeedPqSigner};
+    use zcash_keys::keys::transparent::pq::SeedPqSigner;
 
     let mut signer = SeedPqSigner::new(secrecy::SecretVec::new(seed.expose_secret().clone()))
         .map_err(|e| anyhow!("Invalid seed for post-quantum keys: {e:?}"))?;
-    let origin = PqKeyOrigin::zip333(
-        params.network_type(),
-        account_index,
-        zip32::Scope::External,
-        PqKeyIndex::ZERO,
-        Scheme::BONSAI,
-        KeyMode::default(),
-    );
-    let public_key = signer
-        .public_key(&origin)
-        .map_err(|e| anyhow!("Cannot derive the post-quantum key at key index 0: {e:?}"))?;
-    signer.register(origin, public_key);
+    for (public_key, origin) in wallet
+        .get_pq_spending_key_origins(account)
+        .map_err(|e| anyhow!("Cannot read the post-quantum key origins: {e:?}"))?
+    {
+        signer.register(origin, public_key);
+    }
     Ok(keys.with_pq_signer(signer))
 }
