@@ -255,7 +255,7 @@ impl Command {
 /// - Outputs: the policy, or an error if `target_note_count` is zero or
 ///   `min_split_output_value` is above the maximum money supply.
 /// - Side effects: None.
-pub(super) fn split_policy(
+pub(crate) fn split_policy(
     target_note_count: usize,
     min_split_output_value: u64,
 ) -> anyhow::Result<SplitPolicy> {
@@ -266,7 +266,7 @@ pub(super) fn split_policy(
 }
 
 /// Share receiver selection and transaction version handling between `propose`, `send` and `pay`.
-pub(super) fn propose_payment(
+pub(crate) fn propose_payment(
     db_data: &mut WalletDb<rusqlite::Connection, impl Parameters, impl Clock, impl rand::Rng>,
     account: AccountUuid,
     request: TransactionRequest,
