@@ -1,37 +1,40 @@
 use std::{
+    collections::BTreeSet,
     fs,
     io::Cursor,
     path::{Path, PathBuf},
+    str::FromStr,
 };
 
-use anyhow::{Context, anyhow, ensure};
-use clap::{Args, Subcommand};
+use anyhow::{Context, anyhow, bail, ensure};
+use clap::{Args, Subcommand, ValueEnum};
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use secrecy::{ExposeSecret, SecretVec};
 use transparent::{
     address::TransparentAddress,
-    builder::{PqInputInfo, TransparentSigningSet},
-    bundle::{OutPoint, pq},
+    builder::{PqInputInfo, SpendInfo, TransparentInputInfo, TransparentSigningSet},
+    bundle::{OutPoint, TxOut, pq},
 };
 use uuid::Uuid;
+use zcash_address::{ZcashAddress, unified::PqP2shReceiver};
 use zcash_client_backend::{data_api::Account, proto::service};
 use zcash_client_sqlite::{WalletDb, util::SystemClock};
 use zcash_keys::{
-    address::UnifiedAddress,
-    encoding::AddressCodec,
+    address::{Address, TransparentReceiver, UnifiedAddress},
     keys::transparent::{
         AccountPrivKey, NonHardenedChildIndex,
         pq::{PqKeyIndex, PqKeyOrigin, SeedPqSigner, pq_receiver},
     },
 };
 use zcash_primitives::transaction::{
-    Transaction, TxVersion,
-    builder::{BuildConfig, Builder, BundlePadding},
-    fees::zip317,
+    Transaction, TxId, TxVersion,
+    builder::{BuildConfig, BuildResult, Builder, BundlePadding},
+    fees::{transparent::OutputView, zip317},
 };
 use zcash_proofs::prover::LocalTxProver;
 use zcash_protocol::{
     consensus::{BlockHeight, BranchId, NetworkType, NetworkUpgrade, Parameters},
+    memo::MemoBytes,
     value::Zatoshis,
 };
 use zcash_script::script;
@@ -48,17 +51,32 @@ use crate::{
 pub(crate) enum Command {
     /// Derive the Testnet or regtest Bonsai-only Unified Address at a ZIP 333 key index.
     /// Reusing an index for the same account links payments to that receiver publicly.
-    Address(KeyArgs),
-    /// Sweep one wallet-owned legacy P2PKH output to the wallet's Bonsai address, minus the fee.
+    Address(AddressArgs),
+    /// Pay a Bonsai receiver from wallet-owned P2PKH outputs, or sweep one to this wallet.
     Fund(Fund),
-    /// Sweep one wallet-owned Bonsai output to a legacy transparent address, minus the fee.
+    /// Spend a wallet-owned Bonsai output, with exact payment or a full sweep.
     Spend(Spend),
     /// Submit a raw Bonsai v7 transaction to a Testnet or regtest lightwallet server.
     Broadcast(Broadcast),
 }
 
 #[derive(Debug, Args)]
-pub(crate) struct KeyArgs {
+pub(crate) struct AddressArgs {
+    #[command(flatten)]
+    key: KeyArgs,
+    /// Print the public key, single-key body, and receiver bytes as hex, alongside the UA.
+    #[arg(long)]
+    details: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum KeyMode {
+    Regular,
+    HighVolume,
+}
+
+#[derive(Debug, Args)]
+struct KeyArgs {
     /// The UUID of the account, required if the wallet has more than one account.
     #[arg(long)]
     account: Option<Uuid>,
@@ -68,6 +86,9 @@ pub(crate) struct KeyArgs {
     /// The external ZIP 333 key index. Record this index so you can recover the output.
     #[arg(long, default_value_t = 0)]
     key_index: u32,
+    /// The ZIP 333 mode for this account. Use the same mode for address derivation and spending.
+    #[arg(long, value_enum, default_value = "regular")]
+    key_mode: KeyMode,
 }
 
 #[derive(Debug, Args)]
@@ -75,35 +96,62 @@ struct Transfer {
     #[command(flatten)]
     key: KeyArgs,
     /// The binary-encoded transaction containing the unspent output.
-    #[arg(long)]
-    previous_transaction: PathBuf,
+    #[arg(long, requires = "output_index")]
+    previous_transaction: Option<PathBuf>,
     /// The output's transaction-wide index. Legacy outputs come before Bonsai outputs.
-    #[arg(long)]
-    output_index: u32,
+    #[arg(long, requires = "previous_transaction")]
+    output_index: Option<u32>,
     /// The next block height on the chain where the transaction will be submitted.
     #[arg(long)]
     target_height: u32,
-    /// Write the signed binary transaction to a new file for inspection or broadcast.
+    /// Write binary bytes to a new file instead of printing signed hex.
+    #[arg(long, conflicts_with = "broadcast")]
+    output: Option<PathBuf>,
+    /// Submit the signed transaction to the server and print its txid instead of signed hex.
     #[arg(long)]
-    output: PathBuf,
+    broadcast: bool,
+    #[command(flatten)]
+    connection: ConnectionArgs,
 }
 
 #[derive(Debug, Args)]
+#[command(group(clap::ArgGroup::new("source").args(["previous_transaction", "input"]).required(true)))]
 pub(crate) struct Fund {
     #[command(flatten)]
     transfer: Transfer,
-    /// The external BIP 44 address index of the selected P2PKH output.
-    #[arg(long, default_value_t = 0)]
+    /// The external BIP 44 address index for a binary-transaction sweep.
+    #[arg(long, default_value_t = 0, requires = "previous_transaction")]
     transparent_index: u32,
+    /// A wallet-owned coin: TXID:VOUT:ZATOSHIS:SCOPE:INDEX. Repeat for multiple coins
+    /// from the selected account. SCOPE is external or internal.
+    #[arg(long, requires_all = ["address", "amount"])]
+    input: Vec<LegacyCoin>,
+    /// A Unified Address on this network containing the PQ receiver to pay.
+    #[arg(long, requires = "input")]
+    address: Option<String>,
+    /// The exact payment in zatoshis. Change returns to the first input's address.
+    #[arg(long, requires = "input", value_parser = parse_payment)]
+    amount: Option<Zatoshis>,
 }
 
 #[derive(Debug, Args)]
+#[command(group(clap::ArgGroup::new("source").args(["previous_transaction", "input"]).required(true)))]
 pub(crate) struct Spend {
     #[command(flatten)]
     transfer: Transfer,
-    /// The recipient's legacy transparent address on the wallet's network.
+    /// A legacy transparent address or Unified Address on the wallet's network.
     #[arg(long)]
     address: String,
+    /// Allow payment to a Unified Address's legacy transparent receiver when its
+    /// Sapling receiver cannot receive a Bonsai spend.
+    #[arg(long)]
+    allow_transparent_fallback: bool,
+    /// The coin to spend: TXID:VOUT:ZATOSHIS. VOUT is the transaction-wide output index.
+    #[arg(long, requires = "amount")]
+    input: Option<ExplicitCoin>,
+    /// The exact payment in zatoshis. Change returns to the same PQ receiver.
+    #[arg(long, requires = "input", value_parser = parse_payment)]
+    amount: Option<Zatoshis>,
 }
 
 #[derive(Debug, Args)]
@@ -113,6 +161,75 @@ pub(crate) struct Broadcast {
     transaction: PathBuf,
     #[command(flatten)]
     connection: ConnectionArgs,
+}
+
+#[derive(Clone, Debug)]
+struct ExplicitCoin {
+    outpoint: OutPoint,
+    value: Zatoshis,
+}
+
+impl FromStr for ExplicitCoin {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let [txid, vout, value] = s
+            .split(':')
+            .collect::<Vec<_>>()
+            .try_into()
+            .map_err(|_| anyhow!("Expected TXID:VOUT:ZATOSHIS"))?;
+        let txid = TxId::from_hex(txid).context("Expected a 32-byte transaction ID")?;
+        let outpoint = OutPoint::new(txid.into(), vout.parse().context("Invalid output index")?);
+        ensure!(
+            outpoint != OutPoint::NULL,
+            "A coin must have a non-null outpoint"
+        );
+        Ok(Self {
+            outpoint,
+            value: Zatoshis::from_u64(value.parse().context("Invalid coin value in zatoshis")?)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LegacyCoin {
+    coin: ExplicitCoin,
+    scope: Scope,
+    index: NonHardenedChildIndex,
+}
+
+impl FromStr for LegacyCoin {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (path, index) = s
+            .rsplit_once(':')
+            .context("Expected TXID:VOUT:ZATOSHIS:SCOPE:INDEX")?;
+        let (coin, scope) = path
+            .rsplit_once(':')
+            .context("Expected TXID:VOUT:ZATOSHIS:SCOPE:INDEX")?;
+        let scope = match scope {
+            "external" => Scope::External,
+            "internal" => Scope::Internal,
+            _ => bail!("Transparent scope must be external or internal"),
+        };
+        Ok(Self {
+            coin: coin.parse()?,
+            scope,
+            index: transparent_index(index.parse().context("Invalid transparent address index")?)?,
+        })
+    }
+}
+
+fn transparent_index(index: u32) -> anyhow::Result<NonHardenedChildIndex> {
+    NonHardenedChildIndex::from_index(index)
+        .context("Transparent address index must be smaller than 2^31")
+}
+
+fn parse_payment(s: &str) -> anyhow::Result<Zatoshis> {
+    let amount = Zatoshis::from_u64(s.parse().context("Invalid payment amount in zatoshis")?)?;
+    ensure!(amount > Zatoshis::ZERO, "Payment amount must be positive");
+    Ok(amount)
 }
 
 impl KeyArgs {
@@ -150,7 +267,10 @@ impl KeyArgs {
             PqKeyIndex::from_u32(self.key_index)
                 .context("ZIP 333 key index must be smaller than 2^31")?,
             pq::Scheme::BONSAI,
-            pq::bonsai::KeyMode::default(),
+            match self.key_mode {
+                KeyMode::Regular => pq::bonsai::KeyMode::Regular,
+                KeyMode::HighVolume => pq::bonsai::KeyMode::HighVolume,
+            },
         ))
     }
 }
@@ -158,130 +278,282 @@ impl KeyArgs {
 impl Command {
     pub(crate) async fn run(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
         match self {
-            Self::Address(key) => {
+            Self::Address(AddressArgs { key, details }) => {
                 let (network, account, seed) = key.load(wallet_dir.as_ref())?;
                 let key = SeedPqSigner::new(seed)?.public_key(&key.origin(network, account)?)?;
-                println!(
-                    "{}",
-                    UnifiedAddress::from_pq_p2sh_receiver(None, pq_receiver(&key), None, None)
-                        .encode(&network)
-                );
+                let receiver = pq_receiver(&key);
+                let address = UnifiedAddress::from_pq_p2sh_receiver(None, receiver, None, None)
+                    .encode(&network);
+                if details {
+                    println!("Public key: {}", hex::encode(key.as_bytes()));
+                    println!("Single-key body: {}", hex::encode(key.single_key_body()));
+                    println!("Receiver: {}", hex::encode(receiver.to_bytes()));
+                    println!("Unified Address: {address}");
+                } else {
+                    println!("{address}");
+                }
                 Ok(())
             }
-            Self::Fund(command) => command.run(wallet_dir.as_ref()),
-            Self::Spend(command) => command.run(wallet_dir.as_ref()),
+            Self::Fund(command) => command.run(wallet_dir.as_ref()).await,
+            Self::Spend(command) => command.run(wallet_dir.as_ref()).await,
             Self::Broadcast(command) => command.run(wallet_dir.as_ref()).await,
         }
     }
 }
 
 impl Fund {
-    fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
+    async fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
         let (network, account, seed) = self.transfer.key.load(wallet_dir)?;
-        let address_index = NonHardenedChildIndex::from_index(self.transparent_index)
-            .context("Transparent address index must be smaller than 2^31")?;
         let account_key = AccountPrivKey::from_seed(&network, seed.expose_secret(), account)?;
-        let key = account_key.derive_external_secret_key(address_index)?;
         let mut signing_set = TransparentSigningSet::new();
-        let pubkey = signing_set.add_key(key);
-        let origin = self.transfer.key.origin(network, account)?;
         let signer = SeedPqSigner::new(seed)?;
-        let pq_pubkey = signer.public_key(&origin)?;
-        let previous = read_transaction(&self.transfer.previous_transaction)?;
-        let coin = previous
-            .transparent_bundle()
-            .and_then(|bundle| bundle.vout().get(self.transfer.output_index as usize))
-            .context("The selected output is not a legacy transparent output")?;
-        let outpoint = OutPoint::new(*previous.txid().as_ref(), self.transfer.output_index);
-        let receiver = pq_receiver(&pq_pubkey);
-        self.transfer.build(
+        let (inputs, receiver, change_address, expiry) = if let Some(address) = &self.address {
+            let (receiver, expiry) =
+                fund_receiver(network, address, self.transfer.target_height.into())?;
+            let mut outpoints = BTreeSet::new();
+            let mut inputs = Vec::with_capacity(self.input.len());
+            let mut change_address = None;
+            for LegacyCoin { coin, scope, index } in self.input {
+                ensure!(
+                    outpoints.insert(coin.outpoint.clone()),
+                    "Duplicate input: {}:{}",
+                    TxId::from_bytes(*coin.outpoint.hash()),
+                    coin.outpoint.n()
+                );
+                let pubkey =
+                    signing_set.add_key(account_key.derive_secret_key(scope.into(), index)?);
+                let address = TransparentAddress::from_pubkey(&pubkey);
+                change_address.get_or_insert(address);
+                inputs.push(TransparentInputInfo::from_parts(
+                    coin.outpoint,
+                    TxOut::new(coin.value, address.script().into()),
+                    SpendInfo::P2pkh { pubkey },
+                )?);
+            }
+            (inputs, receiver, change_address, expiry)
+        } else {
+            let index = transparent_index(self.transparent_index)?;
+            let pubkey = signing_set.add_key(account_key.derive_external_secret_key(index)?);
+            let origin = self.transfer.key.origin(network, account)?;
+            let receiver = pq_receiver(&signer.public_key(&origin)?);
+            let (previous, index) = self.transfer.previous_output()?;
+            let coin = previous
+                .transparent_bundle()
+                .and_then(|bundle| bundle.vout().get(index as usize))
+                .context("The selected output is not a legacy transparent output")?;
+            let input = TransparentInputInfo::from_parts(
+                OutPoint::new(*previous.txid().as_ref(), index),
+                coin.clone(),
+                SpendInfo::P2pkh { pubkey },
+            )?;
+            (vec![input], receiver, None, None)
+        };
+        let input_value = inputs
+            .iter()
+            .map(|input| input.coin().value())
+            .sum::<Option<Zatoshis>>()
+            .context("Total input value is out of range")?;
+        let payment = self.transfer.build(
             network,
-            coin.value(),
+            input_value,
+            self.amount,
             &signing_set,
             &signer,
-            |builder, value| {
-                builder.add_transparent_p2pkh_input(pubkey, outpoint.clone(), coin.clone())?;
-                builder.add_transparent_pq_output(pq::Output::new(
-                    value,
-                    pq::Scheme::from_byte(receiver.scheme().to_u8()),
-                    pq::Commitment::from_bytes(*receiver.commitment()),
-                ));
-                Ok(())
+            |target, value, change| {
+                let mut builder = bonsai_builder(network, target, expiry, false)?;
+                for input in &inputs {
+                    builder.add_transparent_input(input.clone());
+                }
+                builder.add_transparent_pq_output(pq_output(&receiver, value));
+                if let Some((address, value)) = change_address.zip(change) {
+                    builder.add_transparent_output(&address, value)?;
+                }
+                Ok(builder)
             },
-        )
+        )?;
+        self.transfer.finish(network, wallet_dir, payment).await
     }
 }
 
 impl Spend {
-    fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
+    async fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
         let (network, account, seed) = self.transfer.key.load(wallet_dir)?;
-        let destination = TransparentAddress::decode(&network, &self.address)
-            .map_err(|error| anyhow!("Invalid legacy transparent recipient: {error}"))?;
-        let origin = self.transfer.key.origin(network, account)?;
-        let previous = read_transaction(&self.transfer.previous_transaction)?;
-        self.build(
+        let (destination, expiry) = spend_destination(
             network,
-            destination,
-            SeedPqSigner::new(seed)?,
-            origin,
-            &previous,
-        )
+            &self.address,
+            self.transfer.target_height.into(),
+            self.allow_transparent_fallback,
+        )?;
+        let origin = self.transfer.key.origin(network, account)?;
+        let mut signer = SeedPqSigner::new(seed)?;
+        let key = signer.public_key(&origin)?;
+        let receiver = pq_receiver(&key);
+        let (outpoint, coin) = if let Some(ExplicitCoin { outpoint, value }) = &self.input {
+            (outpoint.clone(), pq_output(&receiver, *value))
+        } else {
+            let (previous, index) = self.transfer.previous_output()?;
+            previous_pq_coin(&previous, index)?
+        };
+        let input =
+            PqInputInfo::from_parts(outpoint, coin, script::Code(key.single_key_body().to_vec()))
+                .context("The selected output does not match the derived Bonsai key")?;
+        signer.register(origin, key);
+        let payment = self.build(network, destination, expiry, &signer, input, receiver)?;
+        self.transfer.finish(network, wallet_dir, payment).await
     }
 
     fn build(
         &self,
         network: Network,
-        destination: TransparentAddress,
-        mut signer: SeedPqSigner,
-        origin: PqKeyOrigin,
-        previous: &Transaction,
-    ) -> anyhow::Result<()> {
-        let key = signer.public_key(&origin)?;
-        let body = script::Code(key.single_key_body().to_vec());
-        signer.register(origin, key);
-        let coin = previous
-            .transparent_bundle()
-            .and_then(|bundle| {
-                bundle
-                    .pq_outputs()
-                    .iter()
-                    .enumerate()
-                    .find(|(index, _)| {
-                        bundle.pq_output_index(*index) == Some(self.transfer.output_index)
-                    })
-                    .map(|(_, coin)| coin)
-            })
-            .context("The selected output is not a post-quantum transparent output")?;
-        ensure!(
-            coin.scheme() == pq::Scheme::BONSAI,
-            "The selected output is not a format-0 Bonsai coin"
-        );
-        let outpoint = OutPoint::new(*previous.txid().as_ref(), self.transfer.output_index);
-        let input = PqInputInfo::from_parts(outpoint, coin.clone(), body)
-            .context("The selected output does not match the derived Bonsai key")?;
+        destination: SpendDestination,
+        expiry: Option<BlockHeight>,
+        signer: &SeedPqSigner,
+        input: PqInputInfo<Zatoshis>,
+        receiver: PqP2shReceiver,
+    ) -> anyhow::Result<Payment> {
         self.transfer.build(
             network,
-            coin.value(),
+            input.coin().value(),
+            self.amount,
             &TransparentSigningSet::new(),
-            &signer,
-            |builder, value| {
+            signer,
+            |target, value, change| {
+                let ironwood = matches!(destination, SpendDestination::Ironwood(_));
+                let mut builder = bonsai_builder(network, target, expiry, ironwood)?;
                 builder.add_transparent_pq_input(input.clone());
-                builder.add_transparent_output(&destination, value)?;
-                Ok(())
+                match destination {
+                    SpendDestination::Transparent(address) => {
+                        builder.add_transparent_output(&address, value)?;
+                    }
+                    SpendDestination::Ironwood(address) => {
+                        builder.add_ironwood_output::<zip317::FeeError>(
+                            None,
+                            address,
+                            value,
+                            MemoBytes::empty(),
+                        )?;
+                    }
+                }
+                if let Some(change) = change {
+                    builder.add_transparent_pq_output(pq_output(&receiver, change));
+                }
+                Ok(builder)
             },
         )
     }
 }
 
+#[derive(Debug)]
+enum SpendDestination {
+    Transparent(TransparentAddress),
+    Ironwood(orchard::Address),
+}
+
+fn fund_receiver(
+    network: Network,
+    encoded: &str,
+    target: BlockHeight,
+) -> anyhow::Result<(PqP2shReceiver, Option<BlockHeight>)> {
+    let address = UnifiedAddress::decode(&network, encoded)?;
+    let receiver = *address
+        .pq_p2sh()
+        .context("The Unified Address has no PQ receiver")?;
+    Ok((receiver, address_expiry(&address, target)?))
+}
+
+fn spend_destination(
+    network: Network,
+    encoded: &str,
+    target: BlockHeight,
+    allow_transparent_fallback: bool,
+) -> anyhow::Result<(SpendDestination, Option<BlockHeight>)> {
+    let address = ZcashAddress::try_from_encoded(encoded)
+        .context("Invalid recipient address")?
+        .convert_if_network::<Address>(network.network_type())
+        .map_err(|error| anyhow!("Invalid recipient address: {error}"))?;
+    const SAPLING_DEPOSIT: &str = "NU8 does not allow a Sapling deposit from a Bonsai input";
+    match address {
+        Address::Transparent(address) => Ok((SpendDestination::Transparent(address), None)),
+        Address::Sapling(_) => bail!(SAPLING_DEPOSIT),
+        Address::Tex(_) => {
+            bail!(
+                "ZIP 320 requires legacy P2PKH or P2SH inputs for a TEX recipient; a Bonsai input is not eligible"
+            )
+        }
+        Address::Unified(ua) => {
+            let expiry = address_expiry(&ua, target)?;
+            let recipient = if let Some(address) = ua.orchard() {
+                // NU8 payments to Orchard receivers enter Ironwood.
+                SpendDestination::Ironwood(*address)
+            } else if let Some(TransparentReceiver::Legacy(address)) = ua.transparent() {
+                ensure!(
+                    !ua.has_sapling() || allow_transparent_fallback,
+                    "{SAPLING_DEPOSIT}; use --allow-transparent-fallback to pay the Unified Address's legacy transparent receiver"
+                );
+                SpendDestination::Transparent(*address)
+            } else if ua.has_sapling() {
+                bail!(SAPLING_DEPOSIT);
+            } else {
+                bail!("The Unified Address has no supported payment receiver");
+            };
+            Ok((recipient, expiry))
+        }
+    }
+}
+
+fn previous_pq_coin(
+    previous: &Transaction,
+    index: u32,
+) -> anyhow::Result<(OutPoint, pq::Output<Zatoshis>)> {
+    let coin = previous
+        .transparent_bundle()
+        .and_then(|bundle| {
+            (index as usize)
+                .checked_sub(bundle.vout().len())
+                .and_then(|pq_index| bundle.pq_outputs().get(pq_index))
+        })
+        .context("The selected output is not a post-quantum transparent output")?;
+    ensure!(
+        coin.scheme() == pq::Scheme::BONSAI,
+        "The selected output is not a format-0 Bonsai coin"
+    );
+    Ok((
+        OutPoint::new(*previous.txid().as_ref(), index),
+        coin.clone(),
+    ))
+}
+
+#[derive(Debug)]
+struct Payment {
+    built: BuildResult,
+    value: Zatoshis,
+    change: Option<Zatoshis>,
+    fee: Zatoshis,
+}
+
 impl Transfer {
+    fn previous_output(&self) -> anyhow::Result<(Transaction, u32)> {
+        let path = self
+            .previous_transaction
+            .as_ref()
+            .context("Missing previous transaction")?;
+        let index = self.output_index.context("Missing output index")?;
+        Ok((read_transaction(path)?, index))
+    }
+
     fn build(
         &self,
         network: Network,
         input_value: Zatoshis,
+        amount: Option<Zatoshis>,
         signing_set: &TransparentSigningSet,
         signer: &SeedPqSigner,
-        configure: impl Fn(&mut Builder<Network, ()>, Zatoshis) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
+        prepare: impl Fn(
+            BlockHeight,
+            Zatoshis,
+            Option<Zatoshis>,
+        ) -> anyhow::Result<Builder<Network, ()>>,
+    ) -> anyhow::Result<Payment> {
         let target = BlockHeight::from_u32(self.target_height);
         if !network.is_nu_active(NetworkUpgrade::Nu8, target) {
             #[cfg(feature = "regtest_support")]
@@ -292,20 +564,36 @@ impl Transfer {
             }
             anyhow::bail!("NU8 is not active at the requested target height");
         }
-        let prepare = |value| -> anyhow::Result<_> {
-            let mut builder = transparent_builder(network, target)?;
-            configure(&mut builder, value)?;
-            Ok(builder)
-        };
         let rule = zip317::FeeRule::standard();
-        let fee = prepare(Zatoshis::ZERO)?
-            .get_fee(&rule)
-            .map_err(|error| anyhow!("{error}"))?;
-        let value = (input_value - fee)
-            .filter(|amount| *amount > Zatoshis::ZERO)
-            .context("The selected output cannot pay the fee and leave a positive payment")?;
+        let fee_for = |change| -> anyhow::Result<_> {
+            prepare(target, amount.unwrap_or(Zatoshis::ZERO), change)?
+                .get_fee(&rule)
+                .map_err(|error| anyhow!("{error}"))
+        };
+        let fee = fee_for(None)?;
+        let (value, change, fee) = if let Some(amount) = amount {
+            let remainder = (input_value - amount)
+                .filter(|remainder| *remainder >= fee)
+                .context("The selected inputs cannot cover the payment and ZIP 317 fee")?;
+            if remainder == fee {
+                (amount, None, fee)
+            } else {
+                let fee = fee_for(Some(Zatoshis::ZERO))?;
+                let change = (remainder - fee)
+                    .filter(|change| *change > Zatoshis::ZERO)
+                    .context("The remainder cannot cover the ZIP 317 fee with a positive change output; choose a different payment amount")?;
+                (amount, Some(change), fee)
+            }
+        } else {
+            let value = (input_value - fee)
+                .filter(|amount| *amount > Zatoshis::ZERO)
+                .context("The selected output cannot pay the fee and leave a positive payment")?;
+            (value, None, fee)
+        };
+        let builder = prepare(target, value, change)?;
+        check_dust_outputs(&builder)?;
         let prover = LocalTxProver::bundled();
-        let result = prepare(value)?.build(
+        let built = builder.build(
             signing_set,
             signer,
             &[],
@@ -315,16 +603,73 @@ impl Transfer {
             &prover,
             &rule,
         )?;
-        let tx = result.transaction();
-        export_transaction(tx, &self.output)?;
-        println!(
-            "Transaction ID: {}\nOutput: {} zatoshis\nFee: {} zatoshis",
-            tx.txid(),
-            value.into_u64(),
-            fee.into_u64()
-        );
+        Ok(Payment {
+            built,
+            value,
+            change,
+            fee,
+        })
+    }
+
+    async fn finish(
+        &self,
+        network: Network,
+        wallet_dir: Option<&String>,
+        Payment {
+            built,
+            value,
+            change,
+            fee,
+        }: Payment,
+    ) -> anyhow::Result<()> {
+        let tx = built.transaction();
+        if let Some(path) = &self.output {
+            export_transaction(tx, path)?;
+            println!(
+                "Transaction ID: {}\nOutput: {} zatoshis\nFee: {} zatoshis",
+                tx.txid(),
+                value.into_u64(),
+                fee.into_u64()
+            );
+            if let Some(change) = change {
+                println!("Change: {} zatoshis", change.into_u64());
+            }
+        } else if self.broadcast {
+            submit_transaction(tx, network, wallet_dir, &self.connection).await?;
+            println!("{}", tx.txid());
+        } else {
+            let mut data = Vec::new();
+            tx.write(&mut data)?;
+            println!("{}", hex::encode(data));
+        }
         Ok(())
     }
+}
+
+fn check_dust_outputs(builder: &Builder<Network, ()>) -> anyhow::Result<()> {
+    // Zebra applies zcashd's default relay dust formula to both output encodings.
+    // The spend-size estimate is 148 bytes even for PQ, and the fee rate of 100
+    // zatoshis/1000 bytes is rounded down before applying the multiplier of 3.
+    let legacy = builder.transparent_outputs().iter().map(|output| {
+        (
+            "Legacy transparent",
+            output.value(),
+            output.serialized_size(),
+        )
+    });
+    let pq = builder
+        .transparent_pq_outputs()
+        .iter()
+        .map(|output| ("PQ transparent", output.value(), output.serialized_size()));
+    for (kind, value, size) in legacy.chain(pq) {
+        let minimum = 3 * (100 * (size + 148) / 1000);
+        ensure!(
+            value.into_u64() >= minimum as u64,
+            "{kind} output of {} zatoshis is dust (minimum {minimum}); choose a different payment amount or different inputs",
+            value.into_u64()
+        );
+    }
+    Ok(())
 }
 
 impl Broadcast {
@@ -332,40 +677,81 @@ impl Broadcast {
         let network = WalletConfig::read(wallet_dir)?.network();
         ensure_test_network(network)?;
         let tx = read_transaction(&self.transaction)?;
-        ensure!(
-            tx.version() == TxVersion::V7
-                && tx.consensus_branch_id() == BranchId::Nu8
-                && tx
-                    .transparent_bundle()
-                    .is_some_and(|bundle| bundle.has_pq()),
-            "Expected a Bonsai v7 transaction on the NU8 branch"
-        );
-        let mut client = self.connection.connect(network, wallet_dir).await?;
-        let info = client
-            .get_lightd_info(service::Empty {})
-            .await?
-            .into_inner();
-        check_broadcast_target(network, &info, tx.expiry_height())?;
-        let mut data = Vec::new();
-        tx.write(&mut data)?;
-        let response = client
-            .send_transaction(service::RawTransaction { data, height: 0 })
-            .await?
-            .into_inner();
-        ensure!(
-            response.error_code == 0,
-            "Broadcast failed ({}): {}",
-            response.error_code,
-            response.error_message
-        );
+        submit_transaction(&tx, network, wallet_dir, &self.connection).await?;
         println!("{}", tx.txid());
         Ok(())
     }
 }
 
-fn transparent_builder(
+async fn submit_transaction(
+    tx: &Transaction,
+    network: Network,
+    wallet_dir: Option<&String>,
+    connection: &ConnectionArgs,
+) -> anyhow::Result<()> {
+    ensure!(
+        tx.version() == TxVersion::V7
+            && tx.consensus_branch_id() == BranchId::Nu8
+            && tx
+                .transparent_bundle()
+                .is_some_and(|bundle| bundle.has_pq()),
+        "Expected a Bonsai v7 transaction on the NU8 branch"
+    );
+    let mut client = connection.connect(network, wallet_dir).await?;
+    let info = client
+        .get_lightd_info(service::Empty {})
+        .await?
+        .into_inner();
+    check_broadcast_target(network, &info, tx.expiry_height())?;
+    let mut data = Vec::new();
+    tx.write(&mut data)?;
+    let response = client
+        .send_transaction(service::RawTransaction { data, height: 0 })
+        .await?
+        .into_inner();
+    ensure!(
+        response.error_code == 0,
+        "Broadcast failed ({}): {}",
+        response.error_code,
+        response.error_message
+    );
+    Ok(())
+}
+
+fn pq_output(receiver: &PqP2shReceiver, value: Zatoshis) -> pq::Output<Zatoshis> {
+    pq::Output::new(
+        value,
+        pq::Scheme::from_byte(receiver.scheme().to_u8()),
+        pq::Commitment::from_bytes(*receiver.commitment()),
+    )
+}
+
+fn address_expiry(
+    address: &UnifiedAddress,
+    target: BlockHeight,
+) -> anyhow::Result<Option<BlockHeight>> {
+    let expiry = address.expiry_height();
+    ensure!(
+        expiry.is_none_or(|expiry| target.saturating_sub(1) <= expiry),
+        "The Unified Address has expired at the chain tip"
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    ensure!(
+        address
+            .expiry_time()
+            .is_none_or(|expiry| now.as_secs() <= expiry),
+        "The Unified Address has expired"
+    );
+    Ok(expiry)
+}
+
+fn bonsai_builder(
     network: Network,
     target: BlockHeight,
+    expiry: Option<BlockHeight>,
+    ironwood: bool,
 ) -> anyhow::Result<Builder<Network, ()>> {
     let mut builder = Builder::new(
         network,
@@ -373,11 +759,18 @@ fn transparent_builder(
         BuildConfig::Standard {
             sapling_anchor: None,
             orchard_anchor: None,
-            ironwood_anchor: None,
+            ironwood_anchor: ironwood.then(orchard::Anchor::empty_tree),
             orchard_padding: BundlePadding::DEFAULT,
             ironwood_padding: BundlePadding::DEFAULT,
         },
     );
+    if let Some(expiry) = expiry {
+        let tx_expiry = builder.expiry_height();
+        ensure!(
+            tx_expiry != BlockHeight::from_u32(0) && tx_expiry <= expiry,
+            "The transaction's normal expiry height {tx_expiry} does not fit the Unified Address's expiry height {expiry}; request a new address"
+        );
+    }
     builder.propose_version::<zip317::FeeError>(TxVersion::V7)?;
     Ok(builder)
 }
@@ -456,11 +849,18 @@ mod tests {
                 account: None,
                 identity: String::new(),
                 key_index: 0,
+                key_mode: KeyMode::Regular,
             },
-            previous_transaction: dir.join("fund.bin"),
-            output_index: 0,
+            previous_transaction: Some(dir.join("fund.bin")),
+            output_index: Some(0),
             target_height: 4_726_000,
-            output: dir.join("spend.bin"),
+            output: Some(dir.join("spend.bin")),
+            broadcast: false,
+            connection: ConnectionArgs {
+                server: crate::remote::Servers::parse("zecrocks").unwrap(),
+                connection: crate::remote::ConnectionMode::Direct,
+                disable_tor: false,
+            },
         }
     }
 
@@ -484,32 +884,215 @@ mod tests {
             };
         let value = |n| Zatoshis::from_u64(n).unwrap();
         let mut builder =
-            transparent_builder(Network::Test, transfer.target_height.into()).unwrap();
+            bonsai_builder(Network::Test, transfer.target_height.into(), None, false).unwrap();
         configure(&mut builder, value(100_000), Zatoshis::ZERO).unwrap();
         let fee = builder
             .get_fee(&zip317::FeeRule::standard())
             .unwrap()
             .into_u64();
-        for (input, payment) in [(fee - 1, None), (fee, None), (fee + 1, Some(value(1)))] {
+        for (input, payment) in [(fee - 1, None), (fee, None), (fee + 54, Some(value(54)))] {
             let result = transfer.build(
                 Network::Test,
                 value(input),
+                None,
                 &signing_set,
                 &signer,
-                |builder, output_value| configure(builder, value(input), output_value),
+                |height, output_value, _| {
+                    let mut builder = bonsai_builder(Network::Test, height, None, false)?;
+                    configure(&mut builder, value(input), output_value)?;
+                    Ok(builder)
+                },
             );
             if let Some(payment) = payment {
-                result.unwrap();
-                let tx = read_transaction(&transfer.output).unwrap();
+                let result = result.unwrap();
+                let tx = result.built.transaction();
                 assert_eq!(tx.transparent_bundle().unwrap().vout()[0].value(), payment);
             } else {
                 assert_eq!(
                     result.unwrap_err().to_string(),
                     "The selected output cannot pay the fee and leave a positive payment"
                 );
-                assert!(!transfer.output.exists());
             }
         }
+    }
+
+    #[test]
+    fn exact_payment_accounts_for_change_in_the_fee() {
+        let dir = tempfile::tempdir().unwrap();
+        let transfer = test_transfer(dir.path());
+        let mut signing_set = TransparentSigningSet::new();
+        let pubkey = signing_set.add_key(secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap());
+        let address = TransparentAddress::from_pubkey(&pubkey);
+        let signer = SeedPqSigner::new(SecretVec::new(vec![7; 32])).unwrap();
+        let key = signer
+            .public_key(&transfer.key.origin(Network::Test, AccountId::ZERO).unwrap())
+            .unwrap();
+        let receiver = pq_receiver(&key);
+        let value = |n| Zatoshis::from_u64(n).unwrap();
+        let input_value = value(100_000);
+        let prepare = |height, payment, change| -> anyhow::Result<_> {
+            let mut builder = bonsai_builder(Network::Test, height, None, false)?;
+            builder.add_transparent_p2pkh_input(
+                pubkey,
+                OutPoint::new([1; 32], 0),
+                TxOut::new(input_value, address.script().into()),
+            )?;
+            builder.add_transparent_pq_output(pq_output(&receiver, payment));
+            if let Some(change) = change {
+                builder.add_transparent_output(&address, change)?;
+            }
+            Ok(builder)
+        };
+        let build = |payment| {
+            transfer.build(
+                Network::Test,
+                input_value,
+                Some(value(payment)),
+                &signing_set,
+                &signer,
+                prepare,
+            )
+        };
+
+        assert!(
+            build(98_001)
+                .unwrap_err()
+                .to_string()
+                .contains("cannot cover the payment")
+        );
+        let exact = build(98_000).unwrap();
+        assert_eq!(exact.fee, value(2_000));
+        assert_eq!(exact.change, None);
+        for amount in [97_999, 97_000] {
+            assert!(
+                build(amount)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("positive change output")
+            );
+        }
+        for payment in [96_999, 96_947] {
+            let error = build(payment).unwrap_err().to_string();
+            assert!(error.contains("is dust (minimum 54)"), "{error}");
+        }
+        let with_change = build(96_946).unwrap();
+        let tx = with_change.built.transaction();
+        assert_eq!(tx.fee_amount(), Some(value(3_000)));
+        let bundle = tx.transparent_bundle().unwrap();
+        assert_eq!(bundle.vout()[0].value(), value(54));
+        assert_eq!(bundle.pq_outputs()[0].value(), value(96_946));
+        let error = build(56).unwrap_err().to_string();
+        assert!(error.contains("PQ transparent output of 56 zatoshis is dust (minimum 57)"));
+        let smallest_pq = build(57).unwrap();
+        assert_eq!(smallest_pq.value, value(57));
+    }
+
+    #[test]
+    fn dust_policy_checks_legacy_p2sh_payments_and_pq_change() {
+        let height = 4_726_000.into();
+        let p2sh = TransparentAddress::ScriptHash([7; 20]);
+        let receiver = PqP2shReceiver::from_bytes([1; 33]);
+        for (legacy, pq, expected) in [
+            (53, 57, Some("Legacy")),
+            (54, 56, Some("PQ")),
+            (54, 57, None),
+        ] {
+            let mut builder = bonsai_builder(Network::Test, height, None, false).unwrap();
+            builder
+                .add_transparent_output(&p2sh, Zatoshis::const_from_u64(legacy))
+                .unwrap();
+            builder.add_transparent_pq_output(pq_output(&receiver, Zatoshis::const_from_u64(pq)));
+            let result = check_dust_outputs(&builder);
+            match expected {
+                Some(expected) => assert!(result.unwrap_err().to_string().starts_with(expected)),
+                None => result.unwrap(),
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_unified_address_uses_pq_for_funding_and_ironwood_for_spending() {
+        let orchard_key = orchard::keys::SpendingKey::from_bytes([7; 32]).unwrap();
+        let orchard_address = orchard::keys::FullViewingKey::from(&orchard_key)
+            .address_at(0u32, orchard::keys::Scope::External);
+        let receiver = PqP2shReceiver::from_bytes([1; 33]);
+        let address = UnifiedAddress::from_pq_p2sh_receiver(
+            Some(orchard_address),
+            receiver,
+            Some(4_726_005.into()),
+            None,
+        );
+        let encoded = address.encode(&Network::Test);
+        let height = 4_726_000.into();
+        assert_eq!(
+            fund_receiver(Network::Test, &encoded, height).unwrap(),
+            (receiver, address.expiry_height())
+        );
+        assert!(fund_receiver(Network::Main, &encoded, height).is_err());
+        // Expiry is evaluated at the tip, one height below the transaction target.
+        assert!(fund_receiver(Network::Test, &encoded, 4_726_006.into()).is_ok());
+        assert!(fund_receiver(Network::Test, &encoded, 4_726_007.into()).is_err());
+        assert!(matches!(
+            spend_destination(Network::Test, &encoded, height, true).unwrap(),
+            (SpendDestination::Ironwood(to), expiry)
+                if to == orchard_address && expiry == address.expiry_height()
+        ));
+    }
+
+    #[test]
+    fn ua_expiry_must_accommodate_the_normal_transaction_expiry() {
+        let height = 4_726_000.into();
+        let expiry = bonsai_builder(Network::Test, height, None, false)
+            .unwrap()
+            .expiry_height();
+        for address_expiry in [expiry, expiry + 1] {
+            let builder =
+                bonsai_builder(Network::Test, height, Some(address_expiry), false).unwrap();
+            assert_eq!(builder.expiry_height(), expiry);
+        }
+        let error = bonsai_builder(Network::Test, height, Some(expiry.saturating_sub(1)), false)
+            .err()
+            .expect("a conflict with the normal expiry should fail")
+            .to_string();
+        assert!(error.contains("normal expiry height"), "{error}");
+    }
+
+    #[test]
+    fn sapling_fallback_requires_consent_and_tex_requires_legacy_inputs() {
+        let height = 4_726_000.into();
+        let sapling = sapling::zip32::ExtendedSpendingKey::master(&[7; 32])
+            .unwrap()
+            .default_address()
+            .1;
+        let taddr = TransparentAddress::PublicKeyHash([7; 20]);
+        let ua = UnifiedAddress::from_receivers(None, Some(sapling), Some(taddr), None, None)
+            .unwrap()
+            .encode(&Network::Test);
+        let error = spend_destination(Network::Test, &ua, height, false).unwrap_err();
+        assert!(error.to_string().contains("--allow-transparent-fallback"));
+        assert!(matches!(
+            spend_destination(Network::Test, &ua, height, true).unwrap(),
+            (SpendDestination::Transparent(to), None) if to == taddr
+        ));
+        let sapling_only = Address::from(sapling).encode(&Network::Test);
+        let error = spend_destination(Network::Test, &sapling_only, height, true).unwrap_err();
+        assert!(error.to_string().contains("Sapling deposit"));
+        let pq_only = UnifiedAddress::from_pq_p2sh_receiver(
+            None,
+            PqP2shReceiver::from_bytes([1; 33]),
+            None,
+            None,
+        )
+        .encode(&Network::Test);
+        let error = spend_destination(Network::Test, &pq_only, height, true).unwrap_err();
+        assert!(error.to_string().contains("no supported payment receiver"));
+        let tex = Address::Tex([7; 20]).encode(&Network::Test);
+        let error = spend_destination(Network::Test, &tex, height, true).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires legacy P2PKH or P2SH inputs")
+        );
     }
 
     #[cfg(feature = "regtest_support")]
@@ -520,9 +1103,10 @@ mod tests {
             .build(
                 Network::default_regtest(),
                 Zatoshis::ZERO,
+                None,
                 &TransparentSigningSet::new(),
                 &SeedPqSigner::new(SecretVec::new(vec![7; 32])).unwrap(),
-                |_, _| unreachable!("activation is checked before building the transaction"),
+                |_, _, _| unreachable!("activation is checked before building the transaction"),
             )
             .unwrap_err();
         assert!(error.to_string().contains("Set the wallet's `nu8`"));
@@ -548,9 +1132,12 @@ mod tests {
     #[test]
     fn spends_the_bonsai_output_at_its_transaction_wide_index() {
         let dir = tempfile::tempdir().unwrap();
-        let mut spend = Spend {
+        let spend = Spend {
             transfer: test_transfer(dir.path()),
             address: String::new(),
+            allow_transparent_fallback: false,
+            input: None,
+            amount: None,
         };
         let seed = || SeedPqSigner::new(SecretVec::new(vec![7; 32])).unwrap();
         let origin = spend
@@ -567,7 +1154,7 @@ mod tests {
         let value = |n| Zatoshis::from_u64(n).unwrap();
         let target = BlockHeight::from_u32(spend.transfer.target_height);
         let rule = zip317::FeeRule::standard();
-        let mut builder = transparent_builder(Network::Test, target).unwrap();
+        let mut builder = bonsai_builder(Network::Test, target, None, false).unwrap();
         builder
             .add_transparent_p2pkh_input(
                 legacy_key,
@@ -598,25 +1185,40 @@ mod tests {
             .unwrap();
         let previous = previous.transaction();
 
-        let error = spend
-            .build(Network::Test, legacy, seed(), origin, previous)
-            .unwrap_err();
+        let error = previous_pq_coin(previous, 0).unwrap_err();
         assert!(
             error
                 .to_string()
                 .contains("not a post-quantum transparent output")
         );
-        assert!(!spend.transfer.output.exists());
-        spend.transfer.output_index = 1;
-        spend
-            .build(Network::Test, legacy, seed(), origin, previous)
+        let path = spend.transfer.output.as_ref().unwrap();
+        assert!(!path.exists());
+        let (outpoint, coin) = previous_pq_coin(previous, 1).unwrap();
+        let input = PqInputInfo::from_parts(
+            outpoint,
+            coin,
+            script::Code(public_key.single_key_body().to_vec()),
+        )
+        .unwrap();
+        let mut signer = seed();
+        signer.register(origin, public_key);
+        let payment = spend
+            .build(
+                Network::Test,
+                SpendDestination::Transparent(legacy),
+                None,
+                &signer,
+                input,
+                receiver,
+            )
             .unwrap();
-        let signed = read_transaction(&spend.transfer.output).unwrap();
+        export_transaction(payment.built.transaction(), path).unwrap();
+        let signed = read_transaction(path).unwrap();
         let outpoint = signed.transparent_bundle().unwrap().pq_inputs()[0].prevout();
         assert_eq!(outpoint.hash(), previous.txid().as_ref());
         assert_eq!(outpoint.n(), 1);
 
-        let mut with_trailing_byte = fs::read(&spend.transfer.output).unwrap();
+        let mut with_trailing_byte = fs::read(path).unwrap();
         with_trailing_byte.push(0);
         let malformed = dir.path().join("trailing-byte.bin");
         fs::write(&malformed, with_trailing_byte).unwrap();
@@ -626,22 +1228,12 @@ mod tests {
         );
 
         // Re-exporting to the same path preserves the first complete transaction.
-        assert!(export_transaction(previous, &spend.transfer.output).is_err());
-        assert_eq!(
-            read_transaction(&spend.transfer.output).unwrap().txid(),
-            signed.txid()
-        );
+        assert!(export_transaction(previous, path).is_err());
+        assert_eq!(read_transaction(path).unwrap().txid(), signed.txid());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(&spend.transfer.output)
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o077,
-                0
-            );
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
         }
     }
 }

@@ -11,7 +11,7 @@ use zcash_client_backend::proto::compact_formats::CompactBlock;
 
 use zcash_encoding::Vector;
 use zcash_primitives::{block::BlockHeader, transaction::Transaction};
-use zcash_protocol::consensus::{self, BlockHeight, BranchId, NetworkUpgrade, Parameters};
+use zcash_protocol::consensus::{BlockHeight, BranchId, NetworkUpgrade, Parameters};
 
 use crate::data::Network;
 
@@ -112,15 +112,6 @@ pub(crate) fn guess_params(header: &BlockHeader) -> Option<Network> {
     }
 
     None
-}
-
-/// Maps an inspection context network (which can only name main or test) onto
-/// the wallet network type that carries block consensus parameters.
-fn from_context(network: consensus::Network) -> Network {
-    match network {
-        consensus::Network::MainNetwork => Network::Main,
-        consensus::Network::TestNetwork => Network::Test,
-    }
 }
 
 fn check_equihash_solution(header: &BlockHeader, params: Network) -> Result<(), equihash::Error> {
@@ -293,7 +284,7 @@ pub(crate) fn inspect_header(header: &BlockHeader, context: Option<Context>) {
     eprintln!("Zcash block header");
     inspect_header_inner(
         header,
-        guess_params(header).or_else(|| context.and_then(|c| c.network()).map(from_context)),
+        guess_params(header).or_else(|| context.and_then(|c| c.network())),
     );
 }
 
@@ -338,7 +329,7 @@ pub(crate) fn inspect(block: &Block, context: Option<Context>) {
     eprintln!("Zcash block");
     let params = block
         .guess_params()
-        .or_else(|| context.as_ref().and_then(|c| c.network()).map(from_context));
+        .or_else(|| context.as_ref().and_then(|c| c.network()));
     inspect_header_inner(&block.header, params);
 
     let height = match block.txs.len() {

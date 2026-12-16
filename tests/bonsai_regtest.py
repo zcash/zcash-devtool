@@ -121,7 +121,9 @@ ephemeral = true
             return False
 
     wait_until_ready(node, node_ready)
-    rpc(rpc_port, "generate", 1)
+    # The wallet sync that precedes address generation needs a non-genesis
+    # anchor block: lightwalletd's GetTreeState rejects height zero.
+    rpc(rpc_port, "generate", 2)
     lightwalletd = services.enter_context(
         daemon(
             [
@@ -140,13 +142,17 @@ ephemeral = true
         )
     )
 
-    identity = directory / "identity"
-
-    def wallet(*command):
+    def devtool(*command, timeout=30, check=True):
         return subprocess.run(
-            [args.devtool, "wallet", "-w", directory / "wallet", *command],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=True,
+            [args.devtool, *command],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, check=check,
         )
+
+    def wallet(*command, name="alice", **options):
+        return devtool("wallet", "-w", directory / name, *command, **options)
+
+    identity = directory / "alice-identity"
+    bob_identity = directory / "bob-identity"
 
     def lightwalletd_ready():
         try:
@@ -157,21 +163,49 @@ ephemeral = true
 
     wait_until_ready(lightwalletd, lightwalletd_ready)
     wallet(
-        "init", "--name", "Bonsai regtest", "-i", identity, "-n", "regtest",
+        "init", "--name", "Alice", "-i", identity, "-n", "regtest", "--birthday", "2",
         "--activation-heights", wallet_config, "-s", server,
     )
-    assert json.loads(wallet("get-info", "-s", server).stdout)["chain_name"] == "regtest"
-    derivation = wallet("derive-path", "-i", identity, "transparent", "m/44'/1'/0'/0/0")
-    address = next(
-        line.split(": ", 1)[1] for line in derivation.stdout.splitlines()
-        if line.startswith(" - P2PKH address: ")
+    wallet(
+        "init", "--name", "Bob", "-i", bob_identity, "-n", "regtest",
+        "--activation-heights", wallet_config, "-s", server, name="bob",
     )
-    source_block, = rpc(rpc_port, "generatetoaddress", 1, address)
-    source_txid = rpc(rpc_port, "getblock", source_block)["tx"][0]
-    source = rpc(rpc_port, "getrawtransaction", source_txid, 1)
-    source_coin, = [
-        item for item in source["vout"] if address in item["scriptPubKey"]["addresses"]
-    ]
+    assert json.loads(wallet("get-info", "-s", server).stdout)["chain_name"] == "regtest"
+    wallet("sync", "-s", server)
+    mixed = wallet("generate-address", "--pool", "sapling", "--pool", "transparent")
+    mixed_ua = next(
+        line.split(": ", 1)[1] for line in mixed.stdout.splitlines()
+        if line.startswith("     Address: ")
+    )
+    legacy_recipient = next(
+        line.split("(", 1)[1].removesuffix(")") for line in mixed.stderr.splitlines()
+        if line.startswith("   - Transparent P2PKH (")
+    )
+
+    def p2pkh_address(scope, index):
+        derivation = wallet(
+            "derive-path", "-i", identity, "transparent", f"m/44'/1'/0'/{scope}/{index}",
+        )
+        return next(
+            line.split(": ", 1)[1] for line in derivation.stdout.splitlines()
+            if line.startswith(" - P2PKH address: ")
+        )
+
+    def mine_coin(recipient):
+        block, = rpc(rpc_port, "generatetoaddress", 1, recipient)
+        txid = rpc(rpc_port, "getblock", block)["tx"][0]
+        tx = rpc(rpc_port, "getrawtransaction", txid, 1)
+        coin, = [
+            item for item in tx["vout"] if recipient in item["scriptPubKey"]["addresses"]
+        ]
+        return tx, coin
+
+    address = p2pkh_address(0, 0)
+    first_address = p2pkh_address(0, 1)
+    second_address = p2pkh_address(1, 0)
+    source, source_coin = mine_coin(address)
+    first_source, first_coin = mine_coin(first_address)
+    second_source, second_coin = mine_coin(second_address)
     source_file = directory / "source.bin"
     source_file.write_bytes(bytes.fromhex(source["hex"]))
     rpc(rpc_port, "generate", 100)
@@ -179,44 +213,221 @@ ephemeral = true
     assert tip["blocks"] >= NU8_HEIGHT
     assert tip["consensus"]["chaintip"] == NU8_BRANCH
 
-    def build_and_mine(command, previous, index, *options):
-        output = directory / f"{command}.bin"
-        tip_height = rpc(rpc_port, "getblockcount")
-        height = tip_height + 1
-        wallet(
-            "bonsai", command, "-i", identity,
-            "--previous-transaction", previous, "--output-index", str(index),
-            "--target-height", str(height), "--output", output, *options,
-        )
+    def wait_for_tip(tip_height):
         # GetLightdInfo is cached by lightwalletd, including its branch ID.
         wait_until_ready(
             lightwalletd,
             lambda: json.loads(wallet("get-info", "-s", server).stdout)["chain_tip_height"]
             == tip_height,
         )
-        txid = wallet("bonsai", "broadcast", "--transaction", output, "-s", server).stdout.strip()
+
+    def mine_transaction(label, txid, expected_bytes=None):
         block, = rpc(rpc_port, "generate", 1)
-        assert txid in rpc(rpc_port, "getblock", block)["tx"], (command, txid, block)
+        assert txid in rpc(rpc_port, "getblock", block)["tx"], (label, txid, block)
         tx = rpc(rpc_port, "getrawtransaction", txid, 1)
         assert tx["confirmations"] >= 1
         assert tx["version"] == 7
-        assert bytes.fromhex(tx["hex"]) == output.read_bytes()
-        print(f"{command} mined at height {height} in {block}: {txid}", flush=True)
-        return output, tx
+        if expected_bytes is not None:
+            assert bytes.fromhex(tx["hex"]) == expected_bytes
+        print(f"{label} mined at height {tx['height']} in {block}: {txid}", flush=True)
+        return tx
 
-    fund_file, fund = build_and_mine("fund", source_file, source_coin["n"])
+    def broadcast_transaction(label, output, tip_height):
+        wait_for_tip(tip_height)
+        txid = wallet("bonsai", "broadcast", "--transaction", output, "-s", server).stdout.strip()
+        return mine_transaction(label, txid, output.read_bytes())
+
+    def build_and_mine_sweep(command, previous, index, *options):
+        output = directory / f"sweep-{command}.bin"
+        tip_height = rpc(rpc_port, "getblockcount")
+        wallet(
+            "bonsai", command, "-i", identity,
+            "--previous-transaction", previous, "--output-index", str(index),
+            "--target-height", str(tip_height + 1), "--output", output, *options,
+        )
+        return output, broadcast_transaction(f"sweep {command}", output, tip_height)
+
+    fund_file, fund = build_and_mine_sweep("fund", source_file, source_coin["n"])
     coin, = fund["pqvout"]
-    assert (fund["vin"][0]["txid"], fund["vin"][0]["vout"]) == (source_txid, source_coin["n"])
+    assert (fund["vin"][0]["txid"], fund["vin"][0]["vout"]) == (source["txid"], source_coin["n"])
     assert coin["parameterSet"] == "bonsai"
     assert source_coin["valueZat"] - coin["valueZat"] == 2_000
 
-    _, spend = build_and_mine("spend", fund_file, coin["n"], "--address", address)
+    _, spend = build_and_mine_sweep("spend", fund_file, coin["n"], "--address", address)
     spent, = spend["pqvin"]
     assert (spent["txid"], spent["vout"]) == (fund["txid"], coin["n"])
     returned, = spend["vout"]
     assert address in returned["scriptPubKey"]["addresses"]
     assert coin["valueZat"] - returned["valueZat"] == 53_000
     print(f"Returned {returned['valueZat']} zatoshis to the original wallet receiver.")
+
+    bob_key = ("-i", bob_identity, "--key-index", "7")
+    bob_ua = wallet("bonsai", "address", *bob_key, name="bob").stdout.strip()
+    bob_details = dict(
+        line.split(": ", 1)
+        for line in wallet("bonsai", "address", *bob_key, "--details", name="bob").stdout.splitlines()
+    )
+    assert bob_details["Unified Address"] == bob_ua
+    assert bob_details["Single-key body"] == "28" + bob_details["Public key"] + "ba"
+    assert len(bytes.fromhex(bob_details["Receiver"])) == 33
+    bob_scheme = int(bob_details["Receiver"][:2], 16)
+    bob_commitment = bob_details["Receiver"][2:]
+
+    tip_height = rpc(rpc_port, "getblockcount")
+    fund_args = (
+        "bonsai", "fund", "-i", identity, "--address", bob_ua,
+        "--target-height", str(tip_height + 1),
+    )
+
+    def coin_spec(tx, output):
+        return f"{tx['txid']}:{output['n']}:{output['valueZat']}"
+
+    first_input = f"{coin_spec(first_source, first_coin)}:external:1"
+    second_input = f"{coin_spec(second_source, second_coin)}:internal:0"
+    duplicate = wallet(
+        *fund_args, "--amount", "200000", "--input", first_input, "--input", first_input, check=False,
+    )
+    assert duplicate.returncode != 0 and "Duplicate input" in duplicate.stderr
+    fund_inputs = ("--input", first_input, "--input", second_input)
+    dust_change_payment = first_coin["valueZat"] + second_coin["valueZat"] - 3_001
+    dust_change = wallet(*fund_args, *fund_inputs, "--amount", str(dust_change_payment), check=False)
+    assert dust_change.returncode != 0 and "output of 1 zatoshis is dust (minimum 54)" in dust_change.stderr
+    dust_payment = wallet(*fund_args, *fund_inputs, "--amount", "56", check=False)
+    assert dust_payment.returncode != 0 and "output of 56 zatoshis is dust (minimum 57)" in dust_payment.stderr
+    raw_fund = wallet(*fund_args, *fund_inputs, "--amount", "200000").stdout.strip()
+    explicit_fund_file = directory / "exact-fund.bin"
+    explicit_fund_file.write_bytes(bytes.fromhex(raw_fund))
+    fund = broadcast_transaction("exact fund", explicit_fund_file, tip_height)
+    assert [(i["txid"], i["vout"]) for i in fund["vin"]] == [
+        (first_source["txid"], first_coin["n"]), (second_source["txid"], second_coin["n"]),
+    ]
+    change, = fund["vout"]
+    paid, = fund["pqvout"]
+    assert (paid["n"], paid["valueZat"], paid["scheme"], paid["commitment"]) == (
+        1, 200_000, bob_scheme, bob_commitment,
+    )
+    assert first_address in change["scriptPubKey"]["addresses"]
+    assert first_coin["valueZat"] + second_coin["valueZat"] - change["valueZat"] - paid["valueZat"] == 3_000
+    fund_inspect = devtool("inspect", fund["hex"]).stderr
+    assert f"ID: {fund['txid']}" in fund_inspect
+    assert "Version: V7" in fund_inspect and "Explicit fee: 3000 zatoshis" in fund_inspect
+    assert "0 post-quantum transparent input(s)" in fund_inspect
+    assert "output 1: 200000 zatoshis" in fund_inspect and bob_commitment in fund_inspect
+
+    def inspect_lookup(data, *options):
+        return devtool("inspect", "--lookup", "--server", server, data, *options).stderr
+
+    # A 32-byte script has the same length as a txid. It remains a script after
+    # a lookup miss.
+    script = inspect_lookup("1f" + "ab" * 31)
+    assert "Non-standard transparent script" in script, script
+
+    # Raw transactions use the server's reported network. The txid form uses that
+    # same server for both the transaction and its previous outputs.
+    for data in (fund["hex"], fund["txid"]):
+        looked_up = inspect_lookup(data)
+        assert f"ID: {fund['txid']}" in looked_up and "Explicit fee: 3000 zatoshis" in looked_up
+        assert "output 1: 200000 zatoshis" in looked_up
+        resolved = [
+            json.loads(line.split("Previous output: ", 1)[1])
+            for line in looked_up.splitlines()
+            if "Previous output: " in line
+        ]
+        assert resolved == [
+            {"value": coin["valueZat"], "script_pubkey": coin["scriptPubKey"]["hex"]}
+            for coin in (first_coin, second_coin)
+        ]
+
+    explicit_coins = {"transparentcoins": [
+        {"value": 1, "script_pubkey": first_coin["scriptPubKey"]["hex"]},
+        {"value": 2, "script_pubkey": second_coin["scriptPubKey"]["hex"]},
+    ]}
+    explicit = inspect_lookup(fund["hex"], json.dumps(explicit_coins))
+    assert 'Previous output: {"value":1,' in explicit
+    assert 'Previous output: {"value":2,' in explicit
+
+    tip_height = rpc(rpc_port, "getblockcount")
+    spend_args = (
+        "bonsai", "spend", *bob_key, "--input", coin_spec(fund, paid), "--amount", "50000",
+        "--address", mixed_ua, "--target-height", str(tip_height + 1),
+    )
+    denied = wallet(*spend_args, name="bob", check=False)
+    assert denied.returncode != 0 and "--allow-transparent-fallback" in denied.stderr
+    wait_for_tip(tip_height)
+    txid = wallet(
+        *spend_args, "--allow-transparent-fallback", "--broadcast", "-s", server, name="bob",
+    ).stdout.strip()
+    spend = mine_transaction("exact spend", txid)
+    spent, = spend["pqvin"]
+    received, = spend["vout"]
+    pq_change, = spend["pqvout"]
+    assert (spent["txid"], spent["vout"]) == (fund["txid"], 1)
+    assert received["valueZat"] == 50_000 and legacy_recipient in received["scriptPubKey"]["addresses"]
+    assert (pq_change["n"], pq_change["scheme"], pq_change["commitment"]) == (
+        1, bob_scheme, bob_commitment,
+    )
+    assert paid["valueZat"] - received["valueZat"] - pq_change["valueZat"] == 53_000
+
+    def inspect_spend(raw, *previous):
+        options = [item for path in previous for item in ("--previous-transaction", path)]
+        return devtool("inspect", raw, *options).stderr
+
+    checked = inspect_spend(spend["hex"], explicit_fund_file)
+    assert f"ID: {spend['txid']}" in checked and "Version: V7" in checked
+    assert "Explicit fee: 53000 zatoshis" in checked
+    assert f"prevout: txid {fund['txid']}, index 1" in checked
+    assert "output 1: 97000 zatoshis" in checked
+    assert "PQ spend 0 verified" in checked
+    assert "missing previous transaction" in inspect_spend(spend["hex"])
+
+    for data in (spend["hex"], spend["txid"]):
+        looked_up = inspect_lookup(data, "--network", "regtest")
+        assert f"ID: {spend['txid']}" in looked_up and "Explicit fee: 53000 zatoshis" in looked_up
+        assert f"prevout: txid {fund['txid']}, index 1" in looked_up
+        assert "output 1: 97000 zatoshis" in looked_up
+        assert "PQ spend 0 verified" in looked_up
+
+    different_network = inspect_lookup(spend["hex"], "--network", "test")
+    assert "lightwalletd reports network regtest, expected test" in different_network
+    assert f"ID: {spend['txid']}" in different_network
+    assert "missing previous transaction" in different_network
+    assert "PQ spend 0 verified" not in different_network
+    from_file = inspect_lookup(
+        spend["hex"], "--network", "test", "--previous-transaction", explicit_fund_file,
+    )
+    assert "PQ spend 0 verified" in from_file
+    assert "Could not look up transparent previous outputs" not in from_file
+
+    # Changing a byte within the signature push leaves the outpoint and script body intact.
+    unlock = spent["scriptSig"]["hex"]
+    bad_unlock = unlock[:32] + f"{int(unlock[32:34], 16) ^ 1:02x}" + unlock[34:]
+    assert spend["hex"].count(unlock) == 1
+    invalid = inspect_spend(spend["hex"].replace(unlock, bad_unlock), explicit_fund_file)
+    assert "PQ spend 0 is invalid" in invalid
+
+    # An Orchard receiver is paid through Ironwood on NU8.
+    alice_ua = next(
+        line.split(": ", 1)[1]
+        for line in wallet("list-addresses", "--receiver", "orchard").stdout.splitlines()
+        if line.startswith("Receiver(orchard): ")
+    )
+    spend_file = directory / "exact-spend.bin"
+    spend_file.write_bytes(bytes.fromhex(spend["hex"]))
+    tip_height = rpc(rpc_port, "getblockcount")
+    ironwood_file = directory / "ironwood.bin"
+    wallet(
+        "bonsai", "spend", *bob_key, "--input", coin_spec(spend, pq_change), "--amount", "20000",
+        "--address", alice_ua, "--target-height", str(tip_height + 1), "--output", ironwood_file,
+        name="bob", timeout=300,
+    )
+    ironwood = broadcast_transaction("Ironwood spend", ironwood_file, tip_height)
+    ironwood_input, = ironwood["pqvin"]
+    ironwood_change, = ironwood["pqvout"]
+    assert (ironwood_input["txid"], ironwood_input["vout"]) == (spend["txid"], 1)
+    assert ironwood["ironwood"]["valueBalanceZat"] == -20_000
+    assert ironwood_change["valueZat"] == pq_change["valueZat"] - 20_000 - 55_000
+    assert ironwood_change["commitment"] == bob_commitment
+    assert "PQ spend 0 verified" in inspect_spend(ironwood["hex"], spend_file)
 
 
 def main():
