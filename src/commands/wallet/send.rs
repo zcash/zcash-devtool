@@ -4,17 +4,19 @@ use std::str::FromStr;
 use age::Identity;
 use anyhow::anyhow;
 use clap::Args;
+use nonempty::NonEmpty;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use secrecy::ExposeSecret;
 use uuid::Uuid;
 
+use tonic::transport::Channel;
 use zcash_address::ZcashAddress;
 use zcash_client_backend::{
     data_api::{
         Account, WalletRead,
         wallet::{ConfirmationsPolicy, SpendingKeys, create_proposed_transactions},
     },
-    proto::service,
+    proto::service::{self, compact_tx_streamer_client::CompactTxStreamerClient},
     wallet::OvkPolicy,
 };
 use zcash_client_sqlite::{WalletDb, util::SystemClock};
@@ -22,6 +24,7 @@ use zcash_keys::keys::UnifiedSpendingKey;
 use zcash_primitives::transaction::TxVersion;
 use zcash_proofs::prover::LocalTxProver;
 use zcash_protocol::{
+    TxId,
     memo::{Memo, MemoBytes},
     value::Zatoshis,
 };
@@ -270,39 +273,48 @@ pub(crate) async fn pay<C: PaymentContext>(
         )
         .map_err(error::Error::from)?;
 
-        if txids.len() > 1 {
-            return Err(anyhow!(
-                "Multi-transaction proposals are not yet supported."
-            ));
-        }
+        send_transactions(&mut client, &db_data, &txids).await?;
+    } else {
+        println!("Proposal rejected, aborting.");
+    }
 
-        let txid = *txids.first();
+    Ok(())
+}
 
-        // Send the transaction.
-        println!("Sending transaction...");
-        let (txid, raw_tx) = db_data
-            .get_transaction(txid)?
-            .map(|tx| {
-                let mut raw_tx = service::RawTransaction::default();
-                tx.write(&mut raw_tx.data).unwrap();
-                (tx.txid(), raw_tx)
-            })
-            .ok_or(anyhow!("Transaction not found for id {:?}", txid))?;
+/// Broadcasts the transactions of a proposal, in the order in which the wallet created them.
+///
+/// - Inputs: `client` is a connection to a lightwalletd server. `wallet` holds the transactions.
+///   `txids` lists the transactions, each after every transaction that it spends from.
+/// - Outputs: `Ok(())` once the server has accepted every transaction. An error for the first
+///   transaction that the wallet does not hold or that the server refuses; the transactions
+///   after it are not sent.
+/// - Side effects: prints the txid of each transaction that the server accepts.
+pub(crate) async fn send_transactions<W>(
+    client: &mut CompactTxStreamerClient<Channel>,
+    wallet: &W,
+    txids: &NonEmpty<TxId>,
+) -> anyhow::Result<()>
+where
+    W: WalletRead,
+    W::Error: std::error::Error + Send + Sync + 'static,
+{
+    println!("Sending {} transaction(s)...", txids.len());
+    for txid in txids.iter() {
+        let tx = wallet
+            .get_transaction(*txid)?
+            .ok_or(anyhow!("Transaction not found for id {txid}"))?;
+        let mut raw_tx = service::RawTransaction::default();
+        tx.write(&mut raw_tx.data)?;
         let response = client.send_transaction(raw_tx).await?.into_inner();
-
         if response.error_code != 0 {
             return Err(error::Error::SendFailed {
                 code: response.error_code,
                 reason: response.error_message,
             }
             .into());
-        } else {
-            println!("{txid}");
         }
-    } else {
-        println!("Proposal rejected, aborting.");
+        println!("{}", tx.txid());
     }
-
     Ok(())
 }
 

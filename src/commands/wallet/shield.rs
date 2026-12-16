@@ -18,7 +18,6 @@ use zcash_client_backend::{
     },
     fees::{DustOutputPolicy, SplitPolicy, StandardFeeRule, standard::MultiOutputChangeStrategy},
     proposal::MaxTransactionSize,
-    proto::service,
     wallet::OvkPolicy,
 };
 use zcash_client_sqlite::{WalletDb, util::SystemClock};
@@ -180,35 +179,6 @@ impl Command {
         )
         .map_err(error::Error::Shield)?;
 
-        if txids.len() > 1 {
-            return Err(anyhow!(
-                "Multi-transaction proposals are not yet supported."
-            ));
-        }
-
-        let txid = *txids.first();
-
-        // Send the transaction.
-        println!("Sending transaction...");
-        let (txid, raw_tx) = db_data
-            .get_transaction(txid)?
-            .map(|tx| {
-                let mut raw_tx = service::RawTransaction::default();
-                tx.write(&mut raw_tx.data).unwrap();
-                (tx.txid(), raw_tx)
-            })
-            .ok_or(anyhow!("Transaction not found for id {:?}", txid))?;
-        let response = client.send_transaction(raw_tx).await?.into_inner();
-
-        if response.error_code != 0 {
-            Err(error::Error::SendFailed {
-                code: response.error_code,
-                reason: response.error_message,
-            }
-            .into())
-        } else {
-            println!("{txid}");
-            Ok(())
-        }
+        crate::commands::wallet::send::send_transactions(&mut client, &db_data, &txids).await
     }
 }
