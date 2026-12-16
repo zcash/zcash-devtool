@@ -84,7 +84,7 @@ impl PaymentContext for Command {
         None
     }
 
-    fn spend_policy(&self) -> SpendPolicy {
+    fn spend_policy(&self) -> anyhow::Result<SpendPolicy> {
         self.spend_policy.spend_policy()
     }
 }

@@ -109,8 +109,8 @@ pub(crate) trait PaymentContext {
     }
     /// The pools and the note selection that the payment may draw on. By default, every
     /// shielded pool, accumulating the oldest notes.
-    fn spend_policy(&self) -> SpendPolicy {
-        SpendPolicy::default()
+    fn spend_policy(&self) -> anyhow::Result<SpendPolicy> {
+        Ok(SpendPolicy::default())
     }
 }
 
@@ -152,7 +152,7 @@ impl PaymentContext for Command {
         )
     }
 
-    fn spend_policy(&self) -> SpendPolicy {
+    fn spend_policy(&self) -> anyhow::Result<SpendPolicy> {
         self.spend_policy.spend_policy()
     }
 }
@@ -238,7 +238,7 @@ pub(crate) async fn pay<C: PaymentContext>(
             context.min_split_output_value(),
         )?,
         context.confirmations_policy(),
-        &context.spend_policy(),
+        &context.spend_policy()?,
         context.tx_version(),
     )?;
 
@@ -259,7 +259,12 @@ pub(crate) async fn pay<C: PaymentContext>(
             &mut UnwrapErr(SysRng),
             &prover,
             &prover,
-            &SpendingKeys::from_unified_spending_key(usk),
+            &with_pq_signer(
+                SpendingKeys::from_unified_spending_key(usk),
+                &params,
+                &seed,
+                derivation.account_index(),
+            )?,
             OvkPolicy::Sender,
             &proposal,
             // Use the builder-derived expiry (no override).
@@ -301,4 +306,41 @@ pub(crate) async fn pay<C: PaymentContext>(
     }
 
     Ok(())
+}
+
+/// Adds to `keys` a post-quantum signer for the post-quantum receiver at key index 0 of the
+/// account, so that a payment can spend post-quantum coins of that receiver.
+///
+/// - Preconditions: None.
+/// - Inputs: `keys` are the spending keys of the account. `params` names the network.
+///   `seed` and `account_index` locate the account's ZIP 333 keys.
+/// - Outputs: `keys` with a signer that holds the seed and has the key at key index 0
+///   registered, in the regular key mode. An error if `seed` is not a ZIP 32 seed, or if the
+///   key cannot be derived.
+/// - Side effects: None.
+fn with_pq_signer(
+    keys: SpendingKeys,
+    params: &impl zcash_protocol::consensus::Parameters,
+    seed: &secrecy::SecretVec<u8>,
+    account_index: zip32::AccountId,
+) -> anyhow::Result<SpendingKeys> {
+    use secrecy::ExposeSecret as _;
+    use transparent::bundle::pq::{Scheme, bonsai::KeyMode};
+    use zcash_keys::keys::transparent::pq::{PqKeyIndex, PqKeyOrigin, SeedPqSigner};
+
+    let mut signer = SeedPqSigner::new(secrecy::SecretVec::new(seed.expose_secret().clone()))
+        .map_err(|e| anyhow!("Invalid seed for post-quantum keys: {e:?}"))?;
+    let origin = PqKeyOrigin::zip333(
+        params.network_type(),
+        account_index,
+        zip32::Scope::External,
+        PqKeyIndex::ZERO,
+        Scheme::BONSAI,
+        KeyMode::default(),
+    );
+    let public_key = signer
+        .public_key(&origin)
+        .map_err(|e| anyhow!("Cannot derive the post-quantum key at key index 0: {e:?}"))?;
+    signer.register(origin, public_key);
+    Ok(keys.with_pq_signer(signer))
 }

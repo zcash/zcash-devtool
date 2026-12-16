@@ -10,7 +10,9 @@ use zcash_client_backend::{
         Account as _,
         wallet::{
             ConfirmationsPolicy,
-            input_selection::{GreedyInputSelector, NoteSelection, SpendPolicy},
+            input_selection::{
+                GreedyInputSelector, NoteSelection, SpendPolicy, TransparentSpendPolicy,
+            },
             propose_transfer,
         },
     },
@@ -58,7 +60,7 @@ pub(crate) struct Command {
     spend_policy: SpendPolicyArgs,
 }
 
-/// A shielded pool that a payment may spend notes from.
+/// A shielded pool that a payment may spend notes from, or none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum FromPool {
     /// The Sapling pool.
@@ -67,16 +69,20 @@ pub(crate) enum FromPool {
     Orchard,
     /// The Ironwood pool.
     Ironwood,
+    /// No shielded pool. The payment spends only the transparent coins that
+    /// `--spend-transparent` permits.
+    None,
 }
 
-impl From<FromPool> for ShieldedPool {
-    fn from(pool: FromPool) -> Self {
-        match pool {
-            FromPool::Sapling => ShieldedPool::Sapling,
-            FromPool::Orchard => ShieldedPool::Orchard,
-            FromPool::Ironwood => ShieldedPool::Ironwood,
-        }
-    }
+/// The transparent coins that a payment may spend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum SpendTransparent {
+    /// Legacy P2PKH and P2SH coins of any address of the account.
+    Legacy,
+    /// Post-quantum coins of any receiver of the account.
+    Pq,
+    /// Legacy and post-quantum coins of the account.
+    Any,
 }
 
 /// How the wallet chooses among the eligible notes that fund a payment.
@@ -109,6 +115,11 @@ pub(crate) struct SpendPolicyArgs {
     /// How the wallet chooses among the eligible notes.
     #[arg(long, value_enum, default_value_t = NoteSelectionArg::Accumulate)]
     note_selection: NoteSelectionArg,
+
+    /// The transparent coins that the payment may spend, after the permitted shielded
+    /// pools. Without the option, the payment spends no transparent coin.
+    #[arg(long, value_enum)]
+    spend_transparent: Option<SpendTransparent>,
 }
 
 impl SpendPolicyArgs {
@@ -116,18 +127,44 @@ impl SpendPolicyArgs {
     ///
     /// - Preconditions: None.
     /// - Inputs: None.
-    /// - Outputs: a policy that permits the pools of `--from-pool`, or every shielded pool
-    ///   without the option, and the note selection of `--note-selection`. The policy permits
-    ///   no transparent spending: a payment does not spend transparent coins, which the wallet
-    ///   shields first.
+    /// - Outputs: a policy that permits the pools of `--from-pool` (none for `none`), or
+    ///   every shielded pool without the option; the note selection of `--note-selection`;
+    ///   and the transparent coins of `--spend-transparent`, or none without the option.
+    ///   An error if `--from-pool none` is combined with a pool.
     /// - Side effects: None.
-    pub(crate) fn spend_policy(&self) -> SpendPolicy {
-        let pools = if self.from_pools.is_empty() {
-            SpendPolicy::default()
-        } else {
-            SpendPolicy::shielded_pools(self.from_pools.iter().copied().map(ShieldedPool::from))
-        };
-        pools.with_note_selection(self.note_selection.into())
+    pub(crate) fn spend_policy(&self) -> anyhow::Result<SpendPolicy> {
+        let pools: Vec<ShieldedPool> = self
+            .from_pools
+            .iter()
+            .filter_map(|pool| match pool {
+                FromPool::Sapling => Some(ShieldedPool::Sapling),
+                FromPool::Orchard => Some(ShieldedPool::Orchard),
+                FromPool::Ironwood => Some(ShieldedPool::Ironwood),
+                FromPool::None => None,
+            })
+            .collect();
+        let names_none = self.from_pools.contains(&FromPool::None);
+        let policy = match (names_none, pools.is_empty()) {
+            (true, false) => {
+                return Err(anyhow!("--from-pool none cannot be combined with a pool"));
+            }
+            (true, true) => SpendPolicy::shielded_pools([]),
+            (false, true) => SpendPolicy::default(),
+            (false, false) => SpendPolicy::shielded_pools(pools),
+        }
+        .with_note_selection(self.note_selection.into());
+        Ok(match self.spend_transparent {
+            None => policy,
+            Some(SpendTransparent::Legacy) => {
+                policy.with_transparent(TransparentSpendPolicy::any_account_addr())
+            }
+            Some(SpendTransparent::Pq) => {
+                policy.with_transparent(TransparentSpendPolicy::any_account_pq_receiver())
+            }
+            Some(SpendTransparent::Any) => {
+                policy.with_transparent(TransparentSpendPolicy::any_account_receiver())
+            }
+        })
     }
 }
 
@@ -151,7 +188,7 @@ impl Command {
             request,
             split_policy(self.target_note_count, self.min_split_output_value)?,
             ConfirmationsPolicy::default(),
-            &self.spend_policy.spend_policy(),
+            &self.spend_policy.spend_policy()?,
             None,
         )?;
 
