@@ -12,7 +12,10 @@ use zcash_address::ZcashAddress;
 use zcash_client_backend::{
     data_api::{
         Account, WalletRead,
-        wallet::{ConfirmationsPolicy, SpendingKeys, create_proposed_transactions},
+        wallet::{
+            ConfirmationsPolicy, SpendingKeys, create_proposed_transactions,
+            input_selection::SpendPolicy,
+        },
     },
     proto::service,
     wallet::OvkPolicy,
@@ -28,7 +31,10 @@ use zcash_protocol::{
 use zip321::{Payment, TransactionRequest};
 
 use crate::{
-    commands::{select_account, wallet::propose::propose_payment},
+    commands::{
+        select_account,
+        wallet::propose::{SpendPolicyArgs, propose_payment, split_policy},
+    },
     config::WalletConfig,
     data::get_db_paths,
     error,
@@ -85,6 +91,9 @@ pub(crate) struct Command {
     /// networks.
     #[arg(long)]
     min_confirmations: Option<std::num::NonZeroU32>,
+
+    #[command(flatten)]
+    spend_policy: SpendPolicyArgs,
 }
 
 pub(crate) trait PaymentContext {
@@ -97,6 +106,11 @@ pub(crate) trait PaymentContext {
     fn tx_version(&self) -> Option<TxVersion>;
     fn confirmations_policy(&self) -> ConfirmationsPolicy {
         ConfirmationsPolicy::default()
+    }
+    /// The pools and the note selection that the payment may draw on. By default, every
+    /// shielded pool, accumulating the oldest notes.
+    fn spend_policy(&self) -> SpendPolicy {
+        SpendPolicy::default()
     }
 }
 
@@ -136,6 +150,10 @@ impl PaymentContext for Command {
             // Allowing zero-conf shielding matches `ConfirmationsPolicy::MIN`.
             |n| ConfirmationsPolicy::new_symmetrical(n, true),
         )
+    }
+
+    fn spend_policy(&self) -> SpendPolicy {
+        self.spend_policy.spend_policy()
     }
 }
 
@@ -215,9 +233,12 @@ pub(crate) async fn pay<C: PaymentContext>(
         &mut db_data,
         account.id(),
         request,
-        context.target_note_count(),
-        context.min_split_output_value(),
+        split_policy(
+            context.target_note_count(),
+            context.min_split_output_value(),
+        )?,
         context.confirmations_policy(),
+        &context.spend_policy(),
         context.tx_version(),
     )?;
 

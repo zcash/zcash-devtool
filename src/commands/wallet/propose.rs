@@ -1,7 +1,7 @@
 use std::{num::NonZeroUsize, str::FromStr};
 
 use anyhow::anyhow;
-use clap::Args;
+use clap::{Args, ValueEnum};
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use uuid::Uuid;
 use zcash_address::ZcashAddress;
@@ -10,7 +10,7 @@ use zcash_client_backend::{
         Account as _,
         wallet::{
             ConfirmationsPolicy,
-            input_selection::{GreedyInputSelector, SpendPolicy},
+            input_selection::{GreedyInputSelector, NoteSelection, SpendPolicy},
             propose_transfer,
         },
     },
@@ -53,6 +53,82 @@ pub(crate) struct Command {
     #[arg(long)]
     #[arg(default_value_t = 10000000)]
     min_split_output_value: u64,
+
+    #[command(flatten)]
+    spend_policy: SpendPolicyArgs,
+}
+
+/// A shielded pool that a payment may spend notes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum FromPool {
+    /// The Sapling pool.
+    Sapling,
+    /// The Orchard pool.
+    Orchard,
+    /// The Ironwood pool.
+    Ironwood,
+}
+
+impl From<FromPool> for ShieldedPool {
+    fn from(pool: FromPool) -> Self {
+        match pool {
+            FromPool::Sapling => ShieldedPool::Sapling,
+            FromPool::Orchard => ShieldedPool::Orchard,
+            FromPool::Ironwood => ShieldedPool::Ironwood,
+        }
+    }
+}
+
+/// How the wallet chooses among the eligible notes that fund a payment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum NoteSelectionArg {
+    /// Spend the oldest eligible notes until their sum covers the payment.
+    #[default]
+    Accumulate,
+    /// Spend the oldest single note that covers the payment. Accumulate if no such note exists.
+    PreferSingle,
+}
+
+impl From<NoteSelectionArg> for NoteSelection {
+    fn from(selection: NoteSelectionArg) -> Self {
+        match selection {
+            NoteSelectionArg::Accumulate => NoteSelection::Accumulate,
+            NoteSelectionArg::PreferSingle => NoteSelection::PreferSingle,
+        }
+    }
+}
+
+/// The options that choose which notes fund a payment.
+#[derive(Debug, Clone, Args)]
+pub(crate) struct SpendPolicyArgs {
+    /// A shielded pool that the payment may spend notes from. Repeat the option to allow
+    /// several pools. Without the option, the payment may spend from every shielded pool.
+    #[arg(long = "from-pool", value_enum)]
+    from_pools: Vec<FromPool>,
+
+    /// How the wallet chooses among the eligible notes.
+    #[arg(long, value_enum, default_value_t = NoteSelectionArg::Accumulate)]
+    note_selection: NoteSelectionArg,
+}
+
+impl SpendPolicyArgs {
+    /// Returns the spend policy of these options.
+    ///
+    /// - Preconditions: None.
+    /// - Inputs: None.
+    /// - Outputs: a policy that permits the pools of `--from-pool`, or every shielded pool
+    ///   without the option, and the note selection of `--note-selection`. The policy permits
+    ///   no transparent spending: a payment does not spend transparent coins, which the wallet
+    ///   shields first.
+    /// - Side effects: None.
+    pub(crate) fn spend_policy(&self) -> SpendPolicy {
+        let pools = if self.from_pools.is_empty() {
+            SpendPolicy::default()
+        } else {
+            SpendPolicy::shielded_pools(self.from_pools.iter().copied().map(ShieldedPool::from))
+        };
+        pools.with_note_selection(self.note_selection.into())
+    }
 }
 
 impl Command {
@@ -73,9 +149,9 @@ impl Command {
             &mut db_data,
             account.id(),
             request,
-            self.target_note_count,
-            self.min_split_output_value,
+            split_policy(self.target_note_count, self.min_split_output_value)?,
             ConfirmationsPolicy::default(),
+            &self.spend_policy.spend_policy(),
             None,
         )?;
 
@@ -86,14 +162,32 @@ impl Command {
     }
 }
 
+/// Returns the change-splitting policy of the note-management options.
+///
+/// - Preconditions: None.
+/// - Inputs: `target_note_count` is the number of notes to maintain in the wallet.
+///   `min_split_output_value` is the minimum value of a split change output, in zatoshis.
+/// - Outputs: the policy, or an error if `target_note_count` is zero or
+///   `min_split_output_value` is above the maximum money supply.
+/// - Side effects: None.
+pub(super) fn split_policy(
+    target_note_count: usize,
+    min_split_output_value: u64,
+) -> anyhow::Result<SplitPolicy> {
+    Ok(SplitPolicy::with_min_output_value(
+        NonZeroUsize::new(target_note_count).ok_or(anyhow!("target note count must be nonzero"))?,
+        Zatoshis::from_u64(min_split_output_value)?,
+    ))
+}
+
 /// Share receiver selection and transaction version handling between `propose`, `send` and `pay`.
 pub(super) fn propose_payment(
     db_data: &mut WalletDb<rusqlite::Connection, impl Parameters, impl Clock, impl rand::Rng>,
     account: AccountUuid,
     request: TransactionRequest,
-    target_note_count: usize,
-    min_split_output_value: u64,
+    split_policy: SplitPolicy,
     confirmations_policy: ConfirmationsPolicy,
+    spend_policy: &SpendPolicy,
     tx_version: Option<TxVersion>,
 ) -> anyhow::Result<Proposal<StandardFeeRule, ReceivedNoteId>> {
     let change_strategy = MultiOutputChangeStrategy::new(
@@ -101,11 +195,7 @@ pub(super) fn propose_payment(
         None,
         ShieldedPool::Orchard,
         DustOutputPolicy::default(),
-        SplitPolicy::with_min_output_value(
-            NonZeroUsize::new(target_note_count)
-                .ok_or(anyhow!("target note count must be nonzero"))?,
-            Zatoshis::from_u64(min_split_output_value)?,
-        ),
+        split_policy,
     );
     let input_selector = GreedyInputSelector::new();
 
@@ -118,9 +208,7 @@ pub(super) fn propose_payment(
         &change_strategy,
         request,
         confirmations_policy,
-        // Preserve the pre-upgrade behavior: transfers never spend
-        // transparent UTXOs; they must be shielded first.
-        &SpendPolicy::default(),
+        spend_policy,
         MaxTransactionSize::ZIP_273_DEFAULT,
         None,
         tx_version,
@@ -183,9 +271,9 @@ mod tests {
                 db.db_mut(),
                 account.id(),
                 request.clone(),
-                4,
-                10_000_000,
+                split_policy(4, 10_000_000).unwrap(),
                 ConfirmationsPolicy::default(),
+                &SpendPolicy::default(),
                 version,
             )
         };

@@ -6,10 +6,14 @@ use uuid::Uuid;
 
 use zip321::TransactionRequest;
 
+use zcash_client_backend::data_api::wallet::input_selection::SpendPolicy;
 use zcash_primitives::transaction::TxVersion;
 
 use crate::{
-    commands::wallet::send::{PaymentContext, pay},
+    commands::wallet::{
+        propose::SpendPolicyArgs,
+        send::{PaymentContext, pay},
+    },
     remote::ConnectionArgs,
 };
 
@@ -45,6 +49,9 @@ pub(crate) struct Command {
     /// Do not require confirmation after inspection of the generated proposal
     #[arg(long)]
     disable_confirmation: bool,
+
+    #[command(flatten)]
+    spend_policy: SpendPolicyArgs,
 }
 
 impl PaymentContext for Command {
@@ -75,6 +82,10 @@ impl PaymentContext for Command {
 
     fn tx_version(&self) -> Option<TxVersion> {
         None
+    }
+
+    fn spend_policy(&self) -> SpendPolicy {
+        self.spend_policy.spend_policy()
     }
 }
 
