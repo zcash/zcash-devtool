@@ -8,10 +8,12 @@ use zcash_address::ZcashAddress;
 use zcash_client_backend::{
     data_api::{
         Account as _,
+        error::Error as WalletError,
         wallet::{
             ConfirmationsPolicy,
             input_selection::{
-                GreedyInputSelector, NoteSelection, SpendPolicy, TransparentSpendPolicy,
+                GreedyInputSelector, GreedyInputSelectorError, NoteSelection, SpendPolicy,
+                TransparentSpendPolicy,
             },
             propose_transfer,
         },
@@ -265,7 +267,8 @@ pub(crate) fn split_policy(
     ))
 }
 
-/// Share receiver selection and transaction version handling between `propose`, `send` and `pay`.
+/// Proposes a payment with the change strategy and funding policy shared by `wallet propose`,
+/// `wallet send`, `wallet pay` and `pczt create`.
 pub(crate) fn propose_payment(
     db_data: &mut WalletDb<
         rusqlite::Connection,
@@ -291,7 +294,7 @@ pub(crate) fn propose_payment(
     let input_selector = GreedyInputSelector::new();
 
     let params = db_data.params().clone();
-    Ok(propose_transfer(
+    propose_transfer(
         db_data,
         &params,
         account,
@@ -304,7 +307,21 @@ pub(crate) fn propose_payment(
         None,
         tx_version,
     )
-    .map_err(error::Error::from)?)
+    .map_err(|e| {
+        let pq_only = matches!(
+            &e,
+            WalletError::NoteSelection(GreedyInputSelectorError::UnsupportedAddress(ua))
+                if ua.has_zip273() && !ua.has_orchard() && !ua.has_sapling()
+        );
+        let e = anyhow::Error::from(error::Error::from(e));
+        if pq_only {
+            e.context(
+                "This address can only be paid by a version 7 transaction, which is not valid until NU8 activates.",
+            )
+        } else {
+            e
+        }
+    })
 }
 
 #[cfg(test)]
@@ -318,7 +335,6 @@ mod tests {
         data_api::{
             WalletRead as _,
             testing::{TestBuilder, pool::dsl::TestDsl, sapling::SaplingPoolTester},
-            wallet::input_selection::GreedyInputSelectorError,
         },
         proposal::ProposalError,
         wallet::OvkPolicy,
@@ -370,6 +386,7 @@ mod tests {
         };
 
         let error = propose(state.wallet_mut(), None).unwrap_err();
+        assert!(error.to_string().contains("not valid until NU8 activates"));
         assert!(matches!(
             error.downcast_ref::<error::Error>(),
             Some(error::Error::Wallet(error::WalletErrorT::NoteSelection(
@@ -407,5 +424,56 @@ mod tests {
             pq::Commitment::from_bytes(*receiver.commitment()),
         );
         assert_eq!(bundle.pq_outputs(), &[expected]);
+    }
+
+    #[test]
+    fn nu8_hint_is_only_for_an_address_without_a_shielded_receiver() {
+        let network = TestBuilder::DEFAULT_NETWORK;
+        let mut state = TestDsl::from(
+            TestBuilder::new()
+                .with_data_store_factory(TestDbFactory::default())
+                .with_block_cache(BlockCache::new())
+                .with_network(network)
+                .with_account_from_sapling_activation(BlockHash([0; 32])),
+        )
+        .build::<SaplingPoolTester>();
+        state.add_a_single_note_checking_balance(Zatoshis::const_from_u64(60_000));
+        state.add_empty_blocks(10);
+
+        let account = state.get_account();
+        let orchard = account
+            .usk()
+            .to_unified_full_viewing_key()
+            .orchard()
+            .unwrap()
+            .address_at(0u32, zip32::Scope::External);
+        let receiver = Zip273Receiver::from_parts(Zip273Scheme::BONSAI, [0x5a; 32]);
+        let address = UnifiedAddress::from_zip273_receiver(Some(orchard), receiver, None, None)
+            .encode(&network);
+        let request =
+            TransactionRequest::from_uri(&format!("zcash:{address}?amount=0.0001")).unwrap();
+        let mut propose = |version| {
+            propose_payment(
+                state.wallet_mut().db_mut(),
+                account.id(),
+                request.clone(),
+                split_policy(4, 10_000_000).unwrap(),
+                ConfirmationsPolicy::default(),
+                &FundingPolicy::default(),
+                version,
+            )
+        };
+
+        // A version 4 transaction cannot pay the Orchard receiver, but a version 5
+        // transaction can, before NU8.
+        let error = propose(Some(TxVersion::V4)).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<error::Error>(),
+            Some(error::Error::Wallet(error::WalletErrorT::NoteSelection(
+                GreedyInputSelectorError::UnsupportedAddress(_)
+            )))
+        ));
+        assert!(!error.to_string().contains("NU8"));
+        assert!(propose(Some(TxVersion::V5)).is_ok());
     }
 }
