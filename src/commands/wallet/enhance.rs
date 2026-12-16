@@ -138,14 +138,23 @@ impl Command {
                         }
                     }
                     TransactionDataRequest::TransactionsInvolvingAddress(tia) => 'request: {
-                        // lightwalletd finds transactions by a P2PKH or P2SH address. It has
-                        // no query for a post-quantum receiver.
-                        let Some(address) = tia.address().legacy().map(|a| a.encode(&params))
-                        else {
-                            warn!(
-                                "Skipping a request for the transactions of a post-quantum receiver: lightwalletd cannot answer it"
-                            );
-                            break 'request;
+                        // lightwalletd finds the transactions of a P2PKH or P2SH address by
+                        // its transparent address, and those of a post-quantum receiver by
+                        // the post-quantum-only Unified Address of the receiver.
+                        let address = match (tia.address().legacy(), tia.address().pq_p2sh()) {
+                            (Some(address), _) => address.encode(&params),
+                            (None, Some(pq)) => {
+                                zcash_keys::address::UnifiedAddress::from_pq_p2sh_receiver(
+                                    None, *pq, None, None,
+                                )
+                                .encode(&params)
+                            }
+                            (None, None) => {
+                                warn!(
+                                    "Skipping a request for the transactions of a transparent receiver of an unknown kind"
+                                );
+                                break 'request;
+                            }
                         };
                         let request = service::TransparentAddressBlockFilter {
                             address: address.clone(),
