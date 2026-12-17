@@ -19,6 +19,7 @@ use zcash_client_backend::{
         },
     },
     fees::StandardFeeRule,
+    proposal::MaxTransactionSize,
     wallet::OvkPolicy,
 };
 use zcash_client_sqlite::{WalletDb, util::SystemClock};
@@ -95,6 +96,7 @@ impl Command {
             mode,
             ConfirmationsPolicy::default(),
             &LockedInputPolicy::Exclude,
+            MaxTransactionSize::ZIP_273_DEFAULT,
             None,
         )
         .map_err(error::Error::SendMax)?;

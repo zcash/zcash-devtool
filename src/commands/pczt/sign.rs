@@ -158,8 +158,8 @@ impl Command {
             .map_err(|e| anyhow!("Invalid PCZT: {:?}", e))?
             .finish();
 
-        let mut signer =
-            Signer::new(pczt).map_err(|e| anyhow!("Failed to initialize Signer: {:?}", e))?;
+        let mut signer = Signer::new(pczt, params.network_type())
+            .map_err(|e| anyhow!("Failed to initialize Signer: {:?}", e))?;
         for (account_index, spends) in keys {
             let usk = UnifiedSpendingKey::from_seed(&params, seed.expose_secret(), account_index)?;
             let msk =

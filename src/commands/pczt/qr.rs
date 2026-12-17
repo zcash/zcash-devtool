@@ -21,8 +21,10 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, Stdout, stdin, stdout},
 };
 
+use zcash_protocol::consensus::{NetworkType, Parameters};
+
 use super::qr_density::QrDensity;
-use crate::ShutdownListener;
+use crate::{ShutdownListener, data::Network};
 
 #[cfg(feature = "tui")]
 use crate::tui::Tui;
@@ -463,6 +465,13 @@ pub(crate) struct ReceiveBatch {
     #[arg(long = "pczt", required = true, num_args = 1..)]
     pczts: Vec<PathBuf>,
 
+    /// The network of the PCZTs: "main", "test" or "regtest" (requires the `regtest_support`
+    /// feature). The Signer refuses a PCZT whose coin type or recipient addresses are not of
+    /// this network.
+    #[arg(short, long)]
+    #[arg(value_parser = Network::parse)]
+    network: Network,
+
     /// Instead of overwriting each --pczt file in place, write the signed PCZT alongside it
     /// with this suffix appended to the filename (e.g. ".signed" writes "0.pczt.signed").
     #[arg(long)]
@@ -522,7 +531,13 @@ impl ReceiveBatch {
         // No expected request id to check against -- `from-qr-batch` is a standalone command
         // that never saw the original `to-qr-batch` invocation's request id.
         let response = decode_batch_sig_result(&result_packet, None)?;
-        apply_batch_signatures_and_write(&self.pczts, pczts, &response, self.out_suffix.as_deref())
+        apply_batch_signatures_and_write(
+            &self.pczts,
+            pczts,
+            &response,
+            self.network.network_type(),
+            self.out_suffix.as_deref(),
+        )
     }
 }
 
@@ -535,6 +550,13 @@ pub(crate) struct BatchSign {
     /// PCZT once the device's response is decoded, unless --out-suffix is given.
     #[arg(long = "pczt", required = true, num_args = 1..)]
     pczts: Vec<PathBuf>,
+
+    /// The network of the PCZTs: "main", "test" or "regtest" (requires the `regtest_support`
+    /// feature). The Signer refuses a PCZT whose coin type or recipient addresses are not of
+    /// this network.
+    #[arg(short, long)]
+    #[arg(value_parser = Network::parse)]
+    network: Network,
 
     /// Instead of overwriting each --pczt file in place, write the signed PCZT alongside it
     /// with this suffix appended to the filename (e.g. ".signed" writes "0.pczt.signed").
@@ -662,6 +684,7 @@ impl BatchSign {
             &self.pczts,
             original_pczts,
             &response,
+            self.network.network_type(),
             self.out_suffix.as_deref(),
         )
     }
@@ -726,6 +749,7 @@ fn apply_batch_signatures_and_write(
     paths: &[PathBuf],
     pczts: Vec<Pczt>,
     response: &BatchSignResponse,
+    network: NetworkType,
     out_suffix: Option<&str>,
 ) -> anyhow::Result<()> {
     if response.signatures().len() != pczts.len() {
@@ -738,8 +762,8 @@ fn apply_batch_signatures_and_write(
     }
 
     for ((path, pczt), signatures) in paths.iter().zip(pczts).zip(response.signatures().iter()) {
-        let mut signer =
-            Signer::new(pczt).map_err(|e| anyhow!("Failed to load {}: {:?}", path.display(), e))?;
+        let mut signer = Signer::new(pczt, network)
+            .map_err(|e| anyhow!("Failed to load {}: {:?}", path.display(), e))?;
         for signature in signatures {
             signer
                 .apply_orchard_spend_auth_signature(signature)

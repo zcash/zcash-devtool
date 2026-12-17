@@ -19,11 +19,11 @@ use zcash_primitives::transaction::{
     TxVersion,
     txid::{TxIdDigester, to_txid},
 };
-use zcash_protocol::consensus::{NetworkConstants, Parameters};
+use zcash_protocol::consensus::{NetworkConstants, NetworkType, Parameters};
 use zcash_script::solver;
 use zip32::fingerprint::SeedFingerprint;
 
-use crate::config::WalletConfig;
+use crate::{config::WalletConfig, data::Network};
 
 // Options accepted for the `pczt inspect` command
 #[derive(Debug, Args)]
@@ -34,6 +34,13 @@ pub(crate) struct Command {
 
     /// Path to a file from which to read the PCZT. If not provided, reads from stdin.
     input: Option<PathBuf>,
+
+    /// The network of the PCZT: "main", "test" or "regtest" (requires the `regtest_support`
+    /// feature). If unset, the command uses the network of the wallet. Without a network,
+    /// the command does not compute the signature hashes.
+    #[arg(short, long)]
+    #[arg(value_parser = Network::parse)]
+    network: Option<Network>,
 }
 
 impl Command {
@@ -361,11 +368,24 @@ impl Command {
         print_orchard_style_actions("Orchard", &orchard_actions);
         print_orchard_style_actions("Ironwood", &ironwood_actions);
 
-        print_transaction_digests(pczt, transparent_inputs.len())
+        let network = self
+            .network
+            .as_ref()
+            .map(Parameters::network_type)
+            .or_else(|| {
+                config
+                    .as_ref()
+                    .map(|config| config.network().network_type())
+            });
+        print_transaction_digests(pczt, transparent_inputs.len(), network)
     }
 }
 
-fn print_transaction_digests(pczt: Pczt, transparent_input_count: usize) -> anyhow::Result<()> {
+fn print_transaction_digests(
+    pczt: Pczt,
+    transparent_input_count: usize,
+    network: Option<NetworkType>,
+) -> anyhow::Result<()> {
     let tx_data = match pczt.clone().into_effects() {
         Ok(tx_data) => tx_data,
         Err(error) => {
@@ -389,7 +409,11 @@ fn print_transaction_digests(pczt: Pczt, transparent_input_count: usize) -> anyh
     if !has_shared_shielded_sighash && transparent_input_count == 0 {
         return Ok(());
     }
-    let signer = match Signer::new(pczt) {
+    let Some(network) = network else {
+        println!("Could not compute signature hashes: pass --network, or inspect with a wallet");
+        return Ok(());
+    };
+    let signer = match Signer::new(pczt, network) {
         // Inspection can display all supported legacy hash types. The signer still
         // enforces SIGHASH_ALL for v7, and signature import keeps its stricter policy.
         Ok(signer) => signer.with_transparent_sighash_policy(SighashPolicy::ANY),

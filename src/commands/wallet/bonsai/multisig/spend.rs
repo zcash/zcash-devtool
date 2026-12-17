@@ -826,7 +826,8 @@ fn sign_to_file(
         return Err(SpendError::NotConfirmed.into());
     }
 
-    let mut signer = Signer::new(pczt).map_err(pczt_error("checking the PCZT"))?;
+    let mut signer = Signer::new(pczt, wallet.network.network_type())
+        .map_err(pczt_error("checking the PCZT"))?;
     signer
         .sign_pq_keys(&selections, keys.pczt_signer())
         .map_err(pczt_error("signing"))?;
@@ -1255,6 +1256,7 @@ mod tests {
             script: vec![],
             value_zat,
             height: 7,
+            ..Default::default()
         };
         let (outpoint, value) = server_coin(&reply(vec![9; 32], 3, 50_000)).unwrap();
         assert_eq!(outpoint, OutPoint::new([9; 32], 3));

@@ -20,6 +20,7 @@ use zcash_client_backend::{
         },
     },
     fees::{DustOutputPolicy, SplitPolicy, StandardFeeRule, standard::MultiOutputChangeStrategy},
+    proposal::MaxTransactionSize,
     wallet::OvkPolicy,
 };
 use zcash_client_sqlite::{WalletDb, util::SystemClock};
@@ -91,11 +92,14 @@ impl Command {
         let confirmations_policy = ConfirmationsPolicy::MIN;
         let transparent_balances =
             db_data.get_transparent_balances(account.id(), target_height, confirmations_policy)?;
-        let from_addrs = transparent_balances
+        // This command shields P2PKH and P2SH coins only.
+        let from_receivers = transparent_balances
             .into_keys()
-            // `propose_shielding` spends P2PKH and P2SH coins only.
-            .filter_map(|receiver| receiver.legacy().copied())
-            .filter(|a| addresses.is_empty() || addresses.contains(a))
+            .filter(|receiver| {
+                receiver
+                    .legacy()
+                    .is_some_and(|a| addresses.is_empty() || addresses.contains(a))
+            })
             .collect::<Vec<_>>();
 
         let proposal = propose_shielding(
@@ -104,10 +108,11 @@ impl Command {
             &input_selector,
             &change_strategy,
             Zatoshis::ZERO,
-            &from_addrs,
+            &from_receivers,
             account.id(),
             confirmations_policy,
             CoinbaseFilter::AllTransparentOutputs,
+            MaxTransactionSize::ZIP_273_DEFAULT,
             None,
         )
         .map_err(error::Error::Shield)?;

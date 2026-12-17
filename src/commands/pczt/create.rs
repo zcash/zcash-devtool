@@ -21,6 +21,7 @@ use zcash_client_backend::{
         },
     },
     fees::{DustOutputPolicy, SplitPolicy, StandardFeeRule, standard::MultiOutputChangeStrategy},
+    proposal::MaxTransactionSize,
     wallet::OvkPolicy,
 };
 use zcash_client_sqlite::{WalletDb, util::SystemClock};
@@ -117,6 +118,7 @@ impl Command {
             // Preserve the pre-upgrade behavior: transfers never spend
             // transparent UTXOs; they must be shielded first.
             &SpendPolicy::default(),
+            MaxTransactionSize::ZIP_273_DEFAULT,
             None,
             None,
         )

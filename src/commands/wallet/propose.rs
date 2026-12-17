@@ -15,7 +15,7 @@ use zcash_client_backend::{
         },
     },
     fees::{DustOutputPolicy, SplitPolicy, StandardFeeRule, standard::MultiOutputChangeStrategy},
-    proposal::Proposal,
+    proposal::{MaxTransactionSize, Proposal},
 };
 use zcash_client_sqlite::{
     AccountUuid, ReceivedNoteId, WalletDb,
@@ -121,6 +121,7 @@ pub(super) fn propose_payment(
         // Preserve the pre-upgrade behavior: transfers never spend
         // transparent UTXOs; they must be shielded first.
         &SpendPolicy::default(),
+        MaxTransactionSize::ZIP_273_DEFAULT,
         None,
         tx_version,
     )
