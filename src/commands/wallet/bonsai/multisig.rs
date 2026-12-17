@@ -100,7 +100,8 @@ pub(crate) enum Command {
     /// `wallet send` with its address.
     Propose(spend::Propose),
     /// Add this cosigner's signature to a PCZT that spends coins of a threshold wallet.
-    /// This wallet signs only coins of the given policy.
+    /// This wallet signs only coins of the given policy. The command shows the payments
+    /// and the fee, and asks before it signs; `--yes` skips the question.
     Sign(spend::Sign),
     /// Make the transaction from the signed copies of a PCZT, when enough cosigners
     /// signed. With `--broadcast`, also submit it.

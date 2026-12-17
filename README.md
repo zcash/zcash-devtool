@@ -184,7 +184,8 @@ zcash-devtool wallet -w "$wallet" send -i "$identity" --address "$threshold_addr
 zcash-devtool wallet -w "$wallet" bonsai multisig propose treasury.policy --index 0 \
   --address "$recipient" --out spend.pczt -s "$server"
 # 8. Each signing cosigner signs its own copy. The command signs only coins of this policy
-#    for which the PCZT names this wallet's key, and shows each payment and the fee first.
+#    for which the PCZT names this wallet's key. It shows each payment and the fee first,
+#    and asks whether to sign. Without a yes, it writes nothing.
 zcash-devtool wallet -w "$wallet" bonsai multisig sign -i "$identity" treasury.policy spend.pczt \
   --out spend.alice.pczt
 # 9. Anyone gives k signed copies to finalize. The command merges them, makes the
@@ -197,9 +198,9 @@ Without `--broadcast`, `finalize` only writes the transaction file. Read the fil
 
 `propose` does not take the coins from the wallet: the wallet crates of librustzcash do not yet track the coins of a threshold wallet ([zcash/librustzcash#3662](https://github.com/zcash/librustzcash/issues/3662)). It asks the lightwallet server for the unspent coins of the address. The server gives the outpoint and the value of each coin, and the wallet computes the commitment from the policy. A signature commits to the value of the coin that it spends, so a value that the server states wrongly gives a transaction that the network refuses.
 
-`propose` gives each input a key origin for the key of each cosigner: the seed fingerprint of the cosigner and the path of the key. `sign` signs an input only if all of these hold: the input has a key origin for this wallet's key of the policy, the coin is the address of the policy at the key index of that origin, and the wallet's seed derives that key. `sign` then shows each output and the fee. An output is change only if it pays to the address of a coin of this policy that the transaction spends. `sign` shows every other output as a payment, with its address and amount. An output to another address of the policy is also a payment. It does not ask before it signs: if a payment is wrong, delete the signed file and do not give it to the other cosigners. `sign` refuses a PCZT with a Sapling, Orchard or Ironwood part, because it cannot show that part.
+`propose` gives each input a key origin for the key of each cosigner: the seed fingerprint of the cosigner and the path of the key. `sign` signs an input only if all of these hold: the input has a key origin for this wallet's key of the policy, the coin is the address of the policy at the key index of that origin, and the wallet's seed derives that key. `sign` then shows each output and the fee. An output is change only if it pays to the address of a coin of this policy that the transaction spends. `sign` shows every other output as a payment, with its address and amount. An output to another address of the policy is also a payment. `sign` then asks whether to sign, and the default answer is no. It signs and writes the signed file only after the answer `y` or `yes`. When its standard input is not a terminal, it refuses instead of waiting for an answer. `--yes` skips the question, for a script that checks the payments itself. `sign` refuses a PCZT with a Sapling, Orchard or Ironwood part, because it cannot show that part.
 
-The regtest test runs this whole flow with three wallets and a 2-of-3 policy, and checks that one signature is not sufficient. It needs the same Zebra and lightwalletd builds as the single-key test:
+The regtest test runs this whole flow with three wallets and a 2-of-3 policy, and checks that one signature is not sufficient. It passes `--yes` to `sign`, because it runs without a terminal. It needs the same Zebra and lightwalletd builds as the single-key test:
 
 ```sh
 cargo build --locked --features regtest_support

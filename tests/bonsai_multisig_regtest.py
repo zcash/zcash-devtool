@@ -296,7 +296,17 @@ ephemeral = true
 
     def sign(name):
         signed = directory / f"spend.{name}.pczt"
-        shown = multisig(name, "sign", "-i", identity(name), policy, proposal, "--out", signed)
+        # Without a terminal and without --yes, `sign` shows the payments, refuses and
+        # writes nothing.
+        unconfirmed = multisig(
+            name, "sign", "-i", identity(name), policy, proposal, "--out", signed, check=False,
+        )
+        assert unconfirmed.returncode != 0, unconfirmed.stdout
+        assert "not a terminal" in unconfirmed.stderr, unconfirmed.stderr
+        assert not signed.exists()
+        shown = multisig(
+            name, "sign", "-i", identity(name), policy, proposal, "--out", signed, "--yes",
+        )
         # ZIP 48: the signer shows each payment and the fee before it signs.
         assert f"zatoshis to {address}" in shown.stdout, shown.stdout
         assert "pays a fee of" in shown.stdout, shown.stdout

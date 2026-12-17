@@ -4,7 +4,8 @@
 //!   It needs no key. It asks a lightwallet server for the unspent coins of the address,
 //!   and gives each input a key origin for the key of each cosigner.
 //! - `sign` adds the signature of this cosigner to a copy of the PCZT. It finds its key of
-//!   each input by the key origin that names this wallet's seed.
+//!   each input by the key origin that names this wallet's seed. It shows the payments
+//!   and the fee, and it signs and writes the signed copy only after the user confirms.
 //! - `finalize` merges the signed copies and makes the transaction when enough cosigners
 //!   have signed. It writes the transaction to a file. With `--broadcast` it also submits
 //!   it to a lightwallet server; without it, `bonsai broadcast` submits the file.
@@ -17,7 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -46,7 +47,7 @@ use transparent::{
 };
 use zcash_client_backend::proto::service;
 use zcash_keys::{encoding::AddressCodec, keys::transparent::pq::PqKeyIndex};
-use zcash_primitives::transaction::{builder::PcztResult, fees::zip317};
+use zcash_primitives::transaction::{Transaction, builder::PcztResult, fees::zip317};
 use zcash_protocol::{
     consensus::{BlockHeight, NetworkConstants, NetworkUpgrade, Parameters},
     value::Zatoshis,
@@ -55,7 +56,8 @@ use zcash_script::script;
 use zip32::fingerprint::SeedFingerprint;
 
 use super::{
-    CosignerKeys, MessageType, MultisigError, Policy, SeedArgs, address, address_commitment,
+    CosignerKeys, MessageType, MultisigError, Policy, SeedArgs, WalletSeed, address,
+    address_commitment,
     keys::{address_body, pczt_key_origin, pq_address},
     messages::Cosigner,
     own_cosigner, read_message,
@@ -65,6 +67,7 @@ use super::{
 use crate::{
     commands::wallet::bonsai::{BroadcastArgs, export_transaction, transparent_builder},
     config::WalletConfig,
+    data::Network,
     remote::ConnectionArgs,
 };
 
@@ -139,6 +142,18 @@ pub(crate) enum SpendError {
         /// The key index that the origin names.
         index: u32,
     },
+    /// The standard input is not a terminal and `--yes` is absent, so `sign` cannot ask
+    /// for a confirmation.
+    #[error(
+        "the standard input is not a terminal, so this command cannot ask whether to sign; check the payments above, then run it again with --yes"
+    )]
+    NotATerminal,
+    /// The answer to the confirmation question could not be read.
+    #[error("reading the answer failed: {0}")]
+    AnswerUnreadable(String),
+    /// The user did not answer yes to the confirmation question.
+    #[error("you did not confirm the payments; nothing was signed and no file was written")]
+    NotConfirmed,
     /// librustzcash refused a step of the PCZT flow.
     #[error("{step}: {reason}")]
     Pczt {
@@ -454,6 +469,102 @@ fn server_coin(reply: &service::GetAddressUtxosReply) -> Result<(OutPoint, Zatos
     Ok((OutPoint::new(txid, index), value))
 }
 
+/// A PCZT that `propose` makes, with the amounts that it prints.
+struct Proposal {
+    /// The PCZT, with the key origins of every cosigner on every input.
+    pczt: Pczt,
+    /// The value of all coins that the PCZT spends.
+    total: Zatoshis,
+    /// The value that the PCZT pays to the recipient.
+    payment: Zatoshis,
+    /// The fee of the transaction.
+    fee: Zatoshis,
+}
+
+/// Builds the PCZT that spends `coins` to `destination`, minus the fee of ZIP 317.
+///
+/// - Inputs: `coins` holds the outpoint and the value of each coin to spend. Each coin
+///   is a coin of the address at `index` of `policy`. `target` is the height of the block
+///   that the transaction is for, on `network`.
+/// - Outputs: the PCZT, with a key origin for the key of each cosigner on every input,
+///   and its amounts. [`SpendError::ValueOverflow`] if the sum of the coins is too large,
+///   [`SpendError::CoinTooSmall`] if the coins cannot pay the fee and a positive payment,
+///   and [`SpendError::Pczt`] if librustzcash refuses a step.
+/// - Side effects: none.
+fn build_proposal(
+    network: Network,
+    target: BlockHeight,
+    policy: &Policy,
+    index: PqKeyIndex,
+    coins: &[(OutPoint, Zatoshis)],
+    destination: &TransparentAddress,
+) -> anyhow::Result<Proposal> {
+    let body =
+        address_body(policy, index).ok_or(MultisigError::NoAddressAtIndex(index.to_u32()))?;
+    let commitment = body.commitment();
+    let mut inputs = Vec::with_capacity(coins.len());
+    let mut total = Zatoshis::ZERO;
+    for (outpoint, value) in coins {
+        total = (total + *value).ok_or(SpendError::ValueOverflow)?;
+        let coin = pq::Output::new(*value, pq::Scheme::BONSAI, commitment);
+        // The record refuses a coin that does not commit to the body of this address.
+        inputs.push(
+            PqInputInfo::from_parts(outpoint.clone(), coin, body.to_body())
+                .map_err(|_| SpendError::CoinNotOfAddress(index.to_u32()))?,
+        );
+    }
+
+    let rule = zip317::FeeRule::standard();
+    let prepare = |value| -> anyhow::Result<_> {
+        let mut builder = transparent_builder(network, target)?;
+        for input in &inputs {
+            builder.add_transparent_pq_input(input.clone());
+        }
+        builder.add_transparent_output(destination, value)?;
+        Ok(builder)
+    };
+    let fee = prepare(Zatoshis::ZERO)?
+        .get_fee(&rule)
+        .map_err(pczt_error("calculating the fee"))?;
+    let payment = (total - fee)
+        .filter(|amount| *amount > Zatoshis::ZERO)
+        .ok_or(SpendError::CoinTooSmall)?;
+    let PcztResult { pczt_parts, .. } = prepare(payment)?
+        .build_for_pczt(UnwrapErr(SysRng), &rule)
+        .map_err(pczt_error("building the PCZT"))?;
+    let created = Creator::build_from_parts(pczt_parts).map_err(pczt_error("creating the PCZT"))?;
+    // ZIP 48 lets a cosigner sign an input only if the key-origin map of the input
+    // names its seed. The map of each input gets the origin of the key of each
+    // cosigner. Every input spends a coin of the same address, so the origins are the
+    // same.
+    let origins =
+        input_key_origins(policy, index).ok_or(MultisigError::NoAddressAtIndex(index.to_u32()))?;
+    let coin_type = network.coin_type();
+    let with_origins = Updater::new(created)
+        .map_err(pczt_error("checking the new PCZT"))?
+        .update_transparent_with(|mut updater| {
+            (0..inputs.len()).try_for_each(|position| {
+                updater.update_pq_input_with(position, |mut input| {
+                    origins
+                        .iter()
+                        .cloned()
+                        .try_for_each(|(key, origin)| input.set_key_origin(key, origin, coin_type))
+                })
+            })
+        })
+        .map_err(pczt_error("adding the key origins"))?
+        .finish();
+    let pczt = IoFinalizer::new(with_origins)
+        .finalize_io(UnwrapErr(SysRng))
+        .map_err(pczt_error("finalizing the inputs and outputs"))?;
+    Ok(Proposal {
+        pczt,
+        total,
+        payment,
+        fee,
+    })
+}
+
 impl Propose {
     /// Makes the PCZT that spends every unspent coin of one address of the threshold
     /// wallet to a legacy address.
@@ -470,8 +581,6 @@ impl Propose {
         let network = WalletConfig::read(wallet_dir)?.network();
         let policy = accepted_policy(&self.policy, wallet_dir)?;
         let index = address_index(&policy, self.index)?;
-        let body =
-            address_body(&policy, index).ok_or(MultisigError::NoAddressAtIndex(self.index))?;
         let group_address =
             address(&policy, index).ok_or(MultisigError::NoAddressAtIndex(self.index))?;
         let destination = TransparentAddress::decode(&network, &self.address)
@@ -506,70 +615,23 @@ impl Propose {
         if reported.is_empty() {
             return Err(SpendError::NoCoinAtAddress(self.index).into());
         }
-        let commitment = body.commitment();
-        let mut inputs = Vec::with_capacity(reported.len());
-        let mut total = Zatoshis::ZERO;
-        for reply in &reported {
-            let (outpoint, value) = server_coin(reply)?;
-            total = (total + value).ok_or(SpendError::ValueOverflow)?;
-            let coin = pq::Output::new(value, pq::Scheme::BONSAI, commitment);
-            // The record refuses a coin that does not commit to the body of this address.
-            inputs.push(
-                PqInputInfo::from_parts(outpoint, coin, body.to_body())
-                    .map_err(|_| SpendError::CoinNotOfAddress(self.index))?,
-            );
-        }
-
-        let rule = zip317::FeeRule::standard();
-        let prepare = |value| -> anyhow::Result<_> {
-            let mut builder = transparent_builder(network, target)?;
-            for input in &inputs {
-                builder.add_transparent_pq_input(input.clone());
-            }
-            builder.add_transparent_output(&destination, value)?;
-            Ok(builder)
-        };
-        let fee = prepare(Zatoshis::ZERO)?
-            .get_fee(&rule)
-            .map_err(pczt_error("calculating the fee"))?;
-        let value = (total - fee)
-            .filter(|amount| *amount > Zatoshis::ZERO)
-            .ok_or(SpendError::CoinTooSmall)?;
-        let PcztResult { pczt_parts, .. } = prepare(value)?
-            .build_for_pczt(UnwrapErr(SysRng), &rule)
-            .map_err(pczt_error("building the PCZT"))?;
-        let created =
-            Creator::build_from_parts(pczt_parts).map_err(pczt_error("creating the PCZT"))?;
-        // ZIP 48 lets a cosigner sign an input only if the key-origin map of the input
-        // names its seed. The map of each input gets the origin of the key of each
-        // cosigner. Every input spends a coin of the same address, so the origins are the
-        // same.
-        let origins =
-            input_key_origins(&policy, index).ok_or(MultisigError::NoAddressAtIndex(self.index))?;
-        let coin_type = network.coin_type();
-        let with_origins = Updater::new(created)
-            .map_err(pczt_error("checking the new PCZT"))?
-            .update_transparent_with(|mut updater| {
-                (0..inputs.len()).try_for_each(|position| {
-                    updater.update_pq_input_with(position, |mut input| {
-                        origins.iter().cloned().try_for_each(|(key, origin)| {
-                            input.set_key_origin(key, origin, coin_type)
-                        })
-                    })
-                })
-            })
-            .map_err(pczt_error("adding the key origins"))?
-            .finish();
-        let pczt = IoFinalizer::new(with_origins)
-            .finalize_io(UnwrapErr(SysRng))
-            .map_err(pczt_error("finalizing the inputs and outputs"))?;
+        let coins = reported
+            .iter()
+            .map(server_coin)
+            .collect::<Result<Vec<_>, _>>()?;
+        let Proposal {
+            pczt,
+            total,
+            payment,
+            fee,
+        } = build_proposal(network, target, &policy, index, &coins, &destination)?;
         println!(
             "Spends {} coin(s) with {} zatoshis at index {} of the threshold wallet {}.\nPays {} zatoshis to {}\nFee: {} zatoshis\nSignatures required: {} of {}",
-            inputs.len(),
+            coins.len(),
             total.into_u64(),
             self.index,
             policy.name(),
-            value.into_u64(),
+            payment.into_u64(),
             self.address,
             fee.into_u64(),
             policy.required(),
@@ -590,98 +652,187 @@ pub(crate) struct Sign {
     /// The new file to write: the PCZT with this cosigner's signatures.
     #[arg(long)]
     out: PathBuf,
+    /// Sign without asking. Without this option, the command asks whether to sign after
+    /// it shows the payments and the fee, and it refuses to sign when the standard input
+    /// is not a terminal.
+    #[arg(long)]
+    yes: bool,
+}
+
+/// How `sign` obtains the user's confirmation of the payments that it showed.
+pub(crate) trait Confirmation {
+    /// Returns whether the user confirms `question`. Any answer other than yes is a no.
+    fn confirm(&mut self, question: &str) -> Result<bool, SpendError>;
+}
+
+/// The confirmation that `--yes` gives in advance.
+struct ConfirmedInAdvance;
+
+impl Confirmation for ConfirmedInAdvance {
+    fn confirm(&mut self, _question: &str) -> Result<bool, SpendError> {
+        Ok(true)
+    }
+}
+
+/// Asks the user on the terminal, with [`ask`] on the standard input and output.
+struct TerminalConfirmation;
+
+impl Confirmation for TerminalConfirmation {
+    fn confirm(&mut self, question: &str) -> Result<bool, SpendError> {
+        let stdin = std::io::stdin();
+        ask(
+            stdin.is_terminal(),
+            &mut stdin.lock(),
+            &mut std::io::stdout(),
+            question,
+        )
+    }
+}
+
+/// Asks `question` on `output` and reads one line of answer from `input`. `y` and `yes`,
+/// in any case, confirm; every other answer, an empty line and the end of the input do
+/// not.
+///
+/// - Inputs: `input_is_terminal` tells whether a person types `input`.
+/// - Outputs: whether the user confirmed. [`SpendError::NotATerminal`] if
+///   `input_is_terminal` is false, so that a script without `--yes` stops instead of
+///   waiting for an answer. [`SpendError::AnswerUnreadable`] if writing the question or
+///   reading the answer fails.
+/// - Side effects: writes the question to `output` and reads a line from `input`, only if
+///   `input_is_terminal` is true.
+fn ask(
+    input_is_terminal: bool,
+    input: &mut impl std::io::BufRead,
+    output: &mut impl Write,
+    question: &str,
+) -> Result<bool, SpendError> {
+    if !input_is_terminal {
+        return Err(SpendError::NotATerminal);
+    }
+    let unreadable = |error: std::io::Error| SpendError::AnswerUnreadable(error.to_string());
+    write!(output, "{question} [y/N] ").map_err(unreadable)?;
+    output.flush().map_err(unreadable)?;
+    let mut answer = String::new();
+    input.read_line(&mut answer).map_err(unreadable)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
 }
 
 impl Sign {
     pub(super) fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
         let wallet = self.seed.load(wallet_dir)?;
         let policy = accepted_policy(&self.policy, wallet_dir)?;
-        let own = own_cosigner(&policy, &wallet.fingerprint)?;
         let pczt = read_pczt(&self.pczt)?;
-
-        // Read the commitment and the key-origin map of each post-quantum input. The
-        // Verifier role parses the transparent part, so it refuses a post-quantum coin
-        // with a format or a scheme that librustzcash does not support.
-        let mut inputs = Vec::new();
-        Verifier::new(pczt.clone())
-            .map_err(pczt_error("checking the PCZT"))?
-            .with_transparent::<std::convert::Infallible, _>(|bundle| {
-                inputs = bundle
-                    .pq_inputs()
-                    .iter()
-                    .map(|input| (*input.commitment(), input.key_origins().clone()))
-                    .collect();
-                Ok(())
-            })
-            .map_err(pczt_error("reading the inputs of the PCZT"))?;
-        if inputs.is_empty() {
-            return Err(SpendError::NoPqInput.into());
+        if self.yes {
+            sign_to_file(&wallet, &policy, pczt, &mut ConfirmedInAdvance, &self.out)
+        } else {
+            sign_to_file(&wallet, &policy, pczt, &mut TerminalConfirmation, &self.out)
         }
-
-        // This wallet signs only coins of this policy. ZIP 48 gives the conditions for
-        // each input:
-        // - the key-origin map of the input has an entry for a key of this cosigner;
-        // - the coin commits to the threshold body of the policy at the key index of
-        //   that entry;
-        // - this wallet's seed derives the key of that entry.
-        let mut keys = CosignerKeys::new(
-            wallet.seed.expose_secret(),
-            wallet.network.network_type(),
-            own.id().account(),
-        )
-        .map_err(MultisigError::from)?;
-        let mut selections = Vec::with_capacity(inputs.len());
-        let mut spent = Vec::with_capacity(inputs.len());
-        for (position, ((commitment, key_origins), coin)) in inputs
-            .iter()
-            .zip(pczt.transparent().pq_inputs())
-            .enumerate()
-        {
-            let (index, key) = own_key_of_input(
-                &keys,
-                &wallet.fingerprint,
-                &policy,
-                own,
-                position,
-                commitment,
-                key_origins,
-            )?;
-            // librustzcash derives the key at the origin and compares it with `key`.
-            keys.register_origins(key_origins)
-                .map_err(MultisigError::from)?;
-            selections.push((position, key));
-            spent.push(SpentCoin {
-                index,
-                format: *coin.format(),
-                scheme: *coin.scheme(),
-                commitment: *coin.commitment(),
-            });
-        }
-
-        // ZIP 48: show every output that is not change, so that the cosigner can check the
-        // payment itself. The proposer is the party that this check protects against.
-        let (outputs, fee) = shown_outputs(&pczt, &spent, &wallet.network)?;
-        println!("This transaction:");
-        for output in &outputs {
-            println!("- {output}");
-        }
-        println!("- pays a fee of {fee} zatoshis");
-        println!(
-            "Check each payment. If one is wrong, delete the signed file and do not give it to the other cosigners."
-        );
-
-        let mut signer = Signer::new(pczt).map_err(pczt_error("checking the PCZT"))?;
-        signer
-            .sign_pq_keys(&selections, keys.pczt_signer())
-            .map_err(pczt_error("signing"))?;
-        println!(
-            "{} signed {} input(s) of the threshold wallet {}.",
-            own.name(),
-            selections.len(),
-            policy.name()
-        );
-        write_pczt(signer.finish(), &self.out)
     }
+}
+
+/// Signs `pczt` with the keys of this cosigner, after the user confirms the payments, and
+/// writes the signed copy to `out`.
+///
+/// - Inputs: `wallet` holds the seed of this cosigner, and `policy` is a policy that the
+///   wallet accepted. `confirmation` obtains the user's answer.
+/// - Outputs: an error if an input or an output of the PCZT fails a check of ZIP 48, if
+///   the user does not confirm ([`SpendError::NotConfirmed`]), if `confirmation` cannot
+///   ask, or if `out` exists.
+/// - Side effects: prints the outputs and the fee, asks through `confirmation`, and
+///   creates `out` only after the user confirmed.
+fn sign_to_file(
+    wallet: &WalletSeed,
+    policy: &Policy,
+    pczt: Pczt,
+    confirmation: &mut impl Confirmation,
+    out: &Path,
+) -> anyhow::Result<()> {
+    let own = own_cosigner(policy, &wallet.fingerprint)?;
+    // Read the commitment and the key-origin map of each post-quantum input. The
+    // Verifier role parses the transparent part, so it refuses a post-quantum coin
+    // with a format or a scheme that librustzcash does not support.
+    let mut inputs = Vec::new();
+    Verifier::new(pczt.clone())
+        .map_err(pczt_error("checking the PCZT"))?
+        .with_transparent::<std::convert::Infallible, _>(|bundle| {
+            inputs = bundle
+                .pq_inputs()
+                .iter()
+                .map(|input| (*input.commitment(), input.key_origins().clone()))
+                .collect();
+            Ok(())
+        })
+        .map_err(pczt_error("reading the inputs of the PCZT"))?;
+    if inputs.is_empty() {
+        return Err(SpendError::NoPqInput.into());
+    }
+
+    // This wallet signs only coins of this policy. ZIP 48 gives the conditions for
+    // each input:
+    // - the key-origin map of the input has an entry for a key of this cosigner;
+    // - the coin commits to the threshold body of the policy at the key index of
+    //   that entry;
+    // - this wallet's seed derives the key of that entry.
+    let mut keys = CosignerKeys::new(
+        wallet.seed.expose_secret(),
+        wallet.network.network_type(),
+        own.id().account(),
+    )
+    .map_err(MultisigError::from)?;
+    let mut selections = Vec::with_capacity(inputs.len());
+    let mut spent = Vec::with_capacity(inputs.len());
+    for (position, ((commitment, key_origins), coin)) in inputs
+        .iter()
+        .zip(pczt.transparent().pq_inputs())
+        .enumerate()
+    {
+        let (index, key) = own_key_of_input(
+            &keys,
+            &wallet.fingerprint,
+            policy,
+            own,
+            position,
+            commitment,
+            key_origins,
+        )?;
+        // librustzcash derives the key at the origin and compares it with `key`.
+        keys.register_origins(key_origins)
+            .map_err(MultisigError::from)?;
+        selections.push((position, key));
+        spent.push(SpentCoin {
+            index,
+            format: *coin.format(),
+            scheme: *coin.scheme(),
+            commitment: *coin.commitment(),
+        });
+    }
+
+    // ZIP 48: show every output that is not change, so that the cosigner can check the
+    // payment itself. The proposer is the party that this check protects against.
+    let (outputs, fee) = shown_outputs(&pczt, &spent, &wallet.network)?;
+    println!("This transaction:");
+    for output in &outputs {
+        println!("- {output}");
+    }
+    println!("- pays a fee of {fee} zatoshis");
+    if !confirmation.confirm("Sign this transaction?")? {
+        return Err(SpendError::NotConfirmed.into());
+    }
+
+    let mut signer = Signer::new(pczt).map_err(pczt_error("checking the PCZT"))?;
+    signer
+        .sign_pq_keys(&selections, keys.pczt_signer())
+        .map_err(pczt_error("signing"))?;
+    println!(
+        "{} signed {} input(s) of the threshold wallet {}.",
+        own.name(),
+        selections.len(),
+        policy.name()
+    );
+    write_pczt(signer.finish(), out)
 }
 
 #[derive(Debug, Args)]
@@ -697,23 +848,33 @@ pub(crate) struct Finalize {
     broadcast: BroadcastArgs,
 }
 
+/// Merges the signed copies of one PCZT and makes the transaction.
+///
+/// - Outputs: the transaction. [`SpendError::Pczt`] if the copies are not copies of one
+///   PCZT, if an input has fewer signatures than its threshold, or if librustzcash refuses
+///   another step.
+/// - Side effects: none.
+fn finalize_copies(copies: Vec<Pczt>) -> Result<Transaction, SpendError> {
+    let pczt = Combiner::new(copies).combine().map_err(pczt_error(
+        "merging the signed copies (are they copies of one PCZT?)",
+    ))?;
+    let finalized = SpendFinalizer::new(pczt)
+        .finalize_spends()
+        .map_err(pczt_error(
+            "finalizing the spends (are enough signatures present?)",
+        ))?;
+    TransactionExtractor::new(finalized)
+        .extract(UnwrapErr(SysRng))
+        .map_err(pczt_error("extracting the transaction"))
+}
+
 impl Finalize {
     pub(super) async fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
         let mut copies = Vec::with_capacity(self.pczts.len());
         for path in &self.pczts {
             copies.push(read_pczt(path)?);
         }
-        let pczt = Combiner::new(copies).combine().map_err(pczt_error(
-            "merging the signed copies (are they copies of one PCZT?)",
-        ))?;
-        let finalized = SpendFinalizer::new(pczt)
-            .finalize_spends()
-            .map_err(pczt_error(
-                "finalizing the spends (are enough signatures present?)",
-            ))?;
-        let tx = TransactionExtractor::new(finalized)
-            .extract(UnwrapErr(SysRng))
-            .map_err(pczt_error("extracting the transaction"))?;
+        let tx = finalize_copies(copies)?;
         export_transaction(&tx, &self.output)?;
         println!("Transaction ID: {}", tx.txid());
         self.broadcast.submit(&tx, wallet_dir).await
@@ -726,18 +887,146 @@ mod tests {
 
     use std::collections::BTreeMap;
 
-    use zcash_protocol::consensus::NetworkType;
+    use pczt::Pczt;
+    use secrecy::SecretVec;
+    use transparent::address::TransparentAddress;
+    use zcash_protocol::consensus::{NetworkType, NetworkUpgrade, Parameters};
     use zip32::{AccountId, fingerprint::SeedFingerprint};
 
     use super::{
-        OutPoint, PUBLIC_KEY_BYTES, PcztKeyOrigin, SpendError, SpentCoin, Zatoshis, change_index,
-        input_key_origins, own_key_of_input, server_coin, service,
+        Confirmation, OutPoint, PUBLIC_KEY_BYTES, PcztKeyOrigin, SpendError, SpentCoin, Zatoshis,
+        ask, build_proposal, change_index, input_key_origins, own_key_of_input, server_coin,
+        service, sign_to_file,
     };
     use crate::commands::wallet::bonsai::multisig::{
-        CosignerKeys, address_commitment,
+        CosignerKeys, Policy, WalletSeed, address_commitment,
         messages::tests::{VECTOR, key, vector_policy},
         own_cosigner,
     };
+    use crate::data::Network;
+
+    /// The Testnet wallet whose seed is 32 copies of `seed_byte`.
+    fn wallet(seed_byte: u8) -> WalletSeed {
+        let seed = [seed_byte; 32];
+        WalletSeed {
+            network: Network::Test,
+            account: AccountId::ZERO,
+            fingerprint: SeedFingerprint::from_seed(&seed).unwrap(),
+            seed: SecretVec::new(seed.to_vec()),
+        }
+    }
+
+    /// The legacy address that the test proposals pay to.
+    const RECIPIENT: TransparentAddress = TransparentAddress::PublicKeyHash([7; 20]);
+
+    /// A PCZT that spends one coin of 1 ZEC at the address at index 0 of `policy` to
+    /// [`RECIPIENT`], on Testnet at the activation height of NU8.
+    fn proposal(policy: &Policy) -> Pczt {
+        let target = Network::Test
+            .activation_height(NetworkUpgrade::Nu8)
+            .unwrap();
+        let coin = (
+            OutPoint::new([5; 32], 1),
+            Zatoshis::const_from_u64(100_000_000),
+        );
+        build_proposal(
+            Network::Test,
+            target,
+            policy,
+            PqKeyIndex::ZERO,
+            &[coin],
+            &RECIPIENT,
+        )
+        .unwrap()
+        .pczt
+    }
+
+    /// A confirmation that gives a fixed answer, and records the questions.
+    struct Answer {
+        answer: Result<bool, SpendError>,
+        asked: usize,
+    }
+
+    impl Answer {
+        fn new(answer: Result<bool, SpendError>) -> Self {
+            Self { answer, asked: 0 }
+        }
+    }
+
+    impl Confirmation for Answer {
+        fn confirm(&mut self, _question: &str) -> Result<bool, SpendError> {
+            self.asked += 1;
+            self.answer.clone()
+        }
+    }
+
+    /// The error of `result`, as a [`SpendError`].
+    fn spend_error(result: anyhow::Result<()>) -> SpendError {
+        result
+            .unwrap_err()
+            .downcast::<SpendError>()
+            .expect("a SpendError")
+    }
+
+    #[test]
+    fn sign_writes_a_file_only_after_a_confirmation() {
+        let policy = vector_policy();
+        let pczt = proposal(&policy);
+        let alice = wallet(VECTOR[0].0);
+        let directory = tempfile::tempdir().unwrap();
+        let out = directory.path().join("signed.pczt");
+
+        // The user answers no, or the standard input is not a terminal.
+        for refusal in [Ok(false), Err(SpendError::NotATerminal)] {
+            let expected = match &refusal {
+                Ok(_) => SpendError::NotConfirmed,
+                Err(error) => error.clone(),
+            };
+            let mut answer = Answer::new(refusal);
+            assert_eq!(
+                spend_error(sign_to_file(
+                    &alice,
+                    &policy,
+                    pczt.clone(),
+                    &mut answer,
+                    &out
+                )),
+                expected
+            );
+            assert_eq!(answer.asked, 1);
+            assert!(!out.exists());
+        }
+
+        let mut answer = Answer::new(Ok(true));
+        sign_to_file(&alice, &policy, pczt, &mut answer, &out).unwrap();
+        assert_eq!(answer.asked, 1);
+        assert!(out.exists());
+    }
+
+    #[test]
+    fn the_terminal_question_defaults_to_no() {
+        let answer_to = |typed: &str| {
+            let mut shown = Vec::new();
+            let answer = ask(true, &mut typed.as_bytes(), &mut shown, "Sign?");
+            assert_eq!(String::from_utf8(shown).unwrap(), "Sign? [y/N] ");
+            answer
+        };
+        for yes in ["y\n", "Y\n", "yes\n", " YES \n"] {
+            assert_eq!(answer_to(yes), Ok(true), "{yes:?}");
+        }
+        for no in ["\n", "", "n\n", "no\n", "ye\n", "y es\n", "sure\n"] {
+            assert_eq!(answer_to(no), Ok(false), "{no:?}");
+        }
+        // Without a terminal, nothing is asked and nothing is read.
+        let mut shown = Vec::new();
+        let mut typed: &[u8] = b"y\n";
+        assert_eq!(
+            ask(false, &mut typed, &mut shown, "Sign?"),
+            Err(SpendError::NotATerminal)
+        );
+        assert!(shown.is_empty());
+        assert_eq!(typed, b"y\n");
+    }
 
     /// The key-origin map of one post-quantum input.
     type Origins = BTreeMap<[u8; PUBLIC_KEY_BYTES], PcztKeyOrigin>;
