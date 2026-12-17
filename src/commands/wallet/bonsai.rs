@@ -47,6 +47,8 @@ use crate::{
     remote::ConnectionArgs,
 };
 
+pub(crate) mod multisig;
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
     /// Derive the Testnet or regtest Bonsai-only Unified Address at a ZIP 333 key index.
@@ -58,6 +60,10 @@ pub(crate) enum Command {
     Spend(Spend),
     /// Submit a raw Bonsai v7 transaction to a Testnet or regtest lightwallet server.
     Broadcast(Broadcast),
+    /// Set up a k-of-n post-quantum threshold wallet of Bonsai keys on Testnet or regtest,
+    /// show its addresses, pay to it and spend from it.
+    #[command(subcommand)]
+    Multisig(multisig::Command),
 }
 
 #[derive(Debug, Args)]
@@ -89,6 +95,10 @@ struct KeyArgs {
     /// The ZIP 333 mode for this account. Use the same mode for address derivation and spending.
     #[arg(long, value_enum, default_value = "regular")]
     key_mode: KeyMode,
+    /// Allow a Mainnet wallet. These commands are experimental: use them on Mainnet only
+    /// with small amounts.
+    #[arg(long)]
+    mainnet: bool,
 }
 
 #[derive(Debug, Args)]
@@ -152,6 +162,11 @@ pub(crate) struct Spend {
     /// The exact payment in zatoshis. Change returns to the same PQ receiver.
     #[arg(long, requires = "input", value_parser = parse_payment)]
     amount: Option<Zatoshis>,
+    /// An amount in zatoshis to remove from circulation as a ZIP 233 (Network
+    /// Sustainability Mechanism) donation. The transaction carries it as its ZIP 233 amount,
+    /// and the coin pays it in addition to the payment and the fee.
+    #[arg(long, value_parser = parse_payment)]
+    nsm_donation: Option<Zatoshis>,
 }
 
 #[derive(Debug, Args)]
@@ -161,6 +176,118 @@ pub(crate) struct Broadcast {
     transaction: PathBuf,
     #[command(flatten)]
     connection: ConnectionArgs,
+}
+
+/// The option of a command that builds a transaction to also submit it, and the server
+/// that receives it.
+#[derive(Debug, Args)]
+pub(crate) struct BroadcastArgs {
+    /// Also submit the transaction to the lightwallet server, as `bonsai broadcast` does.
+    /// The command still writes the transaction file. `--server` and `--connection` have
+    /// no effect without this option.
+    #[arg(long)]
+    broadcast: bool,
+    /// The server and the connection mode. Ignored without `--broadcast`.
+    #[command(flatten)]
+    connection: ConnectionArgs,
+}
+
+impl BroadcastArgs {
+    /// Returns the connection that the user selected for the broadcast, or `None` if the
+    /// user did not ask for a broadcast.
+    fn target(&self) -> Option<&ConnectionArgs> {
+        self.broadcast.then_some(&self.connection)
+    }
+
+    /// Submits `tx` to the lightwallet server if the user asked for a broadcast.
+    ///
+    /// - Inputs: `tx` is a Bonsai v7 transaction of the NU8 branch. `wallet_dir` is the
+    ///   wallet whose configuration gives the network.
+    /// - Outputs: an error if the user asked for a broadcast and the wallet has no
+    ///   configuration, the server is on another network or branch, or the server
+    ///   refuses the transaction.
+    /// - Side effects: with `--broadcast`, one request to the server, and one line on the
+    ///   standard error stream. Without it, none.
+    pub(crate) async fn submit(
+        &self,
+        tx: &Transaction,
+        wallet_dir: Option<&String>,
+    ) -> anyhow::Result<()> {
+        let Some(connection) = self.target() else {
+            return Ok(());
+        };
+        let network = WalletConfig::read(wallet_dir)?.network();
+        broadcast_transaction(tx, connection, network, wallet_dir, false).await?;
+        eprintln!("The server accepted the transaction.");
+        Ok(())
+    }
+}
+
+/// A failure to load the seed of a wallet account for a Bonsai command.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub(crate) enum SeedError {
+    /// The wallet is a Mainnet wallet.
+    #[error("the experimental Bonsai commands require a Testnet or regtest wallet")]
+    MainnetWallet,
+    /// The selected wallet account is not derived from a seed.
+    #[error("the selected wallet account is not derived from a seed")]
+    AccountWithoutSeed,
+    /// The wallet holds no seed.
+    #[error("the wallet holds no seed")]
+    WalletWithoutSeed,
+    /// The seed of the wallet is not the seed of the selected wallet account.
+    #[error("the wallet seed is not the seed of the selected wallet account")]
+    SeedAccountMismatch,
+}
+
+/// The seed of a Testnet or regtest wallet, checked against the selected wallet account.
+struct WalletSeed {
+    network: Network,
+    /// The ZIP 32 account index of the selected wallet account.
+    account: AccountId,
+    fingerprint: SeedFingerprint,
+    seed: SecretVec<u8>,
+}
+
+/// Loads the seed of the wallet account `account` (or of the only account), decrypted
+/// with the age identity file `identity`.
+///
+/// The single-key commands and the multisig commands both use this function, so that one
+/// place holds the Mainnet refusal and the check of the seed against the account.
+fn load_wallet_seed(
+    account: Option<Uuid>,
+    identity: &str,
+    wallet_dir: Option<&String>,
+    allow_mainnet: bool,
+) -> anyhow::Result<WalletSeed> {
+    let mut config = WalletConfig::read(wallet_dir)?;
+    let network = config.network();
+    if network.network_type() == NetworkType::Main && !allow_mainnet {
+        return Err(SeedError::MainnetWallet.into());
+    }
+    let (_, path) = get_db_paths(wallet_dir);
+    let wallet = WalletDb::for_path(path, network, SystemClock, UnwrapErr(SysRng))?;
+    let account = select_account(&wallet, account)?;
+    let derivation = account
+        .source()
+        .key_derivation()
+        .ok_or(SeedError::AccountWithoutSeed)?;
+    let identities = age::IdentityFile::from_file(identity.to_owned())?.into_identities()?;
+    let seed = config
+        .decrypt_seed(identities.iter().map(|identity| identity.as_ref() as _))?
+        .ok_or(SeedError::WalletWithoutSeed)?;
+    if SeedFingerprint::from_seed(seed.expose_secret()).as_ref()
+        != Some(derivation.seed_fingerprint())
+    {
+        return Err(SeedError::SeedAccountMismatch.into());
+    }
+    Ok(WalletSeed {
+        network,
+        account: derivation.account_index(),
+        fingerprint: *derivation.seed_fingerprint(),
+        seed,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -237,30 +364,12 @@ impl KeyArgs {
         &self,
         wallet_dir: Option<&String>,
     ) -> anyhow::Result<(Network, AccountId, SecretVec<u8>)> {
-        let mut config = WalletConfig::read(wallet_dir)?;
-        let network = config.network();
-        ensure_test_network(network)?;
-        let (_, path) = get_db_paths(wallet_dir);
-        let wallet = WalletDb::for_path(path, network, SystemClock, UnwrapErr(SysRng))?;
-        let account = select_account(&wallet, self.account)?;
-        let derivation = account
-            .source()
-            .key_derivation()
-            .context("Bonsai commands require a seed-derived account")?;
-        let identities = age::IdentityFile::from_file(self.identity.clone())?.into_identities()?;
-        let seed = config
-            .decrypt_seed(identities.iter().map(|identity| identity.as_ref() as _))?
-            .context("Wallet has no seed")?;
-        ensure!(
-            SeedFingerprint::from_seed(seed.expose_secret()).as_ref()
-                == Some(derivation.seed_fingerprint()),
-            "The wallet seed does not match the selected account"
-        );
-        Ok((network, derivation.account_index(), seed))
+        let wallet = load_wallet_seed(self.account, &self.identity, wallet_dir, self.mainnet)?;
+        Ok((wallet.network, wallet.account, wallet.seed))
     }
 
     fn origin(&self, network: Network, account: AccountId) -> anyhow::Result<PqKeyOrigin> {
-        Ok(PqKeyOrigin::new(
+        Ok(PqKeyOrigin::zip333(
             network.network_type(),
             account,
             Scope::External,
@@ -297,6 +406,7 @@ impl Command {
             Self::Fund(command) => command.run(wallet_dir.as_ref()).await,
             Self::Spend(command) => command.run(wallet_dir.as_ref()).await,
             Self::Broadcast(command) => command.run(wallet_dir.as_ref()).await,
+            Self::Multisig(command) => command.run(wallet_dir).await,
         }
     }
 }
@@ -399,6 +509,12 @@ impl Spend {
                 .context("The selected output does not match the derived Bonsai key")?;
         signer.register(origin, key);
         let payment = self.build(network, destination, expiry, &signer, input, receiver)?;
+        if let Some(donation) = self.nsm_donation {
+            eprintln!(
+                "NSM donation (ZIP 233 amount): {} zatoshis",
+                donation.into_u64()
+            );
+        }
         self.transfer.finish(network, wallet_dir, payment).await
     }
 
@@ -411,15 +527,19 @@ impl Spend {
         input: PqInputInfo<Zatoshis>,
         receiver: PqP2shReceiver,
     ) -> anyhow::Result<Payment> {
+        let donation = self.nsm_donation.unwrap_or(Zatoshis::ZERO);
+        let available = (input.coin().value() - donation)
+            .context("The selected coin cannot cover the NSM donation")?;
         self.transfer.build(
             network,
-            input.coin().value(),
+            available,
             self.amount,
             &TransparentSigningSet::new(),
             signer,
             |target, value, change| {
                 let ironwood = matches!(destination, SpendDestination::Ironwood(_));
                 let mut builder = bonsai_builder(network, target, expiry, ironwood)?;
+                builder.set_zip233_amount(donation);
                 builder.add_transparent_pq_input(input.clone());
                 match destination {
                     SpendDestination::Transparent(address) => {
@@ -635,7 +755,8 @@ impl Transfer {
                 println!("Change: {} zatoshis", change.into_u64());
             }
         } else if self.broadcast {
-            submit_transaction(tx, network, wallet_dir, &self.connection).await?;
+            broadcast_transaction(tx, &self.connection, network, wallet_dir, self.key.mainnet)
+                .await?;
             println!("{}", tx.txid());
         } else {
             let mut data = Vec::new();
@@ -675,20 +796,30 @@ fn check_dust_outputs(builder: &Builder<Network, ()>) -> anyhow::Result<()> {
 impl Broadcast {
     async fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
         let network = WalletConfig::read(wallet_dir)?.network();
-        ensure_test_network(network)?;
         let tx = read_transaction(&self.transaction)?;
-        submit_transaction(&tx, network, wallet_dir, &self.connection).await?;
+        broadcast_transaction(&tx, &self.connection, network, wallet_dir, false).await?;
         println!("{}", tx.txid());
         Ok(())
     }
 }
 
-async fn submit_transaction(
+/// Submits the Bonsai transaction `tx` to the lightwallet server of `connection`.
+///
+/// - Inputs: `network` is the network of the wallet in `wallet_dir`.
+/// - Outputs: an error if `network` is Mainnet, `tx` is not a Bonsai v7 transaction of the
+///   NU8 branch, the server reports another network or branch, the transaction has
+///   expired, or the server refuses it.
+/// - Side effects: two requests to the server.
+async fn broadcast_transaction(
     tx: &Transaction,
+    connection: &ConnectionArgs,
     network: Network,
     wallet_dir: Option<&String>,
-    connection: &ConnectionArgs,
+    allow_mainnet: bool,
 ) -> anyhow::Result<()> {
+    if !allow_mainnet {
+        ensure_test_network(network)?;
+    }
     ensure!(
         tx.version() == TxVersion::V7
             && tx.consensus_branch_id() == BranchId::Nu8
@@ -850,6 +981,7 @@ mod tests {
                 identity: String::new(),
                 key_index: 0,
                 key_mode: KeyMode::Regular,
+                mainnet: false,
             },
             previous_transaction: Some(dir.join("fund.bin")),
             output_index: Some(0),
@@ -1138,6 +1270,7 @@ mod tests {
             allow_transparent_fallback: false,
             input: None,
             amount: None,
+            nsm_donation: None,
         };
         let seed = || SeedPqSigner::new(SecretVec::new(vec![7; 32])).unwrap();
         let origin = spend

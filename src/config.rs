@@ -105,7 +105,7 @@ fn init_wallet_config<P: AsRef<Path>>(
         // explicit "never" and an absent key survive distinctly.
         #[cfg(feature = "regtest_support")]
         activation_heights: match network {
-            Network::Regtest(heights) => Some(heights),
+            Network::Regtest(heights) => Some(heights.stated()),
             _ => None,
         },
     };
@@ -150,7 +150,7 @@ impl WalletConfig {
                     .activation_heights
                     .ok_or(error::Error::InvalidKeysFile)?;
                 heights.warn_on_implicitly_inactive("wallet config [activation_heights]");
-                Network::Regtest(heights)
+                Network::Regtest(heights.checked()?)
             }
             other => other,
         };
@@ -259,7 +259,7 @@ mod tests {
              nu5 = 2\nnu6 = 2\nnu6_1 = 5\nnu6_2 = \"never\"\n",
         )
         .unwrap();
-        let network = Network::Regtest(heights);
+        let network = Network::Regtest(heights.checked().unwrap());
 
         WalletConfig::init_without_mnemonic(Some(&dir), BlockHeight::from_u32(0), network).unwrap();
 
@@ -283,8 +283,11 @@ mod tests {
                 );
                 assert_eq!(net.activation_height(NetworkUpgrade::Nu6_2), None);
                 assert_eq!(net.activation_height(NetworkUpgrade::Nu6_3), None);
-                assert_eq!(heights.nu6_2, Some(crate::data::HeightSetting::Never));
-                assert_eq!(heights.nu6_3, None);
+                assert_eq!(
+                    heights.stated().nu6_2,
+                    Some(crate::data::HeightSetting::Never)
+                );
+                assert_eq!(heights.stated().nu6_3, None);
             }
             other => panic!("expected regtest, got {other:?}"),
         }

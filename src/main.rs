@@ -41,7 +41,7 @@ pub(crate) struct MyOptions {
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
     /// Inspect Zcash-related data
-    Inspect(commands::inspect::Command),
+    Inspect(Box<commands::inspect::Command>),
 
     /// Manipulate a local wallet backed by `zcash_client_sqlite`
     Wallet(commands::Wallet),
@@ -276,6 +276,7 @@ fn main() -> Result<(), anyhow::Error> {
                 commands::migration::Command::Commit(command) => command.run(wallet_dir),
                 commands::migration::Command::Status(command) => command.run(wallet_dir),
                 commands::migration::Command::Advance(command) => command.run(wallet_dir),
+                commands::migration::Command::Cancel(command) => command.run(wallet_dir),
             },
             #[cfg(feature = "pczt-qr")]
             Command::Keystone(commands::Keystone {

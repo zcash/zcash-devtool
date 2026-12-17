@@ -1,5 +1,5 @@
 #![allow(deprecated)]
-use std::{num::NonZeroUsize, path::PathBuf, str::FromStr};
+use std::{path::PathBuf, str::FromStr};
 
 use anyhow::anyhow;
 use clap::Args;
@@ -14,18 +14,12 @@ use zcash_address::ZcashAddress;
 use zcash_client_backend::{
     data_api::{
         Account as _,
-        wallet::{
-            ConfirmationsPolicy, create_pczt_from_proposal,
-            input_selection::{GreedyInputSelector, SpendPolicy},
-            propose_transfer,
-        },
+        wallet::{ConfirmationsPolicy, create_pczt_from_proposal},
     },
-    fees::{DustOutputPolicy, SplitPolicy, StandardFeeRule, standard::MultiOutputChangeStrategy},
     wallet::OvkPolicy,
 };
 use zcash_client_sqlite::{WalletDb, util::SystemClock};
 use zcash_protocol::{
-    ShieldedPool,
     memo::{Memo, MemoBytes},
     value::Zatoshis,
 };
@@ -64,6 +58,9 @@ pub(crate) struct Command {
     /// Path to a file to which to write the PCZT. If not provided, writes to stdout.
     #[arg(long)]
     output: Option<PathBuf>,
+
+    #[command(flatten)]
+    spend_policy: crate::commands::wallet::propose::SpendPolicyArgs,
 }
 
 impl Command {
@@ -76,18 +73,6 @@ impl Command {
         let account = select_account(&db_data, self.account_id)?;
 
         // Create the PCZT.
-        let change_strategy = MultiOutputChangeStrategy::new(
-            StandardFeeRule::Zip317,
-            None,
-            ShieldedPool::Orchard,
-            DustOutputPolicy::default(),
-            SplitPolicy::with_min_output_value(
-                NonZeroUsize::new(self.target_note_count)
-                    .ok_or(anyhow!("target note count must be nonzero"))?,
-                Zatoshis::from_u64(self.min_split_output_value)?,
-            ),
-        );
-        let input_selector = GreedyInputSelector::new();
 
         let request = TransactionRequest::new(vec![
             Payment::new(
@@ -106,21 +91,18 @@ impl Command {
         ])
         .map_err(error::Error::from)?;
 
-        let proposal = propose_transfer(
+        let proposal = crate::commands::wallet::propose::propose_payment(
             &mut db_data,
-            &params,
             account.id(),
-            &input_selector,
-            &change_strategy,
             request,
+            crate::commands::wallet::propose::split_policy(
+                self.target_note_count,
+                self.min_split_output_value,
+            )?,
             ConfirmationsPolicy::default(),
-            // Preserve the pre-upgrade behavior: transfers never spend
-            // transparent UTXOs; they must be shielded first.
-            &SpendPolicy::default(),
+            &self.spend_policy.funding_policy()?,
             None,
-            None,
-        )
-        .map_err(error::Error::from)?;
+        )?;
 
         let pczt = create_pczt_from_proposal(
             &mut db_data,

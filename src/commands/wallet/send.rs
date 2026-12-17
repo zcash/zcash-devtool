@@ -1,25 +1,22 @@
 #![allow(deprecated)]
-use std::{num::NonZeroUsize, str::FromStr};
+use std::str::FromStr;
 
 use age::Identity;
 use anyhow::anyhow;
 use clap::Args;
+use nonempty::NonEmpty;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use secrecy::ExposeSecret;
 use uuid::Uuid;
 
+use tonic::transport::Channel;
 use zcash_address::ZcashAddress;
 use zcash_client_backend::{
     data_api::{
         Account, WalletRead,
-        wallet::{
-            ConfirmationsPolicy, SpendingKeys, create_proposed_transactions,
-            input_selection::{GreedyInputSelector, SpendPolicy},
-            propose_transfer,
-        },
+        wallet::{ConfirmationsPolicy, SpendingKeys, create_proposed_transactions},
     },
-    fees::{DustOutputPolicy, SplitPolicy, StandardFeeRule, standard::MultiOutputChangeStrategy},
-    proto::service,
+    proto::service::{self, compact_tx_streamer_client::CompactTxStreamerClient},
     wallet::OvkPolicy,
 };
 use zcash_client_sqlite::{WalletDb, util::SystemClock};
@@ -27,15 +24,22 @@ use zcash_keys::keys::UnifiedSpendingKey;
 use zcash_primitives::transaction::TxVersion;
 use zcash_proofs::prover::LocalTxProver;
 use zcash_protocol::{
-    ShieldedPool,
+    TxId,
     memo::{Memo, MemoBytes},
     value::Zatoshis,
 };
 use zip321::{Payment, TransactionRequest};
 
 use crate::{
-    commands::select_account, config::WalletConfig, data::get_db_paths, error,
-    remote::ConnectionArgs, ui::proposal::print_proposal,
+    commands::{
+        select_account,
+        wallet::propose::{FundingPolicy, SpendPolicyArgs, propose_payment, split_policy},
+    },
+    config::WalletConfig,
+    data::get_db_paths,
+    error,
+    remote::ConnectionArgs,
+    ui::proposal::print_proposal,
 };
 
 // Options accepted for the `send` command
@@ -87,6 +91,9 @@ pub(crate) struct Command {
     /// networks.
     #[arg(long)]
     min_confirmations: Option<std::num::NonZeroU32>,
+
+    #[command(flatten)]
+    spend_policy: SpendPolicyArgs,
 }
 
 pub(crate) trait PaymentContext {
@@ -99,6 +106,11 @@ pub(crate) trait PaymentContext {
     fn tx_version(&self) -> Option<TxVersion>;
     fn confirmations_policy(&self) -> ConfirmationsPolicy {
         ConfirmationsPolicy::default()
+    }
+    /// The notes and coins that may fund the payment, and where its change goes. By default,
+    /// every shielded pool, accumulating the oldest notes, with shielded change.
+    fn funding_policy(&self) -> anyhow::Result<FundingPolicy> {
+        Ok(FundingPolicy::default())
     }
 }
 
@@ -138,6 +150,10 @@ impl PaymentContext for Command {
             // Allowing zero-conf shielding matches `ConfirmationsPolicy::MIN`.
             |n| ConfirmationsPolicy::new_symmetrical(n, true),
         )
+    }
+
+    fn funding_policy(&self) -> anyhow::Result<FundingPolicy> {
+        self.spend_policy.funding_policy()
     }
 }
 
@@ -213,34 +229,18 @@ pub(crate) async fn pay<C: PaymentContext>(
     // Create the transaction.
     println!("Creating transaction...");
     let prover = LocalTxProver::bundled();
-    let change_strategy = MultiOutputChangeStrategy::new(
-        StandardFeeRule::Zip317,
-        None,
-        ShieldedPool::Orchard,
-        DustOutputPolicy::default(),
-        SplitPolicy::with_min_output_value(
-            NonZeroUsize::new(context.target_note_count())
-                .ok_or(anyhow!("target note count must be nonzero"))?,
-            Zatoshis::from_u64(context.min_split_output_value())?,
-        ),
-    );
-    let input_selector = GreedyInputSelector::new();
-
-    let proposal = propose_transfer(
+    let proposal = propose_payment(
         &mut db_data,
-        &params,
         account.id(),
-        &input_selector,
-        &change_strategy,
         request,
+        split_policy(
+            context.target_note_count(),
+            context.min_split_output_value(),
+        )?,
         context.confirmations_policy(),
-        // Preserve the pre-upgrade behavior: transfers never spend
-        // transparent UTXOs; they must be shielded first.
-        &SpendPolicy::default(),
-        None,
+        &context.funding_policy()?,
         context.tx_version(),
-    )
-    .map_err(error::Error::from)?;
+    )?;
 
     print_proposal("Proposed transfer", &proposal, &params);
     let confirmed = !context.require_confirmation() || {
@@ -252,6 +252,12 @@ pub(crate) async fn pay<C: PaymentContext>(
     };
 
     if confirmed {
+        let spending_keys = with_pq_signer(
+            SpendingKeys::from_unified_spending_key(usk),
+            &db_data,
+            account.id(),
+            &seed,
+        )?;
         let txids = create_proposed_transactions(
             &mut db_data,
             &params,
@@ -259,7 +265,7 @@ pub(crate) async fn pay<C: PaymentContext>(
             &mut UnwrapErr(SysRng),
             &prover,
             &prover,
-            &SpendingKeys::from_unified_spending_key(usk),
+            &spending_keys,
             OvkPolicy::Sender,
             &proposal,
             // Use the builder-derived expiry (no override).
@@ -267,38 +273,80 @@ pub(crate) async fn pay<C: PaymentContext>(
         )
         .map_err(error::Error::from)?;
 
-        if txids.len() > 1 {
-            return Err(anyhow!(
-                "Multi-transaction proposals are not yet supported."
-            ));
-        }
+        send_transactions(&mut client, &db_data, &txids).await?;
+    } else {
+        println!("Proposal rejected, aborting.");
+    }
 
-        let txid = *txids.first();
+    Ok(())
+}
 
-        // Send the transaction.
-        println!("Sending transaction...");
-        let (txid, raw_tx) = db_data
-            .get_transaction(txid)?
-            .map(|tx| {
-                let mut raw_tx = service::RawTransaction::default();
-                tx.write(&mut raw_tx.data).unwrap();
-                (tx.txid(), raw_tx)
-            })
-            .ok_or(anyhow!("Transaction not found for id {:?}", txid))?;
+/// Broadcasts the transactions of a proposal, in the order in which the wallet created them.
+///
+/// - Inputs: `client` is a connection to a lightwalletd server. `wallet` holds the transactions.
+///   `txids` lists the transactions, each after every transaction that it spends from.
+/// - Outputs: `Ok(())` once the server has accepted every transaction. An error for the first
+///   transaction that the wallet does not hold or that the server refuses; the transactions
+///   after it are not sent.
+/// - Side effects: prints the txid of each transaction that the server accepts.
+pub(crate) async fn send_transactions<W>(
+    client: &mut CompactTxStreamerClient<Channel>,
+    wallet: &W,
+    txids: &NonEmpty<TxId>,
+) -> anyhow::Result<()>
+where
+    W: WalletRead,
+    W::Error: std::error::Error + Send + Sync + 'static,
+{
+    println!("Sending {} transaction(s)...", txids.len());
+    for txid in txids.iter() {
+        let tx = wallet
+            .get_transaction(*txid)?
+            .ok_or(anyhow!("Transaction not found for id {txid}"))?;
+        let mut raw_tx = service::RawTransaction::default();
+        tx.write(&mut raw_tx.data)?;
         let response = client.send_transaction(raw_tx).await?.into_inner();
-
         if response.error_code != 0 {
             return Err(error::Error::SendFailed {
                 code: response.error_code,
                 reason: response.error_message,
             }
             .into());
-        } else {
-            println!("{txid}");
         }
-    } else {
-        println!("Proposal rejected, aborting.");
+        println!("{}", tx.txid());
     }
-
     Ok(())
+}
+
+/// Adds to `keys` a post-quantum signer for every post-quantum key that the wallet records for
+/// the account, so that a payment can spend the account's post-quantum coins.
+///
+/// - Preconditions: None.
+/// - Inputs: `keys` are the spending keys of the account. `wallet` is the wallet database.
+///   `account` is the account. `seed` is the wallet seed.
+/// - Outputs: `keys` with a signer that holds the seed and has each key that
+///   `WalletRead::get_pq_spending_key_origins` returns registered with its origin. An error if
+///   `seed` is not a ZIP 32 seed, or if the wallet cannot return the origins.
+/// - Side effects: None.
+pub(crate) fn with_pq_signer<W: WalletRead>(
+    keys: SpendingKeys,
+    wallet: &W,
+    account: W::AccountId,
+    seed: &secrecy::SecretVec<u8>,
+) -> anyhow::Result<SpendingKeys>
+where
+    W::Error: std::fmt::Debug,
+{
+    use secrecy::ExposeSecret as _;
+    use zcash_keys::keys::transparent::pq::SeedPqSigner;
+
+    let mut signer = SeedPqSigner::new(secrecy::SecretVec::new(seed.expose_secret().clone()))
+        .map_err(|e| anyhow!("Invalid seed for post-quantum keys: {e:?}"))?;
+    for (public_key, origin) in wallet
+        .get_pq_spending_key_origins(account)
+        .map_err(|e| anyhow!("Cannot read the post-quantum key origins: {e:?}"))?
+    {
+        signer.register(origin, public_key);
+    }
+    Ok(keys.with_pq_signer(signer))
 }

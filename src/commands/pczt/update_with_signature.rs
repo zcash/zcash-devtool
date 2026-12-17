@@ -3,7 +3,12 @@ use clap::Args;
 use pczt::{Pczt, roles::signer::Signer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, stdin, stdout};
 use transparent::sighash::SighashType;
-use zcash_protocol::PoolType;
+use zcash_protocol::{
+    PoolType,
+    consensus::{NetworkType, Parameters},
+};
+
+use crate::data::Network;
 
 // Options accepted for the `pczt update-with-signature` command
 #[derive(Debug, Args)]
@@ -17,6 +22,13 @@ pub(crate) struct Command {
 
     /// The hex-encoded DER signature followed by the SIGHASH_ALL byte (01).
     signature: String,
+
+    /// The network of the PCZT: "main", "test" or "regtest" (requires the `regtest_support`
+    /// feature). The Signer refuses a PCZT whose coin type or recipient addresses are not of
+    /// this network.
+    #[arg(short, long)]
+    #[arg(value_parser = Network::parse)]
+    network: Network,
 }
 
 impl Command {
@@ -32,7 +44,7 @@ impl Command {
             self.pool == PoolType::Transparent,
             "External signature import supports transparent inputs"
         );
-        let pczt = add_transparent(pczt, self.index, &sig_bytes)?;
+        let pczt = add_transparent(pczt, self.network.network_type(), self.index, &sig_bytes)?;
 
         let pczt_bytes = pczt
             .serialize()
@@ -54,7 +66,12 @@ fn parse_pool_type(s: &str) -> anyhow::Result<PoolType> {
     }
 }
 
-fn add_transparent(pczt: Pczt, index: usize, sig_bytes: &[u8]) -> anyhow::Result<Pczt> {
+fn add_transparent(
+    pczt: Pczt,
+    network: NetworkType,
+    index: usize,
+    sig_bytes: &[u8],
+) -> anyhow::Result<Pczt> {
     let (sighash_type, sig_der) = sig_bytes.split_last().context("Invalid signature bytes")?;
     ensure!(
         *sighash_type == SighashType::ALL.encode(),
@@ -63,7 +80,7 @@ fn add_transparent(pczt: Pczt, index: usize, sig_bytes: &[u8]) -> anyhow::Result
     let signature =
         secp256k1::ecdsa::Signature::from_der(sig_der).context("Invalid DER signature")?;
     // The signer's default policy also requires SIGHASH_ALL on the input itself.
-    let mut signer = Signer::new(pczt).map_err(|error| anyhow!("{error:?}"))?;
+    let mut signer = Signer::new(pczt, network).map_err(|error| anyhow!("{error:?}"))?;
     signer
         .append_transparent_signature(index, signature)
         .map_err(|error| anyhow!("{error:?}"))?;
@@ -88,7 +105,7 @@ mod tests {
         fees::zip317,
     };
     use zcash_protocol::{
-        consensus::{BlockHeight, TEST_NETWORK},
+        consensus::{BlockHeight, Parameters, TEST_NETWORK},
         value::Zatoshis,
     };
 
@@ -128,6 +145,7 @@ mod tests {
                 .pczt_parts;
             let pczt = Creator::build_from_parts(parts).unwrap();
             let pczt = Updater::new(pczt)
+                .unwrap()
                 .update_transparent_with(|mut updater| {
                     updater.update_input_with(0, |mut input| {
                         input.set_hash160_preimage(public_key.serialize().to_vec());
@@ -139,7 +157,7 @@ mod tests {
             let pczt = IoFinalizer::new(pczt)
                 .finalize_io(UnwrapErr(SysRng))
                 .unwrap();
-            let digest = Signer::new(pczt.clone())
+            let digest = Signer::new(pczt.clone(), TEST_NETWORK.network_type())
                 .unwrap()
                 .transparent_sighash(0)
                 .unwrap();
@@ -147,9 +165,11 @@ mod tests {
                 secp256k1::ecdsa::sign(secp256k1::Message::from_digest(digest), &secret);
             let mut encoded = signature.serialize_der().to_vec();
             encoded.push(SighashType::NONE.encode());
-            assert!(add_transparent(pczt.clone(), 0, &encoded).is_err());
+            assert!(
+                add_transparent(pczt.clone(), TEST_NETWORK.network_type(), 0, &encoded).is_err()
+            );
             *encoded.last_mut().unwrap() = SighashType::ALL.encode();
-            let signed = add_transparent(pczt, 0, &encoded).unwrap();
+            let signed = add_transparent(pczt, TEST_NETWORK.network_type(), 0, &encoded).unwrap();
             SpendFinalizer::new(signed).finalize_spends().unwrap();
         }
     }

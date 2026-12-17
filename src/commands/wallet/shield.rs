@@ -17,7 +17,7 @@ use zcash_client_backend::{
         },
     },
     fees::{DustOutputPolicy, SplitPolicy, StandardFeeRule, standard::MultiOutputChangeStrategy},
-    proto::service,
+    proposal::MaxTransactionSize,
     wallet::OvkPolicy,
 };
 use zcash_client_sqlite::{WalletDb, util::SystemClock};
@@ -132,9 +132,13 @@ impl Command {
         let confirmations_policy = ConfirmationsPolicy::MIN;
         let transparent_balances =
             db_data.get_transparent_balances(account.id(), target_height, confirmations_policy)?;
-        let from_addrs = transparent_balances
+        // Every receiver with a balance, post-quantum ones included; with `--address`,
+        // only the named legacy addresses.
+        let from_receivers = transparent_balances
             .into_keys()
-            .filter(|a| addresses.is_empty() || addresses.contains(a))
+            .filter(|receiver| {
+                addresses.is_empty() || receiver.legacy().is_some_and(|a| addresses.contains(a))
+            })
             .collect::<Vec<_>>();
 
         let proposal = propose_shielding(
@@ -143,13 +147,22 @@ impl Command {
             &input_selector,
             &change_strategy,
             Zatoshis::ZERO,
-            &from_addrs,
+            &from_receivers,
             account.id(),
             confirmations_policy,
             CoinbaseFilter::AllTransparentOutputs,
+            MaxTransactionSize::ZIP_273_DEFAULT,
             None,
         )
         .map_err(error::Error::Shield)?;
+
+        // The signer for post-quantum inputs needs every recorded post-quantum key.
+        let spending_keys = crate::commands::wallet::send::with_pq_signer(
+            SpendingKeys::from_unified_spending_key(usk),
+            &db_data,
+            account.id(),
+            &seed,
+        )?;
 
         let txids = create_proposed_transactions(
             &mut db_data,
@@ -158,7 +171,7 @@ impl Command {
             &mut UnwrapErr(SysRng),
             &prover,
             &prover,
-            &SpendingKeys::from_unified_spending_key(usk),
+            &spending_keys,
             OvkPolicy::Sender,
             &proposal,
             // Use the builder-derived expiry (no override).
@@ -166,35 +179,6 @@ impl Command {
         )
         .map_err(error::Error::Shield)?;
 
-        if txids.len() > 1 {
-            return Err(anyhow!(
-                "Multi-transaction proposals are not yet supported."
-            ));
-        }
-
-        let txid = *txids.first();
-
-        // Send the transaction.
-        println!("Sending transaction...");
-        let (txid, raw_tx) = db_data
-            .get_transaction(txid)?
-            .map(|tx| {
-                let mut raw_tx = service::RawTransaction::default();
-                tx.write(&mut raw_tx.data).unwrap();
-                (tx.txid(), raw_tx)
-            })
-            .ok_or(anyhow!("Transaction not found for id {:?}", txid))?;
-        let response = client.send_transaction(raw_tx).await?.into_inner();
-
-        if response.error_code != 0 {
-            Err(error::Error::SendFailed {
-                code: response.error_code,
-                reason: response.error_message,
-            }
-            .into())
-        } else {
-            println!("{txid}");
-            Ok(())
-        }
+        crate::commands::wallet::send::send_transactions(&mut client, &db_data, &txids).await
     }
 }

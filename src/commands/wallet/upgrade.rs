@@ -32,24 +32,30 @@ impl Command {
 
         init_blockmeta_db(&mut db_cache)?;
 
-        if let Err(e) = init_wallet_db(&mut db_data, None) {
-            if matches!(&e, schemerz::MigratorError::Migration {
-                error, ..
-            } if matches!(error, WalletMigrationError::SeedRequired))
-            {
-                let identities = age::IdentityFile::from_file(
-                    self.identity
-                        .ok_or(anyhow!("Identity file required to decrypt mnemonic phrase"))?,
-                )?
-                .into_identities()?;
-
+        // With an identity, the migrations receive the seed from the start, so that a
+        // migration that uses the seed when it is present (for example, to store the
+        // post-quantum receiver at key index 0 of each account that the seed derives) runs
+        // with it. Without an identity, the seed is supplied only if a migration requires it.
+        match self.identity {
+            Some(identity) => {
+                let identities = age::IdentityFile::from_file(identity)?.into_identities()?;
                 init_wallet_db(
                     &mut db_data,
                     get_wallet_seed(wallet_dir, identities.iter().map(|i| i.as_ref() as _))?,
                 )?;
-            } else {
-                return Err(e.into());
             }
+            None => match init_wallet_db(&mut db_data, None) {
+                Ok(()) => {}
+                Err(schemerz::MigratorError::Migration {
+                    error: WalletMigrationError::SeedRequired,
+                    ..
+                }) => {
+                    return Err(anyhow!(
+                        "A migration requires the wallet seed; pass the identity file with -i"
+                    ));
+                }
+                Err(e) => return Err(e.into()),
+            },
         }
 
         println!("Wallet successfully upgraded!");

@@ -42,7 +42,6 @@ use {
     },
     zcash_client_backend::wallet::WalletTransparentOutput,
     zcash_client_sqlite::AccountUuid,
-    zcash_keys::encoding::AddressCodec,
     zcash_protocol::value::Zatoshis,
     zcash_script::script,
 };
@@ -67,6 +66,11 @@ const REORG_REWIND_MARGIN: u32 = 10;
 pub(crate) struct Command {
     #[command(flatten)]
     connection: ConnectionArgs,
+
+    /// After each scan pass, service the wallet's transaction data requests, as
+    /// `wallet enhance` does
+    #[arg(long)]
+    enhance: bool,
 
     #[cfg(feature = "tui")]
     #[arg(long)]
@@ -119,6 +123,7 @@ impl Command {
             fsblockdb_root: &Path,
             db_cache: &mut FsBlockDb,
             db_data: &mut WalletDb<rusqlite::Connection, P, SystemClock, UnwrapErr<SysRng>>,
+            enhance: bool,
             #[cfg(feature = "tui")] tui_handle: Option<&defrag::AppHandle>,
         ) -> Result<bool, anyhow::Error> {
             // 3) Download chain tip metadata from lightwalletd
@@ -355,7 +360,22 @@ impl Command {
             for deletion in block_deletions {
                 deletion.await?;
             }
-            Ok(false)
+
+            if enhance {
+                info!("Servicing transaction data requests");
+                super::enhance::run_enhance(client, params, db_data).await?;
+            }
+
+            // Scanning can add ranges, such as `FoundNote` ranges, that this pass did not
+            // reach; another pass scans them.
+            let has_remaining = db_data
+                .suggest_scan_ranges()?
+                .iter()
+                .any(|range| !range.is_empty());
+            if has_remaining {
+                info!("Scan ranges remain after the pass; starting another pass");
+            }
+            Ok(has_remaining && !shutdown.requested())
         }
 
         while running(
@@ -365,6 +385,7 @@ impl Command {
             fsblockdb_root,
             &mut db_cache,
             &mut db_data,
+            self.enhance,
             #[cfg(feature = "tui")]
             tui_handle.as_ref(),
         )
@@ -635,10 +656,31 @@ async fn download_blocks(
     Ok(block_meta)
 }
 
+/// The block at height 1 names the genesis block with a hash of the wrong length.
+#[derive(Debug, thiserror::Error)]
+#[error("the server gave a previous-block hash of {0} bytes for the block at height 1")]
+struct GenesisHashLength(usize);
+
 async fn download_chain_state(
     client: &mut CompactTxStreamerClient<Channel>,
     block_height: BlockHeight,
 ) -> Result<ChainState, anyhow::Error> {
+    // The server gives no tree state for the genesis block: a block ID with height 0 names
+    // no block, and the node has no note commitment tree there. The trees are empty at
+    // that height, so the wallet builds the chain state itself. A scan starts there on a
+    // chain where Sapling is active from height 1, as on regtest.
+    if block_height == BlockHeight::from_u32(0) {
+        let first = client
+            .get_block(BlockId {
+                height: 1,
+                hash: vec![],
+            })
+            .await?
+            .into_inner();
+        let genesis = BlockHash::try_from_slice(&first.prev_hash)
+            .ok_or(GenesisHashLength(first.prev_hash.len()))?;
+        return Ok(ChainState::empty(block_height, genesis));
+    }
     let tree_state = client
         .get_tree_state(BlockId {
             height: block_height.into(),
@@ -793,18 +835,29 @@ async fn refresh_utxos<P: Parameters>(
     account_id: AccountUuid,
     start_height: BlockHeight,
 ) -> Result<(), anyhow::Error> {
-    let addresses = db_data
-        .get_transparent_receivers(account_id, true, true)?
-        .into_keys()
-        .map(|addr| addr.encode(params))
-        .collect::<Vec<_>>();
+    // The server finds the coins of each receiver by the address that the wallet looks up for
+    // it: a transparent address for a legacy receiver, and the post-quantum-only Unified
+    // Address for a post-quantum receiver.
+    let receivers: std::collections::HashMap<String, zcash_keys::address::TransparentReceiver> =
+        db_data
+            .get_transparent_receivers(account_id, true, true)?
+            .into_keys()
+            .map(|receiver| {
+                (
+                    zcash_keys::address::Address::from(receiver)
+                        .to_zcash_address(params)
+                        .encode(),
+                    receiver,
+                )
+            })
+            .collect();
 
-    if addresses.is_empty() {
+    if receivers.is_empty() {
         return Ok(());
     }
 
     let request = service::GetAddressUtxosArg {
-        addresses,
+        addresses: receivers.keys().cloned().collect(),
         start_height: start_height.into(),
         max_entries: 0,
     };
@@ -817,23 +870,37 @@ async fn refresh_utxos<P: Parameters>(
             .await?
             .into_inner()
             .map_err(anyhow::Error::from)
-            .and_then(|reply| async move {
-                WalletTransparentOutput::from_parts(
-                    OutPoint::new(reply.txid[..].try_into()?, reply.index.try_into()?),
-                    TxOut::new(
-                        Zatoshis::from_nonnegative_i64(reply.value_zat)?,
-                        Script(script::Code(reply.script)),
-                    ),
-                    Some(BlockHeight::from(u32::try_from(reply.height)?)),
-                    // A UTXO fetched from lightwalletd carries no wallet-account
-                    // context; the wallet associates it on store.
-                    None,
-                    None,
-                    None,
-                )
-                .ok_or(anyhow!(
-                    "Received UTXO that doesn't correspond to a valid P2PKH or P2SH address"
-                ))
+            .and_then(|reply| {
+                let receivers = &receivers;
+                async move {
+                    let outpoint =
+                        OutPoint::new(reply.txid[..].try_into()?, reply.index.try_into()?);
+                    let value = Zatoshis::from_nonnegative_i64(reply.value_zat)?;
+                    let height = Some(BlockHeight::from(u32::try_from(reply.height)?));
+                    // A UTXO fetched from lightwalletd carries no wallet-account context; the
+                    // wallet associates it on store.
+                    match receivers.get(&reply.address).and_then(|r| r.pq_p2sh()) {
+                        Some(pq) => Ok(WalletTransparentOutput::from_pq_coin(
+                            outpoint,
+                            zcash_keys::keys::transparent::pq::receiver_output(pq, value),
+                            height,
+                            None,
+                            None,
+                            None,
+                        )),
+                        None => WalletTransparentOutput::from_parts(
+                            outpoint,
+                            TxOut::new(value, Script(script::Code(reply.script))),
+                            height,
+                            None,
+                            None,
+                            None,
+                        )
+                        .ok_or(anyhow!(
+                            "Received UTXO that doesn't correspond to a valid P2PKH or P2SH address"
+                        )),
+                    }
+                }
             })
             .try_for_each(|output| {
                 let res = db_data.put_received_transparent_utxo(&output).map(|_| ());

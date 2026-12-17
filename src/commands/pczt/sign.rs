@@ -84,6 +84,7 @@ impl Command {
         }
         let mut keys = BTreeMap::<zip32::AccountId, Vec<KeyRef>>::new();
         let pczt = Verifier::new(pczt)
+            .map_err(|e| anyhow!("Invalid PCZT: {e:?}"))?
             .with_orchard::<Infallible, _>(|bundle| {
                 for (index, action) in bundle.actions().iter().enumerate() {
                     if let Some(account_index) = action
@@ -157,8 +158,23 @@ impl Command {
             .map_err(|e| anyhow!("Invalid PCZT: {:?}", e))?
             .finish();
 
-        let mut signer =
-            Signer::new(pczt).map_err(|e| anyhow!("Failed to initialize Signer: {:?}", e))?;
+        // The key-origin map of each post-quantum input, for the keys of this wallet's seed.
+        let mut pq_origins = Vec::new();
+        let pczt = Verifier::new(pczt)
+            .map_err(|e| anyhow!("Invalid PCZT: {e:?}"))?
+            .with_transparent::<Infallible, _>(|bundle| {
+                pq_origins = bundle
+                    .pq_inputs()
+                    .iter()
+                    .map(|input| input.key_origins().clone())
+                    .collect();
+                Ok(())
+            })
+            .map_err(|e| anyhow!("Invalid PCZT: {:?}", e))?
+            .finish();
+
+        let mut signer = Signer::new(pczt, params.network_type())
+            .map_err(|e| anyhow!("Failed to initialize Signer: {:?}", e))?;
         for (account_index, spends) in keys {
             let usk = UnifiedSpendingKey::from_seed(&params, seed.expose_secret(), account_index)?;
             let msk =
@@ -181,15 +197,24 @@ impl Command {
                             })?;
                     }
                     KeyRef::Sapling { index } => {
+                        // A Sapling note received at the internal (change) scope needs the
+                        // spend authorizing key of the internal key, and the ZIP 32 derivation
+                        // in the PCZT does not name the scope. The signer refuses a key that
+                        // does not match the note, so try the external key, then the internal
+                        // key.
+                        let extsk = usk
+                            .sapling()
+                            .ok_or(Error::MissingSpendingKey(PoolType::SAPLING))?;
+                        let external = extsk.expsk().ask().clone();
+                        let internal = extsk
+                            .derive_internal()
+                            .ok_or(anyhow!("Cannot derive the internal Sapling spending key"))?
+                            .expsk()
+                            .ask()
+                            .clone();
                         signer
-                            .sign_sapling(
-                                UnwrapErr(SysRng),
-                                index,
-                                usk.sapling()
-                                    .ok_or(Error::MissingSpendingKey(PoolType::SAPLING))?
-                                    .expsk()
-                                    .ask(),
-                            )
+                            .sign_sapling(UnwrapErr(SysRng), index, &external)
+                            .or_else(|_| signer.sign_sapling(UnwrapErr(SysRng), index, &internal))
                             .map_err(|e| {
                                 anyhow!("Failed to sign Sapling spend {index}: {:?}", e)
                             })?;
@@ -226,6 +251,29 @@ impl Command {
                             anyhow!("Failed to sign transparent input {index}: {:?}", e)
                         })?,
                 }
+            }
+        }
+
+        // Sign each post-quantum input with each key whose origin names this wallet's seed.
+        // The signer derives each key from the seed and checks it against the PCZT.
+        if !pq_origins.is_empty() {
+            let mut pq_signer = zcash_keys::keys::transparent::pq::SeedPqSigner::new(
+                secrecy::SecretVec::new(seed.expose_secret().clone()),
+            )
+            .map_err(|e| anyhow!("Invalid seed for post-quantum keys: {e:?}"))?;
+            let mut selections = vec![];
+            for (index, origins) in pq_origins.iter().enumerate() {
+                for key in pq_signer
+                    .register_pczt_origins(params.network_type(), origins)
+                    .map_err(|e| anyhow!("Post-quantum input {index}: {e:?}"))?
+                {
+                    selections.push((index, key));
+                }
+            }
+            if !selections.is_empty() {
+                signer
+                    .sign_pq_keys(&selections, &pq_signer)
+                    .map_err(|e| anyhow!("Failed to sign post-quantum inputs: {e:?}"))?;
             }
         }
 

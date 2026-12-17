@@ -21,7 +21,7 @@ use zcash_client_backend::{
 };
 use zcash_keys::address::Address;
 use zcash_primitives::transaction::{
-    Transaction,
+    Transaction, TxVersion,
     builder::{Builder, PcztResult},
     fees::zip317,
 };
@@ -234,6 +234,7 @@ impl Command {
             .compute_balance::<_, Infallible>(
                 &params,
                 target_height.into(),
+                TxVersion::suggested_for_height(&params, target_height),
                 target_height,
                 &PoolMigrationParams::new(
                     BlockSpacing::for_network(&params),
@@ -310,7 +311,7 @@ impl Command {
             ironwood_meta: _,
         } = builder.build_for_pczt(rng, &zip317::FeeRule::standard())?;
         let created = Creator::build_from_parts(pczt_parts)
-            .ok_or_else(|| anyhow!("Transaction version is incompatible with PCZTs"))?;
+            .map_err(|e| anyhow!("Failed to create the PCZT: {e:?}"))?;
 
         let io_finalized = IoFinalizer::new(created)
             .finalize_io(UnwrapErr(SysRng))
@@ -374,7 +375,7 @@ impl Command {
 
         // Add the recipient address metadata to the generated output to permit
         // verification by signers.
-        let mut updater = Updater::new(io_finalized);
+        let mut updater = Updater::new(io_finalized).map_err(|e| anyhow!("Invalid PCZT: {e:?}"))?;
         for (i, (_, recipient_addr, _)) in outputs.iter().enumerate() {
             updater = set_verification_address(updater, recipient_addr, i, &output_mapping)?;
         }

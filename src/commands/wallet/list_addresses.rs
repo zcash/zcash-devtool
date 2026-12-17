@@ -1,7 +1,7 @@
 use anyhow::anyhow;
 use clap::{Args, ValueEnum};
 use uuid::Uuid;
-use zcash_client_backend::data_api::Account;
+use zcash_client_backend::data_api::{Account, WalletRead};
 use zcash_client_sqlite::WalletDb;
 use zcash_keys::{
     address::{Address, UnifiedAddress},
@@ -24,6 +24,9 @@ enum Receiver {
     Sapling,
     /// The Orchard receiver, as a unified address carrying only Orchard.
     Orchard,
+    /// Each post-quantum (ZIP 333) receiver that the wallet stores for the account, as a
+    /// unified address carrying only that receiver.
+    Pq,
 }
 
 // Options accepted for the `list-addresses` command
@@ -120,6 +123,24 @@ impl Command {
                                 anyhow!("Failed to encode orchard-only unified address")
                             })?;
                     println!("Receiver(orchard): {}", orchard_only.encode(&params));
+                }
+                Receiver::Pq => {
+                    let pq_addresses = db_data
+                        .get_transparent_receivers(account.id(), false, false)?
+                        .into_keys()
+                        .filter_map(|receiver| {
+                            receiver.pq_p2sh().map(|pq| {
+                                UnifiedAddress::from_pq_p2sh_receiver(None, *pq, None, None)
+                                    .encode(&params)
+                            })
+                        })
+                        .collect::<std::collections::BTreeSet<_>>();
+                    if pq_addresses.is_empty() {
+                        println!("Receiver(pq): none stored for this account");
+                    }
+                    for address in pq_addresses {
+                        println!("Receiver(pq): {address}");
+                    }
                 }
             }
         }

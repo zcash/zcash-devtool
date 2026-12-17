@@ -16,7 +16,6 @@ use zcash_client_backend::{
     },
 };
 use zcash_client_sqlite::{WalletDb, util::SystemClock};
-use zcash_keys::encoding::AddressCodec;
 use zcash_primitives::transaction::{Transaction, TxId};
 use zcash_protocol::consensus::{BlockHeight, BranchId, Parameters};
 
@@ -79,9 +78,6 @@ impl Command {
         let (_, db_data) = get_db_paths(wallet_dir.as_ref());
 
         let mut db_data = WalletDb::for_path(db_data, params, SystemClock, UnwrapErr(SysRng))?;
-        let chain_tip = db_data.chain_height()?.ok_or_else(|| {
-            anyhow!("Chain height must be available to perform transaction enhancement.")
-        })?;
 
         // TODO:
         // - Create a shared Tor client.
@@ -90,93 +86,110 @@ impl Command {
         // - Fetch transactions in parallel, with timing noise.
         let mut client = self.connection.connect(params, wallet_dir.as_ref()).await?;
 
-        let mut satisfied_requests = BTreeSet::new();
-        loop {
-            let mut new_request_encountered = false;
-            for data_request in db_data.transaction_data_requests()? {
-                if satisfied_requests.contains(&data_request) {
-                    continue;
-                } else {
-                    new_request_encountered = true;
+        run_enhance(&mut client, &params, &mut db_data).await
+    }
+}
+
+/// Services the wallet's transaction data requests until none is left that this run has not
+/// already handled.
+///
+/// - Preconditions: None.
+/// - Inputs: `client` is a connection to a lightwalletd server. `params` is the wallet's
+///   network. `db_data` is the wallet.
+/// - Outputs: `Ok(())` when every request has been serviced. An error if the wallet has no
+///   chain height, if the server returns an error other than "not found", or if the wallet
+///   cannot store a result.
+/// - Side effects: fetches transactions from the server; stores each transaction, status and
+///   address history in the wallet; logs each request.
+pub(crate) async fn run_enhance<P: Parameters + Clone>(
+    client: &mut CompactTxStreamerClient<Channel>,
+    params: &P,
+    db_data: &mut WalletDb<rusqlite::Connection, P, SystemClock, UnwrapErr<SysRng>>,
+) -> Result<(), anyhow::Error> {
+    let chain_tip = db_data.chain_height()?.ok_or_else(|| {
+        anyhow!("Chain height must be available to perform transaction enhancement.")
+    })?;
+    let mut satisfied_requests = BTreeSet::new();
+    loop {
+        let mut new_request_encountered = false;
+        for data_request in db_data.transaction_data_requests()? {
+            if satisfied_requests.contains(&data_request) {
+                continue;
+            } else {
+                new_request_encountered = true;
+            }
+
+            info!("Fetching data for request {:?}", data_request);
+            match &data_request {
+                TransactionDataRequest::GetStatus(txid) => {
+                    let status = fetch_transaction(client, params, chain_tip, *txid)
+                        .await?
+                        .map_or(TransactionStatus::TxidNotRecognized, |(_, mined_height)| {
+                            mined_height
+                                .map_or(TransactionStatus::NotInMainChain, TransactionStatus::Mined)
+                        });
+                    info!("Got status {:?}", status);
+                    db_data.set_transaction_status(*txid, status)?;
                 }
-
-                info!("Fetching data for request {:?}", data_request);
-                match &data_request {
-                    TransactionDataRequest::GetStatus(txid) => {
-                        let status = fetch_transaction(&mut client, &params, chain_tip, *txid)
-                            .await?
-                            .map_or(TransactionStatus::TxidNotRecognized, |(_, mined_height)| {
-                                mined_height.map_or(
-                                    TransactionStatus::NotInMainChain,
-                                    TransactionStatus::Mined,
-                                )
-                            });
-                        info!("Got status {:?}", status);
-                        db_data.set_transaction_status(*txid, status)?;
-                    }
-                    TransactionDataRequest::Enhancement(txid) => {
-                        match fetch_transaction(&mut client, &params, chain_tip, *txid).await? {
-                            None => {
-                                info!("Txid not recognized {:?}", txid);
-                                db_data.set_transaction_status(
-                                    *txid,
-                                    TransactionStatus::TxidNotRecognized,
-                                )?;
-                            }
-                            Some((tx, mined_height)) => {
-                                info!(
-                                    "Enhancing tx {:?} with mined height {:?}",
-                                    txid, mined_height
-                                );
-                                decrypt_and_store_transaction(
-                                    &params,
-                                    &mut db_data,
-                                    &tx,
-                                    mined_height,
-                                )?;
-                            }
+                TransactionDataRequest::Enhancement(txid) => {
+                    match fetch_transaction(client, params, chain_tip, *txid).await? {
+                        None => {
+                            info!("Txid not recognized {:?}", txid);
+                            db_data.set_transaction_status(
+                                *txid,
+                                TransactionStatus::TxidNotRecognized,
+                            )?;
                         }
-                    }
-                    TransactionDataRequest::TransactionsInvolvingAddress(tia) => {
-                        let address = tia.address().encode(&params);
-                        let request = service::TransparentAddressBlockFilter {
-                            address: address.clone(),
-                            range: Some(BlockRange {
-                                start: Some(service::BlockId {
-                                    height: u64::from(tia.block_range_start()),
-                                    ..Default::default()
-                                }),
-                                end: tia.block_range_end().map(|h| service::BlockId {
-                                    height: u64::from(h - 1), // `BlockRange` end is inclusive.
-                                    ..Default::default()
-                                }),
-                                pool_types: Default::default(),
-                            }),
-                        };
-
-                        let mut stream = client.get_taddress_txids(request).await?.into_inner();
-                        while let Some(raw_tx) = stream.next().await {
-                            let (tx, mined_height) =
-                                parse_raw_transaction(&params, chain_tip, raw_tx?)?;
+                        Some((tx, mined_height)) => {
                             info!(
-                                "Found tx {:?} for address {} with mined height {:?}",
-                                tx.txid(),
-                                address,
-                                mined_height
+                                "Enhancing tx {:?} with mined height {:?}",
+                                txid, mined_height
                             );
-                            decrypt_and_store_transaction(&params, &mut db_data, &tx, mined_height)?
+                            decrypt_and_store_transaction(params, db_data, &tx, mined_height)?;
                         }
                     }
                 }
+                TransactionDataRequest::TransactionsInvolvingAddress(tia) => {
+                    // The backend names the address to look up: a transparent address for
+                    // a legacy receiver, or the post-quantum-only Unified Address of a
+                    // post-quantum receiver.
+                    let address = tia.lookup_address(params).encode();
+                    let request = service::TransparentAddressBlockFilter {
+                        address: address.clone(),
+                        range: Some(BlockRange {
+                            start: Some(service::BlockId {
+                                height: u64::from(tia.block_range_start()),
+                                ..Default::default()
+                            }),
+                            end: tia.block_range_end().map(|h| service::BlockId {
+                                height: u64::from(h - 1), // `BlockRange` end is inclusive.
+                                ..Default::default()
+                            }),
+                            pool_types: Default::default(),
+                        }),
+                    };
 
-                satisfied_requests.insert(data_request);
+                    let mut stream = client.get_taddress_txids(request).await?.into_inner();
+                    while let Some(raw_tx) = stream.next().await {
+                        let (tx, mined_height) = parse_raw_transaction(params, chain_tip, raw_tx?)?;
+                        info!(
+                            "Found tx {:?} for address {} with mined height {:?}",
+                            tx.txid(),
+                            address,
+                            mined_height
+                        );
+                        decrypt_and_store_transaction(params, db_data, &tx, mined_height)?
+                    }
+                }
             }
 
-            if !new_request_encountered {
-                break;
-            }
+            satisfied_requests.insert(data_request);
         }
 
-        Ok(())
+        if !new_request_encountered {
+            break;
+        }
     }
+
+    Ok(())
 }

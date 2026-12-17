@@ -103,7 +103,7 @@ fn print_transparent_inputs<P: Parameters, A>(
             zcash_protocol::TxId::from_bytes(*outpoint.hash()),
             outpoint.n(),
             format_zec(input.value(), net),
-            input.recipient_address().encode(params),
+            transparent_receiver_string(&input.recipient(), params),
         );
     }
 }
@@ -193,5 +193,21 @@ fn print_memo(indent: usize, memo: &MemoBytes) {
             println!("{pad}Memo (future): {}", hex::encode(bytes.as_slice()))
         }
         Err(_) => println!("{pad}Memo (raw): {}", hex::encode(memo.as_slice())),
+    }
+}
+
+/// Returns the encoding of a transparent receiver of the wallet: the transparent address of
+/// a legacy receiver, or the post-quantum-only Unified Address of a post-quantum receiver.
+fn transparent_receiver_string<P: Parameters>(
+    receiver: &zcash_keys::address::TransparentReceiver,
+    params: &P,
+) -> String {
+    match (receiver.legacy(), receiver.pq_p2sh()) {
+        (Some(address), _) => address.encode(params),
+        (None, Some(pq)) => {
+            zcash_keys::address::UnifiedAddress::from_pq_p2sh_receiver(None, *pq, None, None)
+                .encode(params)
+        }
+        (None, None) => "(unknown transparent receiver)".to_owned(),
     }
 }

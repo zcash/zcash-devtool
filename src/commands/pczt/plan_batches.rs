@@ -156,6 +156,7 @@ fn count_actions(path: &std::path::Path) -> anyhow::Result<usize> {
     let mut orchard = 0usize;
     let mut ironwood = 0usize;
     Verifier::new(pczt)
+        .map_err(|e| anyhow!("Invalid PCZT: {e:?}"))?
         .with_orchard(|bundle| {
             orchard = bundle.actions().len();
             Ok::<_, pczt::roles::verifier::OrchardError<()>>(())

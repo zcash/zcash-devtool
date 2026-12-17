@@ -258,7 +258,8 @@ ephemeral = true
     assert (spent["txid"], spent["vout"]) == (fund["txid"], coin["n"])
     returned, = spend["vout"]
     assert address in returned["scriptPubKey"]["addresses"]
-    assert coin["valueZat"] - returned["valueZat"] == 53_000
+    # ZIP 317 Revision 3: a single-key Bonsai input counts as 10 logical actions.
+    assert coin["valueZat"] - returned["valueZat"] == 10_000
     print(f"Returned {returned['valueZat']} zatoshis to the original wallet receiver.")
 
     bob_key = ("-i", bob_identity, "--key-index", "7")
@@ -366,7 +367,9 @@ ephemeral = true
     assert (pq_change["n"], pq_change["scheme"], pq_change["commitment"]) == (
         1, bob_scheme, bob_commitment,
     )
-    assert paid["valueZat"] - received["valueZat"] - pq_change["valueZat"] == 53_000
+    # ZIP 317 Revision 3: a single-key Bonsai input counts as 10 logical actions.
+    fee = paid["valueZat"] - received["valueZat"] - pq_change["valueZat"]
+    assert fee == 10_000, fee
 
     def inspect_spend(raw, *previous):
         options = [item for path in previous for item in ("--previous-transaction", path)]
@@ -374,17 +377,17 @@ ephemeral = true
 
     checked = inspect_spend(spend["hex"], explicit_fund_file)
     assert f"ID: {spend['txid']}" in checked and "Version: V7" in checked
-    assert "Explicit fee: 53000 zatoshis" in checked
+    assert "Explicit fee: 10000 zatoshis" in checked
     assert f"prevout: txid {fund['txid']}, index 1" in checked
-    assert "output 1: 97000 zatoshis" in checked
+    assert "output 1: 140000 zatoshis" in checked
     assert "PQ spend 0 verified" in checked
     assert "missing previous transaction" in inspect_spend(spend["hex"])
 
     for data in (spend["hex"], spend["txid"]):
         looked_up = inspect_lookup(data, "--network", "regtest")
-        assert f"ID: {spend['txid']}" in looked_up and "Explicit fee: 53000 zatoshis" in looked_up
+        assert f"ID: {spend['txid']}" in looked_up and "Explicit fee: 10000 zatoshis" in looked_up
         assert f"prevout: txid {fund['txid']}, index 1" in looked_up
-        assert "output 1: 97000 zatoshis" in looked_up
+        assert "output 1: 140000 zatoshis" in looked_up
         assert "PQ spend 0 verified" in looked_up
 
     different_network = inspect_lookup(spend["hex"], "--network", "test")
@@ -425,7 +428,9 @@ ephemeral = true
     ironwood_change, = ironwood["pqvout"]
     assert (ironwood_input["txid"], ironwood_input["vout"]) == (spend["txid"], 1)
     assert ironwood["ironwood"]["valueBalanceZat"] == -20_000
-    assert ironwood_change["valueZat"] == pq_change["valueZat"] - 20_000 - 55_000
+    # ZIP 317 Revision 3: 10 logical actions for the Bonsai input and 2 for Ironwood.
+    fee = pq_change["valueZat"] - 20_000 - ironwood_change["valueZat"]
+    assert fee == 12_000, fee
     assert ironwood_change["commitment"] == bob_commitment
     assert "PQ spend 0 verified" in inspect_spend(ironwood["hex"], spend_file)
 

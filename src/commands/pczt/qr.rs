@@ -21,8 +21,10 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, Stdout, stdin, stdout},
 };
 
+use zcash_protocol::consensus::{NetworkType, Parameters};
+
 use super::qr_density::QrDensity;
-use crate::ShutdownListener;
+use crate::{ShutdownListener, data::Network};
 
 #[cfg(feature = "tui")]
 use crate::tui::Tui;
@@ -209,7 +211,7 @@ pub(crate) struct SendBatch {
 /// intact) for the post-signing combine -- see `apply_batch_signatures_and_write`, which
 /// applies the device's returned real-spend signatures onto the original files, not the
 /// redacted copies sent over the wire.
-fn redact_for_batch_signer(pczt: Pczt) -> Pczt {
+fn redact_for_batch_signer(pczt: Pczt) -> Result<Pczt, pczt::ValidationError> {
     use pczt::roles::redactor::Redactor;
 
     fn redact_bundle(r: pczt::roles::redactor::orchard::OrchardRedactor<'_>) {
@@ -222,19 +224,23 @@ fn redact_for_batch_signer(pczt: Pczt) -> Pczt {
         });
     }
 
-    Redactor::new(pczt)
+    Ok(Redactor::new(pczt)?
         .redact_orchard_with(redact_bundle)
         .redact_ironwood_with(redact_bundle)
-        .finish()
+        .finish())
 }
 
 /// Applies [`redact_for_batch_signer`] to every PCZT when `redact` is set, otherwise passes
 /// them through unchanged. Shared by `to-qr-batch` and `batch-sign`'s outgoing side.
-fn maybe_redact_batch(pczts: Vec<Pczt>, redact: bool) -> Vec<Pczt> {
+///
+/// # Errors
+///
+/// Returns the [`pczt::ValidationError`] of the first PCZT that is not valid.
+fn maybe_redact_batch(pczts: Vec<Pczt>, redact: bool) -> Result<Vec<Pczt>, pczt::ValidationError> {
     if redact {
         pczts.into_iter().map(redact_for_batch_signer).collect()
     } else {
-        pczts
+        Ok(pczts)
     }
 }
 
@@ -316,7 +322,8 @@ fn render_qr(ur: &str) -> anyhow::Result<String> {
 
 impl SendBatch {
     pub(crate) async fn run(self, mut shutdown: ShutdownListener) -> Result<(), anyhow::Error> {
-        let pczts = maybe_redact_batch(read_pczts(&self.pczts)?, self.redact);
+        let pczts = maybe_redact_batch(read_pczts(&self.pczts)?, self.redact)
+            .map_err(|e| anyhow!("Invalid PCZT: {e:?}"))?;
         println!("Batching {} PCZT(s)", pczts.len());
 
         // `to-qr-batch` never scans for a response itself, so it has no use for the request id
@@ -458,6 +465,13 @@ pub(crate) struct ReceiveBatch {
     #[arg(long = "pczt", required = true, num_args = 1..)]
     pczts: Vec<PathBuf>,
 
+    /// The network of the PCZTs: "main", "test" or "regtest" (requires the `regtest_support`
+    /// feature). The Signer refuses a PCZT whose coin type or recipient addresses are not of
+    /// this network.
+    #[arg(short, long)]
+    #[arg(value_parser = Network::parse)]
+    network: Network,
+
     /// Instead of overwriting each --pczt file in place, write the signed PCZT alongside it
     /// with this suffix appended to the filename (e.g. ".signed" writes "0.pczt.signed").
     #[arg(long)]
@@ -517,7 +531,13 @@ impl ReceiveBatch {
         // No expected request id to check against -- `from-qr-batch` is a standalone command
         // that never saw the original `to-qr-batch` invocation's request id.
         let response = decode_batch_sig_result(&result_packet, None)?;
-        apply_batch_signatures_and_write(&self.pczts, pczts, &response, self.out_suffix.as_deref())
+        apply_batch_signatures_and_write(
+            &self.pczts,
+            pczts,
+            &response,
+            self.network.network_type(),
+            self.out_suffix.as_deref(),
+        )
     }
 }
 
@@ -530,6 +550,13 @@ pub(crate) struct BatchSign {
     /// PCZT once the device's response is decoded, unless --out-suffix is given.
     #[arg(long = "pczt", required = true, num_args = 1..)]
     pczts: Vec<PathBuf>,
+
+    /// The network of the PCZTs: "main", "test" or "regtest" (requires the `regtest_support`
+    /// feature). The Signer refuses a PCZT whose coin type or recipient addresses are not of
+    /// this network.
+    #[arg(short, long)]
+    #[arg(value_parser = Network::parse)]
+    network: Network,
 
     /// Instead of overwriting each --pczt file in place, write the signed PCZT alongside it
     /// with this suffix appended to the filename (e.g. ".signed" writes "0.pczt.signed").
@@ -586,7 +613,8 @@ impl BatchSign {
         #[cfg(feature = "tui")] tui: Tui,
     ) -> Result<(), anyhow::Error> {
         let original_pczts = read_pczts(&self.pczts)?;
-        let outgoing_pczts = maybe_redact_batch(original_pczts.clone(), self.redact);
+        let outgoing_pczts = maybe_redact_batch(original_pczts.clone(), self.redact)
+            .map_err(|e| anyhow!("Invalid PCZT: {e:?}"))?;
         println!("Sending batch of {} PCZT(s)", outgoing_pczts.len());
 
         let (batch_packet, request_id) = build_batch_request_packet(outgoing_pczts)?;
@@ -656,6 +684,7 @@ impl BatchSign {
             &self.pczts,
             original_pczts,
             &response,
+            self.network.network_type(),
             self.out_suffix.as_deref(),
         )
     }
@@ -720,6 +749,7 @@ fn apply_batch_signatures_and_write(
     paths: &[PathBuf],
     pczts: Vec<Pczt>,
     response: &BatchSignResponse,
+    network: NetworkType,
     out_suffix: Option<&str>,
 ) -> anyhow::Result<()> {
     if response.signatures().len() != pczts.len() {
@@ -732,8 +762,8 @@ fn apply_batch_signatures_and_write(
     }
 
     for ((path, pczt), signatures) in paths.iter().zip(pczts).zip(response.signatures().iter()) {
-        let mut signer =
-            Signer::new(pczt).map_err(|e| anyhow!("Failed to load {}: {:?}", path.display(), e))?;
+        let mut signer = Signer::new(pczt, network)
+            .map_err(|e| anyhow!("Failed to load {}: {:?}", path.display(), e))?;
         for signature in signatures {
             signer
                 .apply_orchard_spend_auth_signature(signature)
@@ -1711,7 +1741,7 @@ mod tests {
             .build()
             .expect("empty PCZT builds");
 
-        let redacted = redact_for_batch_signer(pczt);
+        let redacted = redact_for_batch_signer(pczt).expect("an empty PCZT is valid");
         redacted.serialize().expect("redacted PCZT serializes");
     }
 
@@ -1726,7 +1756,7 @@ mod tests {
             .expect("empty PCZT builds");
         let original_bytes = pczt.clone().serialize().expect("serializes");
 
-        let passed_through = maybe_redact_batch(vec![pczt], false);
+        let passed_through = maybe_redact_batch(vec![pczt], false).expect("no redaction");
         assert_eq!(passed_through.len(), 1);
         assert_eq!(
             passed_through[0].clone().serialize().expect("serializes"),

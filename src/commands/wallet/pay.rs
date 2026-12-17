@@ -9,7 +9,10 @@ use zip321::TransactionRequest;
 use zcash_primitives::transaction::TxVersion;
 
 use crate::{
-    commands::wallet::send::{PaymentContext, pay},
+    commands::wallet::{
+        propose::{FundingPolicy, SpendPolicyArgs},
+        send::{PaymentContext, pay},
+    },
     remote::ConnectionArgs,
 };
 
@@ -45,6 +48,9 @@ pub(crate) struct Command {
     /// Do not require confirmation after inspection of the generated proposal
     #[arg(long)]
     disable_confirmation: bool,
+
+    #[command(flatten)]
+    spend_policy: SpendPolicyArgs,
 }
 
 impl PaymentContext for Command {
@@ -75,6 +81,10 @@ impl PaymentContext for Command {
 
     fn tx_version(&self) -> Option<TxVersion> {
         None
+    }
+
+    fn funding_policy(&self) -> anyhow::Result<FundingPolicy> {
+        self.spend_policy.funding_policy()
     }
 }
 

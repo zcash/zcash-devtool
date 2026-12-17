@@ -20,11 +20,16 @@ use zcash_client_backend::{
         },
     },
     fees::{DustOutputPolicy, SplitPolicy, StandardFeeRule, standard::MultiOutputChangeStrategy},
+    proposal::MaxTransactionSize,
     wallet::OvkPolicy,
 };
 use zcash_client_sqlite::{WalletDb, util::SystemClock};
 use zcash_keys::encoding::AddressCodec;
-use zcash_protocol::{ShieldedPool, value::Zatoshis};
+use zcash_protocol::{
+    ShieldedPool,
+    consensus::{self, Parameters as _},
+    value::Zatoshis,
+};
 
 use crate::{commands::select_account, config::WalletConfig, data::get_db_paths, error};
 
@@ -68,11 +73,29 @@ impl Command {
             .map(|address| TransparentAddress::decode(&params, &address))
             .collect::<Result<HashSet<_>, _>>()?;
 
+        // For this dev tool, shield all funds immediately.
+        let target_height = match db_data.chain_height()? {
+            Some(chain_height) => (chain_height + 1).into(),
+            // If we haven't scanned anything, there's nothing to do.
+            None => return Ok(()),
+        };
+
+        // From NU6.3 onward consensus forbids value flowing into the Orchard pool,
+        // so newly shielded funds go to Ironwood instead.
+        let shield_pool = if params
+            .activation_height(consensus::NetworkUpgrade::Nu6_3)
+            .is_some_and(|activation| target_height >= activation.into())
+        {
+            ShieldedPool::Ironwood
+        } else {
+            ShieldedPool::Orchard
+        };
+
         // Create the PCZT.
         let change_strategy = MultiOutputChangeStrategy::new(
             StandardFeeRule::Zip317,
             None,
-            ShieldedPool::Orchard,
+            shield_pool,
             DustOutputPolicy::default(),
             SplitPolicy::with_min_output_value(
                 NonZeroUsize::new(self.target_note_count)
@@ -82,18 +105,16 @@ impl Command {
         );
         let input_selector = GreedyInputSelector::new();
 
-        // For this dev tool, shield all funds immediately.
-        let target_height = match db_data.chain_height()? {
-            Some(chain_height) => (chain_height + 1).into(),
-            // If we haven't scanned anything, there's nothing to do.
-            None => return Ok(()),
-        };
         let confirmations_policy = ConfirmationsPolicy::MIN;
         let transparent_balances =
             db_data.get_transparent_balances(account.id(), target_height, confirmations_policy)?;
-        let from_addrs = transparent_balances
+        // Every receiver with a balance, post-quantum ones included; with `--address`,
+        // only the named legacy addresses.
+        let from_receivers = transparent_balances
             .into_keys()
-            .filter(|a| addresses.is_empty() || addresses.contains(a))
+            .filter(|receiver| {
+                addresses.is_empty() || receiver.legacy().is_some_and(|a| addresses.contains(a))
+            })
             .collect::<Vec<_>>();
 
         let proposal = propose_shielding(
@@ -102,10 +123,11 @@ impl Command {
             &input_selector,
             &change_strategy,
             Zatoshis::ZERO,
-            &from_addrs,
+            &from_receivers,
             account.id(),
             confirmations_policy,
             CoinbaseFilter::AllTransparentOutputs,
+            MaxTransactionSize::ZIP_273_DEFAULT,
             None,
         )
         .map_err(error::Error::Shield)?;
