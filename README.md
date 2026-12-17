@@ -119,7 +119,7 @@ The setup runs once for each threshold wallet:
 | 1 | Each cosigner | `key-batch` | A new multisig account, a key batch file for the coordinator, and the batch digest on the screen |
 | 2 | Coordinator | `create` | The policy file, for every cosigner |
 | 3 | Each cosigner | `check` | A check of this wallet's keys in the policy, and the batch digest of each cosigner and the policy ID on the screen. Nothing is recorded. |
-| 4 | Each cosigner | `accept --policy-id --confirmed` | The policy is recorded in this wallet, after the user confirmed the batch digest of every other cosigner and the cosigners compared the ID |
+| 4 | Each cosigner | `accept --policy-id --threshold --confirmed` | The policy is recorded in this wallet, after a check of the agreed threshold, after the user confirmed the batch digest of every other cosigner, and after the cosigners compared the ID |
 | 5 | Each cosigner | `address` | The address at an index of the accepted policy |
 
 A payment out of the threshold wallet needs three commands:
@@ -150,11 +150,12 @@ zcash-devtool wallet -w "$wallet" bonsai multisig check -i "$identity" treasury.
 # 4. The cosigners meet over a channel that authenticates each of them, for example a
 #    call. Each cosigner reads out the batch digest that its key-batch printed, and the
 #    others compare it with the digest that check printed for that cosigner. They also
-#    compare the policy ID. Each cosigner then runs accept with that ID and one
-#    --confirmed for each other cosigner. This checks the keys again and records the
-#    policy in its wallet. Here Alice runs it.
+#    compare the policy ID. Each cosigner then runs accept with that ID, the threshold
+#    that the cosigners agreed on, and one --confirmed for each other cosigner. accept
+#    refuses a policy with another threshold or another number of cosigners. It checks
+#    the keys again and records the policy in its wallet. Here Alice runs it.
 zcash-devtool wallet -w "$wallet" bonsai multisig accept -i "$identity" treasury.policy \
-  --policy-id "$policy_id" --confirmed Bob --confirmed Carol
+  --policy-id "$policy_id" --threshold 2-of-3 --confirmed Bob --confirmed Carol
 # 5. Each cosigner stores a backup copy of the policy file. Then, in its own wallet, it
 #    shows the address at an index of the accepted policy.
 zcash-devtool wallet -w "$wallet" bonsai multisig address treasury.policy \

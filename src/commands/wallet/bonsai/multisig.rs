@@ -31,12 +31,13 @@
 //! - `key-batch` prints the digest of the batch ([`messages::BatchDigest`]), and `check`
 //!   prints the digest of each cosigner's batch as the policy holds it. Each cosigner
 //!   reads its digest out to the others over a channel that authenticates it. `accept`
-//!   requires the user to confirm the digest of every other cosigner by name, so a
-//!   replaced batch of another cosigner is refused. ZIP 48 requires a wallet to establish
-//!   the authenticity of each other cosigner's batch, and lets it do so with its user's
-//!   confirmation.
-//! - `check` prints the threshold, the cosigners and the policy ID. Only the user can see
-//!   an extra cosigner or a lower threshold that every cosigner received.
+//!   refuses a policy unless the user confirms the digest of every other cosigner by
+//!   name. ZIP 48 requires a wallet to establish the authenticity of each other
+//!   cosigner's batch, and lets it do so with its user's confirmation.
+//! - `check` prints the threshold, the cosigners and the policy ID. `accept` requires the
+//!   threshold that the cosigners agreed on (`--threshold K-of-N`) and refuses a policy
+//!   with another threshold or another number of cosigners, as ZIP 48 requires before any
+//!   address is shown.
 //! - `accept` records a policy only with the policy ID that the cosigners compared over a
 //!   second channel. A policy that differs between two cosigners has two IDs. `accept`
 //!   makes the key check of `check` again before it records the policy.
@@ -50,9 +51,11 @@ mod messages;
 mod spend;
 mod store;
 
+use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use anyhow::Context;
 use clap::{Args, Subcommand, ValueEnum};
@@ -189,6 +192,11 @@ pub(crate) struct Accept {
     /// cosigner over a second channel.
     #[arg(long)]
     policy_id: String,
+    /// The threshold that the cosigners agreed on: K signatures of N cosigners, for
+    /// example `2-of-3`. `accept` refuses a policy with another threshold or another
+    /// number of cosigners. ZIP 48 requires this check before any address is shown.
+    #[arg(long, value_name = "K-of-N")]
+    threshold: Threshold,
     /// The name of another cosigner whose batch digest you confirmed. Give this option
     /// once for each other cosigner of the policy. Confirm a cosigner only after that
     /// cosigner read out the digest that its `key-batch` printed, over a channel that
@@ -210,6 +218,56 @@ pub(crate) struct AddressCommand {
     /// recover an address. ZIP 48 forbids showing an address before this confirmation.
     #[arg(long)]
     policy_backed_up: bool,
+}
+
+/// A threshold as the cosigners agree on it: `required` signatures of `cosigners`
+/// cosigners. Its text form is `K-of-N`, for example `2-of-3`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Threshold {
+    required: usize,
+    cosigners: usize,
+}
+
+impl Threshold {
+    /// The threshold of `policy`.
+    fn of(policy: &Policy) -> Self {
+        Self {
+            required: usize::from(policy.required()),
+            cosigners: policy.cosigners().len(),
+        }
+    }
+}
+
+impl fmt::Display for Threshold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}-of-{}", self.required, self.cosigners)
+    }
+}
+
+/// A threshold that is not written as `K-of-N` with two decimal numbers.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("a threshold is written K-of-N, for example 2-of-3")]
+pub(crate) struct ThresholdSyntaxError;
+
+impl FromStr for Threshold {
+    type Err = ThresholdSyntaxError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let number = |digits: &str| {
+            // `usize::from_str` also takes a leading `+`.
+            digits
+                .bytes()
+                .all(|byte| byte.is_ascii_digit())
+                .then(|| digits.parse().ok())
+                .flatten()
+                .ok_or(ThresholdSyntaxError)
+        };
+        let (required, cosigners) = text.split_once("-of-").ok_or(ThresholdSyntaxError)?;
+        Ok(Self {
+            required: number(required)?,
+            cosigners: number(cosigners)?,
+        })
+    }
 }
 
 /// A failure of a multisig command.
@@ -248,6 +306,17 @@ pub(crate) enum MultisigError {
         "--policy-id is not the ID of this policy file; do not accept it, and ask the coordinator which policy is correct"
     )]
     PolicyIdMismatch,
+    /// The policy has another threshold or another number of cosigners than the
+    /// cosigners agreed on.
+    #[error(
+        "the threshold of the policy is {policy}, but the cosigners agreed on {agreed}; do not accept it, and tell the other cosigners"
+    )]
+    ThresholdMismatch {
+        /// The threshold that `--threshold` gives.
+        agreed: Threshold,
+        /// The threshold of the policy.
+        policy: Threshold,
+    },
     /// A `--confirmed` name is the name of no cosigner of the policy.
     #[error("no cosigner of this policy has the name {0} that --confirmed gives")]
     UnknownCosigner(String),
@@ -464,7 +533,7 @@ impl Create {
         test_network(policy.network())?;
         print_policy(&policy);
         eprintln!(
-            "Send the policy to every cosigner. Each cosigner runs `check`, confirms the batch digest of each other cosigner and compares the policy ID with the others, then runs `accept --policy-id <ID> --confirmed <name>...`."
+            "Send the policy to every cosigner. Each cosigner runs `check`, confirms the batch digest of each other cosigner and compares the policy ID with the others, then runs `accept --policy-id <ID> --threshold K-of-N --confirmed <name>...`."
         );
         write_message(&self.output, MessageType::Policy, &policy.encode())
     }
@@ -526,7 +595,7 @@ impl Check {
         check_own_keys(&wallet, &policy)?;
         print_policy(&policy);
         eprintln!(
-            "This wallet's keys in the policy are correct. Nothing is recorded. Hear each other cosigner read out its batch digest over a channel that authenticates it, and compare it with the digest above. Compare the policy ID with every other cosigner over a second channel. Then run `accept --policy-id <ID>` with `--confirmed <name>` for each other cosigner."
+            "This wallet's keys in the policy are correct. Nothing is recorded. Hear each other cosigner read out its batch digest over a channel that authenticates it, and compare it with the digest above. Compare the policy ID with every other cosigner over a second channel. Then run `accept --policy-id <ID> --threshold K-of-N`, with the threshold that the cosigners agreed on and `--confirmed <name>` for each other cosigner."
         );
         Ok(())
     }
@@ -571,30 +640,46 @@ fn check_confirmations(
     }
 }
 
+/// What the user of a cosigner states to `accept` about the agreement of the cosigners.
+struct Agreement<'a> {
+    /// The policy ID that the cosigners compared, in hexadecimal.
+    policy_id: &'a str,
+    /// The threshold that the cosigners agreed on.
+    threshold: Threshold,
+    /// The names of the other cosigners whose batch digests the user confirmed.
+    confirmed: &'a [String],
+}
+
 /// Makes every check that `accept` makes before it records `policy`.
 ///
-/// - Inputs: `wallet` holds the seed of this cosigner. `policy_id` is the policy ID that
-///   the user compared with the other cosigners, in hexadecimal. `confirmed` holds the
-///   names of the other cosigners whose batch digests the user confirmed.
+/// - Inputs: `wallet` holds the seed of this cosigner. `agreement` is what the user
+///   states about the agreement of the cosigners.
 /// - Outputs: the cosigner of `policy` that the wallet is. An error if a check of
-///   [`check_own_keys`] fails, if `policy_id` is not the ID of `policy`, or if
-///   [`check_confirmations`] refuses `confirmed`.
+///   [`check_own_keys`] fails, if the threshold of `policy` is not the agreed threshold,
+///   if the policy ID is not the ID of `policy`, or if [`check_confirmations`] refuses the
+///   confirmed names.
 /// - Side effects: none.
 fn verify_acceptance<'a>(
     wallet: &WalletSeed,
     policy: &'a Policy,
-    policy_id: &str,
-    confirmed: &[String],
+    agreement: &Agreement<'_>,
 ) -> anyhow::Result<&'a Cosigner> {
     let own = check_own_keys(wallet, policy)?;
-    let compared: [u8; 32] = hex::decode(policy_id)
+    if Threshold::of(policy) != agreement.threshold {
+        return Err(MultisigError::ThresholdMismatch {
+            agreed: agreement.threshold,
+            policy: Threshold::of(policy),
+        }
+        .into());
+    }
+    let compared: [u8; 32] = hex::decode(agreement.policy_id)
         .ok()
         .and_then(|bytes| bytes.try_into().ok())
         .ok_or(MultisigError::MalformedPolicyId)?;
     if messages::PolicyId::from_bytes(compared) != policy.id() {
         return Err(MultisigError::PolicyIdMismatch.into());
     }
-    check_confirmations(policy, own, confirmed)?;
+    check_confirmations(policy, own, agreement.confirmed)?;
     Ok(own)
 }
 
@@ -602,7 +687,12 @@ impl Accept {
     fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
         let wallet = self.seed.load(wallet_dir)?;
         let policy = Policy::decode(&read_message(&self.policy, MessageType::Policy)?)?;
-        let own = verify_acceptance(&wallet, &policy, &self.policy_id, &self.confirmed)?;
+        let agreement = Agreement {
+            policy_id: &self.policy_id,
+            threshold: self.threshold,
+            confirmed: &self.confirmed,
+        };
+        let own = verify_acceptance(&wallet, &policy, &agreement)?;
         let now = OffsetDateTime::now_utc();
         let recorded = with_store(wallet_dir, |store| {
             match store.issued_key_count(own.id())? {
@@ -753,57 +843,126 @@ mod tests {
             .expect("a MultisigError")
     }
 
-    #[test]
-    fn accept_requires_a_confirmation_of_every_other_cosigner() {
+    /// Runs the checks of `accept` for Bob in the policy of the test vector.
+    fn accept_as_bob(threshold: &str, confirmed: &[&str]) -> anyhow::Result<String> {
         let policy = vector_policy();
         let id = policy.id().to_string();
+        let confirmed = names(confirmed);
+        let agreement = Agreement {
+            policy_id: &id,
+            threshold: threshold.parse().unwrap(),
+            confirmed: &confirmed,
+        };
+        verify_acceptance(&vector_wallet(1), &policy, &agreement)
+            .map(|own| own.name().as_str().to_owned())
+    }
+
+    #[test]
+    fn accept_requires_a_confirmation_of_every_other_cosigner() {
         // Bob confirms Alice and Carol.
-        let bob = vector_wallet(1);
-        let own = verify_acceptance(&bob, &policy, &id, &names(&["Alice", "Carol"])).unwrap();
-        assert_eq!(own.name().as_str(), "Bob");
+        assert_eq!(accept_as_bob("2-of-3", &["Alice", "Carol"]).unwrap(), "Bob");
         // A repeated name is accepted.
-        assert!(
-            verify_acceptance(&bob, &policy, &id, &names(&["Carol", "Alice", "Carol"])).is_ok()
-        );
+        assert!(accept_as_bob("2-of-3", &["Carol", "Alice", "Carol"]).is_ok());
 
         // Carol is not confirmed, or nobody is.
         assert_eq!(
-            multisig_error(verify_acceptance(&bob, &policy, &id, &names(&["Alice"]))),
+            multisig_error(accept_as_bob("2-of-3", &["Alice"])),
             MultisigError::UnconfirmedCosigners(names(&["Carol"]))
         );
         assert_eq!(
-            multisig_error(verify_acceptance(&bob, &policy, &id, &[])),
+            multisig_error(accept_as_bob("2-of-3", &[])),
             MultisigError::UnconfirmedCosigners(names(&["Alice", "Carol"]))
         );
         // A name of no cosigner, also next to the right names.
         assert_eq!(
-            multisig_error(verify_acceptance(
-                &bob,
-                &policy,
-                &id,
-                &names(&["Alice", "Carol", "Mallory"])
-            )),
+            multisig_error(accept_as_bob("2-of-3", &["Alice", "Carol", "Mallory"])),
             MultisigError::UnknownCosigner("Mallory".into())
         );
         // Names are compared exactly.
         assert_eq!(
-            multisig_error(verify_acceptance(
-                &bob,
-                &policy,
-                &id,
-                &names(&["alice", "Carol"])
-            )),
+            multisig_error(accept_as_bob("2-of-3", &["alice", "Carol"])),
             MultisigError::UnknownCosigner("alice".into())
         );
         // Bob's own name.
         assert_eq!(
-            multisig_error(verify_acceptance(
-                &bob,
-                &policy,
-                &id,
-                &names(&["Alice", "Bob", "Carol"])
-            )),
+            multisig_error(accept_as_bob("2-of-3", &["Alice", "Bob", "Carol"])),
             MultisigError::OwnCosignerConfirmed("Bob".into())
+        );
+    }
+
+    #[test]
+    fn accept_requires_the_agreed_threshold() {
+        let policy = Threshold {
+            required: 2,
+            cosigners: 3,
+        };
+        for agreed in ["1-of-3", "3-of-3", "2-of-2", "2-of-4"] {
+            assert_eq!(
+                multisig_error(accept_as_bob(agreed, &["Alice", "Carol"])),
+                MultisigError::ThresholdMismatch {
+                    agreed: agreed.parse().unwrap(),
+                    policy,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn thresholds_are_written_k_of_n() {
+        assert_eq!(
+            "17-of-20".parse(),
+            Ok(Threshold {
+                required: 17,
+                cosigners: 20
+            })
+        );
+        assert_eq!("2-of-3".parse::<Threshold>().unwrap().to_string(), "2-of-3");
+        for malformed in [
+            "",
+            "2",
+            "2of3",
+            "2-of-",
+            "-of-3",
+            "two-of-3",
+            "2-of-3-of-4",
+            "+2-of-3",
+            "2 -of-3",
+            "2/3",
+        ] {
+            assert_eq!(malformed.parse::<Threshold>(), Err(ThresholdSyntaxError));
+        }
+    }
+
+    #[test]
+    fn accept_takes_the_threshold_and_repeated_confirmations() {
+        use clap::Parser;
+
+        #[derive(Debug, Parser)]
+        struct Cli {
+            #[command(flatten)]
+            accept: Accept,
+        }
+        let parsed = Cli::try_parse_from([
+            "accept",
+            "-i",
+            "identity.txt",
+            "treasury.policy",
+            "--policy-id",
+            "00",
+            "--threshold",
+            "2-of-3",
+            "--confirmed",
+            "Bob",
+            "--confirmed",
+            "Carol",
+        ])
+        .unwrap();
+        assert_eq!(parsed.accept.threshold.to_string(), "2-of-3");
+        assert_eq!(parsed.accept.confirmed, names(&["Bob", "Carol"]));
+        // The threshold is required.
+        assert!(
+            Cli::try_parse_from(["accept", "-i", "identity.txt", "p", "--policy-id", "00"])
+                .is_err()
         );
     }
 

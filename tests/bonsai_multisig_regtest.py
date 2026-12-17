@@ -168,16 +168,24 @@ ephemeral = true
             for argument in ("--confirmed", other)
         ]
 
-    # `accept` refuses while the digest of another cosigner is not confirmed.
+    threshold = f"{REQUIRED}-of-{len(COSIGNERS)}"
+    # `accept` refuses while the digest of another cosigner is not confirmed, and it
+    # refuses a threshold other than the agreed one.
     unconfirmed = multisig(
         "Alice", "accept", "-i", identity("Alice"), policy, "--policy-id", policy_id,
-        "--confirmed", "Bob", check=False,
+        "--threshold", threshold, "--confirmed", "Bob", check=False,
     )
     assert unconfirmed.returncode != 0 and "Carol" in unconfirmed.stderr, unconfirmed.stderr
+    other_threshold = multisig(
+        "Alice", "accept", "-i", identity("Alice"), policy, "--policy-id", policy_id,
+        "--threshold", f"1-of-{len(COSIGNERS)}", *confirmations("Alice"), check=False,
+    )
+    assert other_threshold.returncode != 0, other_threshold.stdout
+    assert "the cosigners agreed on 1-of-3" in other_threshold.stderr, other_threshold.stderr
     for name in COSIGNERS:
         multisig(
             name, "accept", "-i", identity(name), policy, "--policy-id", policy_id,
-            *confirmations(name),
+            "--threshold", threshold, *confirmations(name),
         )
     addresses = {
         multisig(
