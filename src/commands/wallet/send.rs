@@ -1,5 +1,5 @@
 #![allow(deprecated)]
-use std::{num::NonZeroUsize, str::FromStr};
+use std::str::FromStr;
 
 use age::Identity;
 use anyhow::anyhow;
@@ -12,13 +12,8 @@ use zcash_address::ZcashAddress;
 use zcash_client_backend::{
     data_api::{
         Account, WalletRead,
-        wallet::{
-            ConfirmationsPolicy, SpendingKeys, create_proposed_transactions,
-            input_selection::{GreedyInputSelector, SpendPolicy},
-            propose_transfer,
-        },
+        wallet::{ConfirmationsPolicy, SpendingKeys, create_proposed_transactions},
     },
-    fees::{DustOutputPolicy, SplitPolicy, StandardFeeRule, standard::MultiOutputChangeStrategy},
     proto::service,
     wallet::OvkPolicy,
 };
@@ -27,15 +22,18 @@ use zcash_keys::keys::UnifiedSpendingKey;
 use zcash_primitives::transaction::TxVersion;
 use zcash_proofs::prover::LocalTxProver;
 use zcash_protocol::{
-    ShieldedPool,
     memo::{Memo, MemoBytes},
     value::Zatoshis,
 };
 use zip321::{Payment, TransactionRequest};
 
 use crate::{
-    commands::select_account, config::WalletConfig, data::get_db_paths, error,
-    remote::ConnectionArgs, ui::proposal::print_proposal,
+    commands::{select_account, wallet::propose::propose_payment},
+    config::WalletConfig,
+    data::get_db_paths,
+    error,
+    remote::ConnectionArgs,
+    ui::proposal::print_proposal,
 };
 
 // Options accepted for the `send` command
@@ -213,34 +211,15 @@ pub(crate) async fn pay<C: PaymentContext>(
     // Create the transaction.
     println!("Creating transaction...");
     let prover = LocalTxProver::bundled();
-    let change_strategy = MultiOutputChangeStrategy::new(
-        StandardFeeRule::Zip317,
-        None,
-        ShieldedPool::Orchard,
-        DustOutputPolicy::default(),
-        SplitPolicy::with_min_output_value(
-            NonZeroUsize::new(context.target_note_count())
-                .ok_or(anyhow!("target note count must be nonzero"))?,
-            Zatoshis::from_u64(context.min_split_output_value())?,
-        ),
-    );
-    let input_selector = GreedyInputSelector::new();
-
-    let proposal = propose_transfer(
+    let proposal = propose_payment(
         &mut db_data,
-        &params,
         account.id(),
-        &input_selector,
-        &change_strategy,
         request,
+        context.target_note_count(),
+        context.min_split_output_value(),
         context.confirmations_policy(),
-        // Preserve the pre-upgrade behavior: transfers never spend
-        // transparent UTXOs; they must be shielded first.
-        &SpendPolicy::default(),
-        None,
         context.tx_version(),
-    )
-    .map_err(error::Error::from)?;
+    )?;
 
     print_proposal("Proposed transfer", &proposal, &params);
     let confirmed = !context.require_confirmation() || {

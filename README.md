@@ -120,6 +120,8 @@ The same seed, network, account, ZIP 333 key index and key mode derive the same 
 
 Select Bonsai outputs by outpoint. Automatic discovery, balance reporting, and ordinary note selection depend on upstream Bonsai wallet support. This workflow requires an NU8 server for `broadcast`, and the key derivation is available only on Testnet and regtest.
 
+To pay a Bonsai-only Unified Address from shielded funds after NU8 activation, pass it to `wallet propose` or `wallet send` with `--address`, or include it in a ZIP 321 URI for `wallet pay --payment-uri`. The wallet selects transaction version 7 automatically. A post-quantum (PQ) payment is transparent and cannot carry a memo. If a Unified Address also has a usable shielded receiver, the wallet prefers it.
+
 #### Inspect a V7 transaction and verify its PQ spends
 
 ```sh

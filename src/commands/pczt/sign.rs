@@ -83,7 +83,7 @@ impl Command {
             },
         }
         let mut keys = BTreeMap::<zip32::AccountId, Vec<KeyRef>>::new();
-        let pczt = Verifier::new(pczt)
+        let pczt = Verifier::new(pczt)?
             .with_orchard::<Infallible, _>(|bundle| {
                 for (index, action) in bundle.actions().iter().enumerate() {
                     if let Some(account_index) = action

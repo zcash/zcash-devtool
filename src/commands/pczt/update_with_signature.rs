@@ -128,6 +128,7 @@ mod tests {
                 .pczt_parts;
             let pczt = Creator::build_from_parts(parts).unwrap();
             let pczt = Updater::new(pczt)
+                .unwrap()
                 .update_transparent_with(|mut updater| {
                     updater.update_input_with(0, |mut input| {
                         input.set_hash160_preimage(public_key.serialize().to_vec());
