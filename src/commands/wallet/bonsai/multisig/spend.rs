@@ -65,7 +65,7 @@ use super::{
     with_store,
 };
 use crate::{
-    commands::wallet::bonsai::{BroadcastArgs, export_transaction, transparent_builder},
+    commands::wallet::bonsai::{BroadcastArgs, bonsai_builder, export_transaction},
     config::WalletConfig,
     data::Network,
     remote::ConnectionArgs,
@@ -520,7 +520,7 @@ fn build_proposal(
 
     let rule = zip317::FeeRule::standard();
     let prepare = |value| -> anyhow::Result<_> {
-        let mut builder = transparent_builder(network, target)?;
+        let mut builder = bonsai_builder(network, target, None, false)?;
         for input in &inputs {
             builder.add_transparent_pq_input(input.clone());
         }

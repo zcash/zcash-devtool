@@ -12,11 +12,13 @@ use ::transparent::{
     bundle::{self as transparent, TxOut},
 };
 use zcash_protocol::{
-    consensus::{Network, NetworkType},
+    consensus::{BranchId, NetworkType, Parameters},
     value::Zatoshis,
 };
 use zcash_script::script;
 use zip32::AccountId;
+
+use crate::data::Network;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct JsonNetwork(Network);
@@ -35,8 +37,8 @@ impl Visitor<'_> for JsonNetworkVisitor {
         E: serde::de::Error,
     {
         match v {
-            "main" => Ok(JsonNetwork(Network::MainNetwork)),
-            "test" => Ok(JsonNetwork(Network::TestNetwork)),
+            "main" => Ok(JsonNetwork(Network::Main)),
+            "test" => Ok(JsonNetwork(Network::Test)),
             _ => Err(serde::de::Error::invalid_value(
                 Unexpected::Str(v),
                 &"either \"main\" or \"test\"",
@@ -281,12 +283,31 @@ impl From<TxOut<Zatoshis>> for ZTxOut {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub(crate) struct Context {
     network: Option<JsonNetwork>,
+    #[serde(default, deserialize_with = "deserialize_branch_id")]
+    branchid: Option<BranchId>,
     accounts: Option<Vec<JsonAccountId>>,
     pub(crate) chainhistoryroot: Option<ZUint256>,
     transparentcoins: Option<Vec<ZTxOut>>,
+}
+
+fn deserialize_branch_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BranchId>, D::Error> {
+    let encoded = Option::<String>::deserialize(deserializer)?;
+    encoded
+        .map(|encoded| {
+            if encoded.len() != 8 || !encoded.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(serde::de::Error::custom(
+                    "expected an eight-digit hex branch ID",
+                ));
+            }
+            let value = u32::from_str_radix(&encoded, 16).map_err(serde::de::Error::custom)?;
+            BranchId::try_from(value).map_err(serde::de::Error::custom)
+        })
+        .transpose()
 }
 
 impl FromStr for Context {
@@ -303,16 +324,27 @@ impl Context {
     }
 
     pub(crate) fn addr_network(&self) -> Option<NetworkType> {
-        self.network().map(|params| match params {
-            Network::MainNetwork => NetworkType::Main,
-            Network::TestNetwork => NetworkType::Test,
-        })
+        self.network().map(|params| params.network_type())
+    }
+
+    pub(super) fn branch_id(&self) -> Option<BranchId> {
+        self.branchid
     }
 
     pub(crate) fn accounts(&self) -> Option<Vec<AccountId>> {
         self.accounts
             .as_ref()
             .map(|accounts| accounts.iter().map(|id| id.0).collect())
+    }
+
+    pub(super) fn with_network(base: Option<Context>, network: Network) -> Context {
+        let mut context = base.unwrap_or_default();
+        context.network.get_or_insert(JsonNetwork(network));
+        context
+    }
+
+    pub(super) fn has_transparent_coins(&self) -> bool {
+        self.transparentcoins.is_some()
     }
 
     pub(crate) fn transparent_coins(&self) -> Option<Vec<transparent::TxOut<Zatoshis>>> {

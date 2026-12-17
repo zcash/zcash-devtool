@@ -281,9 +281,29 @@ fn build_batch_request_packet(pczts: Vec<Pczt>) -> anyhow::Result<(Vec<u8>, [u8;
 
 /// Renders one animated-QR-loop frame: the QR image (as unicode block art) followed by the raw
 /// UR text, ready to print. Shared by `to-qr`, `to-qr-batch`, and `batch-sign`'s outgoing side.
+///
+/// On a terminal, the frame starts with the codes that clear the screen and move the cursor to
+/// the top, so each frame replaces the one before and the code stays at one place. A camera
+/// cannot follow a code that moves up the screen. When the output is not a terminal (a file or
+/// a pipe), the frames follow each other, separated by blank lines.
 fn render_qr_frame(ur: &str) -> anyhow::Result<String> {
-    Ok(format!("{}\n{ur}\n\n\n\n", render_qr(ur)?))
+    use std::io::IsTerminal as _;
+    render_qr_frame_for(ur, std::io::stdout().is_terminal())
 }
+
+/// [`render_qr_frame`] with the kind of output given by the caller: `in_place` is true for a
+/// terminal.
+fn render_qr_frame_for(ur: &str, in_place: bool) -> anyhow::Result<String> {
+    let code = render_qr(ur)?;
+    Ok(if in_place {
+        format!("{CLEAR_SCREEN_AND_HOME}{code}\n{ur}\n")
+    } else {
+        format!("{code}\n{ur}\n\n\n\n")
+    })
+}
+
+/// The ANSI codes that clear the terminal and move the cursor to its top left corner.
+const CLEAR_SCREEN_AND_HOME: &str = "\x1B[2J\x1B[H";
 
 /// Draws `ur` as a QR code in half-block characters, light on dark, with a quiet zone. Each
 /// module is one column wide and half a row tall.
@@ -1088,7 +1108,6 @@ async fn scan_for_ur(
 
         let frame = camera.frame()?;
         let decoded = convert_buffer_to_image(frame)?;
-
         let detected_result = detect_qr(&decoded);
         let detected = matches!(detected_result, Ok((true, _)));
 
@@ -1141,20 +1160,86 @@ async fn scan_for_ur(
 }
 
 /// Tries to find and decode a single QR code in a captured camera frame. `Ok((true, Some(_)))`
-/// means a grid was found and decoded; `Ok((false, None))` means no grid was found this frame
+/// means a code was found and decoded; `Ok((false, None))` means no code was found this frame
 /// (normal -- most ticks won't have one, e.g. while a device is still on a review screen);
-/// `Err` means a grid was found but failed to decode (a corrupted/partial read). Shared by
+/// `Err` means a code was found but failed to decode (a corrupted/partial read). Shared by
 /// `from-qr`, `from-qr-batch`, and `batch-sign`'s scan phase.
+///
+/// A hardware signer shows a dense code (61 modules or more) on a small screen. A laptop camera
+/// with a fixed focus sees it at 2.5 to 5 pixels per module, slightly blurred, and often as a dim
+/// screen in front of a bright background. The decoder is tried twice for that reason: on the
+/// frame, and when that finds nothing, on the frame enlarged by [`SECOND_PASS_SCALE`].
 fn detect_qr(
     img: &image::ImageBuffer<image::Rgb<u8>, Vec<u8>>,
 ) -> anyhow::Result<(bool, Option<String>)> {
-    let mut prepared = rqrr::PreparedImage::prepare(img.convert());
-    match prepared.detect_grids().first() {
-        Some(grid) => {
-            let (_, content) = grid.decode()?;
-            Ok((true, Some(content.to_ascii_lowercase())))
+    let luma: image::GrayImage = img.convert();
+    match decode_qr(&luma) {
+        Ok(Some(content)) => return Ok((true, Some(content))),
+        Ok(None) => {}
+        Err(first_pass) => {
+            // A second look can still read a code that the first pass located and failed to
+            // decode; report the first failure only if the second pass reads nothing.
+            let enlarged = enlarge_for_second_pass(&luma);
+            return match decode_qr(&enlarged) {
+                Ok(Some(content)) => Ok((true, Some(content))),
+                Ok(None) | Err(_) => Err(first_pass.into()),
+            };
         }
+    }
+    match decode_qr(&enlarge_for_second_pass(&luma))? {
+        Some(content) => Ok((true, Some(content))),
         None => Ok((false, None)),
+    }
+}
+
+/// The factor by which [`detect_qr`] enlarges a frame for its second pass.
+const SECOND_PASS_SCALE: u32 = 2;
+
+fn enlarge_for_second_pass(luma: &image::GrayImage) -> image::GrayImage {
+    image::imageops::resize(
+        luma,
+        luma.width() * SECOND_PASS_SCALE,
+        luma.height() * SECOND_PASS_SCALE,
+        image::imageops::FilterType::CatmullRom,
+    )
+}
+
+/// A QR code that was located in a frame and could not be decoded.
+#[derive(Debug)]
+struct QrDecodeError(rxing::Exceptions);
+
+impl std::fmt::Display for QrDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "a QR code was found and could not be decoded: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for QrDecodeError {}
+
+/// Looks for one QR code in a greyscale image.
+///
+/// Outputs: the text of the code in lower case, or `None` when the image shows no code.
+///
+/// Errors: [`QrDecodeError`] when a code is located and its content cannot be read.
+fn decode_qr(luma: &image::GrayImage) -> Result<Option<String>, QrDecodeError> {
+    let mut hints = rxing::DecodeHints {
+        TryHarder: Some(true),
+        ..Default::default()
+    };
+    match rxing::helpers::detect_in_luma_slice_with_hints(
+        luma.as_raw(),
+        luma.width(),
+        luma.height(),
+        Some(rxing::BarcodeFormat::QR_CODE),
+        &mut hints,
+    ) {
+        Ok(result) => Ok(Some(result.getText().to_ascii_lowercase())),
+        Err(rxing::Exceptions::NotFoundException(_)) => Ok(None),
+        Err(e) => Err(QrDecodeError(e)),
     }
 }
 
@@ -1223,7 +1308,8 @@ fn parse_ur_sequence(content: &str) -> Option<(usize, usize)> {
 /// ratio roughly matches a normal terminal font), followed by a progress line (fragment recovery
 /// and matching frames read) and a status line (QR detection and the last scan event). The
 /// progress line comes first so it holds its position while the status text changes length.
-/// Redraws in place (clear + home) each call so it reads as a live video rather than scrolling
+/// A guide frame in the middle shows where to hold a hardware signer: it is amber while no code
+/// is in view and green while one is. Redraws in place (clear + home) each call so it reads as a live video rather than scrolling
 /// text.
 fn render_preview(
     img: &image::ImageBuffer<image::Rgb<u8>, Vec<u8>>,
@@ -1240,9 +1326,26 @@ fn render_preview(
     let rows = (COLS * h / w / 2).max(1);
 
     let mut out = String::with_capacity((COLS * rows * 24) as usize);
-    out.push_str("\x1B[2J\x1B[H");
+    out.push_str(CLEAR_SCREEN_AND_HOME);
+    // The guide frame: a hardware signer that fills it shows its code large enough to read.
+    let guide_cols =
+        COLS * (100 - GUIDE_WIDTH_PERCENT) / 200..=COLS * (100 + GUIDE_WIDTH_PERCENT) / 200;
+    let guide_rows =
+        rows * (100 - GUIDE_HEIGHT_PERCENT) / 200..=rows * (100 + GUIDE_HEIGHT_PERCENT) / 200;
+    let guide_colour = if qr_detected {
+        GUIDE_FOUND
+    } else {
+        GUIDE_SEARCHING
+    };
     for row in 0..rows {
         for col in 0..COLS {
+            let on_side = [guide_cols.start(), guide_cols.end()].contains(&&col);
+            let on_end = [guide_rows.start(), guide_rows.end()].contains(&&row);
+            if (on_side && guide_rows.contains(&row)) || (on_end && guide_cols.contains(&col)) {
+                let [r, g, b] = guide_colour;
+                let _ = write!(out, "\x1b[38;2;{r};{g};{b}m\x1b[48;2;{r};{g};{b}m▀");
+                continue;
+            }
             let (top, bot) = half_block_pixels(img, (col, row), (COLS, rows));
             let _ = write!(
                 out,
@@ -1265,13 +1368,24 @@ fn render_preview(
         if qr_detected {
             "yes"
         } else {
-            "no -- reposition the camera"
+            "no -- hold the signer so that it fills the frame, and keep it still"
         },
         progress.last_status,
     );
 
     eprint!("{out}");
 }
+
+/// The width of the guide frame of the preview, in percent of the width of the camera frame. A
+/// hardware signer of about 65 mm that fills it shows a 61-module code at 4 pixels per module
+/// or more on a 1920-pixel frame.
+const GUIDE_WIDTH_PERCENT: u32 = 28;
+/// The height of the guide frame of the preview, in percent of the height of the camera frame.
+const GUIDE_HEIGHT_PERCENT: u32 = 86;
+/// The colour of the guide frame while no code is in view.
+const GUIDE_SEARCHING: [u8; 3] = [255, 200, 0];
+/// The colour of the guide frame while a code is in view.
+const GUIDE_FOUND: [u8; 3] = [0, 220, 90];
 
 /// Returns the top and bottom pixels of `img` for the half-block character at `(col, row)`
 /// in a `(cols, rows)` character grid that covers the whole image. `img` must not be empty.
@@ -1336,6 +1450,105 @@ fn yuv_to_rgb(y: f32, u: f32, v: f32) -> image::Rgb<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The text of one part of an animated code of a hardware signer: 455 upper-case characters,
+    /// which make a 61-module code at error correction level L.
+    fn signer_part() -> String {
+        let mut text = String::from("UR:ZCASH-ACCOUNTS/2-3/LP");
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        while text.len() < 455 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            text.push((b'A' + (state % 26) as u8) as char);
+        }
+        text
+    }
+
+    /// Draws a 1920x1080 camera frame of a hardware signer in front of a bright wall. The screen
+    /// of the signer shows `text` as a QR code with `module_px` pixels per module and with
+    /// `white` as the level of its light modules. The code is turned by a few degrees, and the
+    /// frame is blurred with `blur` as the standard deviation in pixels.
+    fn signer_frame(
+        text: &str,
+        module_px: f32,
+        white: u8,
+        blur: f32,
+    ) -> image::ImageBuffer<image::Rgb<u8>, Vec<u8>> {
+        const SAMPLES: i32 = 4;
+        const QUIET_MODULES: i32 = 4;
+        const BLACK: f32 = 10.0;
+        const WALL: f32 = 225.0;
+        let code = QrCode::with_error_correction_level(text, qrcode::EcLevel::L).unwrap();
+        let n = code.width() as i32;
+        let dark = code.to_colors();
+        let (sin, cos) = 0.05f32.sin_cos();
+        let (cx, cy) = (931.3f32, 517.7f32);
+        let half = n as f32 / 2.0;
+        let frame = image::GrayImage::from_fn(1920, 1080, |x, y| {
+            let mut sum = 0.0;
+            for sy in 0..SAMPLES {
+                for sx in 0..SAMPLES {
+                    let px = x as f32 + (sx as f32 + 0.5) / SAMPLES as f32 - cx;
+                    let py = y as f32 + (sy as f32 + 0.5) / SAMPLES as f32 - cy;
+                    let mx = (px * cos + py * sin) / module_px;
+                    let my = (-px * sin + py * cos) / module_px;
+                    let (ix, iy) = ((mx + half).floor() as i32, (my + half).floor() as i32);
+                    let in_code = (0..n).contains(&ix) && (0..n).contains(&iy);
+                    let quiet = -QUIET_MODULES..n + QUIET_MODULES;
+                    sum += if in_code && dark[(iy * n + ix) as usize] == qrcode::Color::Dark {
+                        BLACK
+                    } else if quiet.contains(&ix) && quiet.contains(&iy) {
+                        f32::from(white)
+                    } else if mx.abs() < half * 1.6 && my.abs() < half * 2.4 {
+                        // The rest of the signer: the screen around the code, and the case.
+                        BLACK + 8.0
+                    } else {
+                        WALL
+                    };
+                }
+            }
+            image::Luma([(sum / (SAMPLES * SAMPLES) as f32) as u8])
+        });
+        let frame = if blur > 0.0 {
+            image::imageops::blur(&frame, blur)
+        } else {
+            frame
+        };
+        frame.convert()
+    }
+
+    #[test]
+    fn detect_qr_reads_a_dim_signer_screen_in_front_of_a_bright_wall() {
+        let text = signer_part();
+        let expected = (true, Some(text.to_ascii_lowercase()));
+        // A slightly blurred code at 3.6 pixels per module.
+        assert_eq!(
+            detect_qr(&signer_frame(&text, 3.6, 60, 0.8)).unwrap(),
+            expected
+        );
+        // A sharp code at 3.0 pixels per module: only the enlarged second pass reads it.
+        let small = signer_frame(&text, 3.0, 60, 0.0);
+        assert_eq!(decode_qr(&small.convert()).unwrap(), None);
+        assert_eq!(detect_qr(&small).unwrap(), expected);
+    }
+
+    #[test]
+    fn detect_qr_finds_nothing_in_a_frame_without_a_code() {
+        let wall = image::ImageBuffer::from_pixel(1920, 1080, image::Rgb([225u8, 225, 225]));
+        assert_eq!(detect_qr(&wall).unwrap(), (false, None));
+    }
+
+    #[test]
+    fn a_qr_frame_replaces_the_frame_before_it_only_on_a_terminal() {
+        let ur = "ur:zcash-pczt/1-2/lpadaocfadbncyjy";
+        let on_terminal = render_qr_frame_for(ur, true).unwrap();
+        assert!(on_terminal.starts_with(CLEAR_SCREEN_AND_HOME));
+        assert!(on_terminal.ends_with(&format!("\n{ur}\n")));
+        let in_a_file = render_qr_frame_for(ur, false).unwrap();
+        assert!(!in_a_file.contains('\x1B'));
+        assert!(in_a_file.ends_with(&format!("\n{ur}\n\n\n\n")));
+    }
 
     #[test]
     fn render_qr_rejects_a_fragment_too_large_for_a_qr_code() {

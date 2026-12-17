@@ -69,7 +69,35 @@ RUST_LOG=debug cargo run --release -- wallet -w <wallet_dir> <command>
 ```
 ### Bonsai on NU8 Testnet and regtest
 
-Use `wallet bonsai` with a seed-derived wallet and the age identity used when creating or restoring it. The commands derive a Bonsai-only Unified Address, fund it from a wallet-owned legacy P2PKH output, and sweep a Bonsai output back to a legacy transparent address. NU8 activates at block 4,726,000 on public Testnet. For a new regtest wallet, set `nu8` in the file passed to `wallet init --activation-heights`. For an existing wallet, update `nu8` in the `[activation_heights]` table of its `keys.toml`. The node and wallet must use the same activation height. Network upgrades activate in order, so every upgrade before `nu8` also needs a height, and that height is no greater than the height of `nu8`. The wallet refuses a file or a table that gives an upgrade a height while an earlier upgrade is absent or is `"never"`.
+Use `wallet bonsai` with a seed-derived wallet and the age identity used when creating or restoring it. NU8 activates at block 4,726,000 on public Testnet. For a new regtest wallet, set `nu8` in the file passed to `wallet init --activation-heights`. For an existing wallet, update `nu8` in the `[activation_heights]` table of its `keys.toml`. The node and wallet must use the same activation height. Network upgrades activate in order, so every upgrade before `nu8` also needs a height, and that height is no greater than the height of `nu8`. The wallet refuses a file or a table that gives an upgrade a height while an earlier upgrade is absent or is `"never"`.
+
+#### Pay and spend an exact amount
+
+```sh
+bob_ua=$(zcash-devtool wallet -w "$bob" bonsai address -i "$bob_identity" --key-index 0)
+zcash-devtool wallet -w "$bob" bonsai address -i "$bob_identity" --key-index 0 --details
+zcash-devtool wallet -w "$alice" bonsai fund -i "$alice_identity" \
+  --input "$txid1:$vout1:$value1:external:0" --input "$txid2:$vout2:$value2:external:1" \
+  --address "$bob_ua" --amount 100000 --target-height "$next_height" --broadcast -s "$server"
+# After confirmation, get the new height and the PQ outpoint from your node.
+zcash-devtool wallet -w "$bob" bonsai spend -i "$bob_identity" --key-index 0 \
+  --input "$fund_txid:$pq_vout:100000" --address "$alice_address" \
+  --amount 20000 --target-height "$next_height" --output bonsai-spend.bin
+```
+
+`address` prints a PQ-only Unified Address. `--details` also prints the public key, single-key body and receiver bytes as hex. ZIP 333 supports the external scope; use the same key index and `--key-mode` (`regular` by default, or `high-volume`) to derive and spend.
+
+`fund` selects the PQ receiver even if the Unified Address also holds an Orchard receiver. Its inputs use the selected wallet account and a BIP 44 `external` or `internal` child index for each coin. A positive remainder after the ZIP 317 fee returns to the first input's P2PKH address. `spend` returns positive change to the same PQ receiver. All values and amounts are in zatoshis. Use your node's transaction-wide output index: legacy outputs come first, followed by PQ outputs. The provided values and derivations must match the actual coins. Use non-coinbase inputs on public Testnet: spending coinbase directly to either kind of transparent output is restricted there.
+
+If the payment or change would be dust under Zebra's default relay policy, choose a different payment amount or different inputs. The minimum is 54 zatoshis for legacy P2PKH or P2SH and 57 for PQ outputs. The commands keep the exact payment and the ZIP 317 fee. If a Unified Address expires before the normal transaction expiry, request a new address.
+
+`spend` accepts legacy P2PKH and P2SH recipients and supported Unified Addresses. An Orchard receiver is paid through Ironwood at NU8. NU8 forbids a net Sapling deposit. If a Unified Address has Sapling and legacy transparent receivers but no Orchard receiver, `--allow-transparent-fallback` explicitly permits paying its legacy transparent receiver.
+
+[ZIP 320](https://zips.z.cash/zip-0320) permits a direct payment to a TEX address from legacy P2PKH or P2SH coins. `bonsai spend` rejects TEX because Bonsai spends use a different input type. The two-transaction route in `wallet send` is for shielded funds; `wallet send` does not submit that multi-transaction proposal.
+
+By default `fund` and `spend` print signed hex to stdout. `--output` writes a binary file for later submission. `--broadcast -s "$server"` submits directly and prints the transaction ID after the server accepts the payment.
+
+#### Sweep a coin from a previous transaction file
 
 ```sh
 zcash-devtool wallet -w "$wallet" bonsai address -i "$identity" --key-index 0
@@ -84,17 +112,30 @@ zcash-devtool wallet -w "$wallet" bonsai spend -i "$identity" --key-index 0 \
 zcash-devtool wallet -w "$wallet" bonsai broadcast --transaction bonsai-spend.bin -s "$server"
 ```
 
-`--previous-transaction` takes raw binary transaction bytes. Use the actual output index returned by your node. The index counts legacy outputs first, followed by the Bonsai outputs. `--transparent-index` is the BIP 44 external address index, independent of the transaction output index. `fund` and `spend` spend the entire selected output minus the calculated fee. Confirm the fee printed before broadcasting. Record the ZIP 333 key index so you can rederive the address and spend its output. Bonsai amounts and transactions are public.
+`--previous-transaction` takes raw binary transaction bytes. `--transparent-index` is the BIP 44 external address index, independent of the transaction output index. A sweep pays the entire selected output minus the ZIP 317 fee.
 
 Bonsai funding exports a raw transaction outside the wallet database, so ordinary sends can still select the source coin. Wait for the funding transaction to be mined, then run `wallet sync` before making another payment from the same wallet.
 
-The same seed, network, account, and ZIP 333 key index derive the same receiver. Reusing a receiver publicly links its payments. This manual workflow leaves address issuance and reuse decisions to the operator. Record each issued index, use separate receivers for independent payments, and track distinct signing digests per key across copies and restores. Count alternatives signed for the same outpoint too. Regular Bonsai keys must stay within their lifetime limit of 2^21 signatures.
+The same seed, network, account, ZIP 333 key index and key mode derive the same receiver. Reusing a receiver publicly links its payments. This manual tool derives the requested index without tracking address issuance or enforcing the [ZIP 333 wallet issuance window](https://zips.z.cash/zip-0333#window). The ZIP's initial restrictions recommend that wallets issue only external index 0. Record the indices and account key mode you use, and track distinct signing digests per key across copies and restores, including alternatives signed for the same outpoint. Regular and high-volume Bonsai keys must stay within their lifetime limits of 2^21 and 2^28 signatures, respectively.
 
 Select Bonsai outputs by outpoint. Automatic discovery, balance reporting, and ordinary note selection depend on upstream Bonsai wallet support. This workflow requires an NU8 server for `broadcast`, and the key derivation is available only on Testnet and regtest.
 
+#### Inspect a V7 transaction and verify its PQ spends
+
+```sh
+zcash-devtool inspect "$spend_hex" --previous-transaction bonsai-fund.bin
+zcash-devtool inspect --lookup --server "$server" "$spend_txid"
+```
+
+`inspect` displays the PQ outpoints and outputs. PQ spend verification uses the transactions that created every transparent input, including legacy inputs in a mixed transaction. With `--lookup`, it fetches missing previous transactions from lightwalletd. A transaction ID uses the same server for the transaction and its previous outputs. For raw bytes, hosted lookup tries Mainnet, then Testnet, keeping all fetched previous transactions on one network. Use `--server HOST:PORT` to select a server, including a local regtest server, and optionally `--network` to require a specific network. A failed lookup leaves the transaction available for inspection.
+
+For offline verification, pass binary files with `--previous-transaction` in any order. `inspect` matches them by transaction ID and output index. Files take precedence over lookup; legacy coins supplied in the `transparentcoins` JSON context take precedence for legacy inputs. `inspect` reports verified or invalid PQ spends, or identifies missing data.
+
+V3 and V4 transactions do not encode their consensus branch ID. For signature checks, `--lookup` uses the height where the transaction itself was mined. For offline inspection, supply `"branchid"` as an eight-digit hexadecimal string in the JSON context when you know the branch. If the branch is unknown, `inspect` skips those checks.
+
 #### Run the NU8 regtest round trip
 
-Use Zebra at [`55fd7f75`](https://github.com/ZcashFoundation/zebra/commit/55fd7f753), the commit that releases v8.0.0, or a later version, and the [NU8 lightwalletd build at `8e77e25`](https://github.com/zcashlabs/lightwalletd/commit/8e77e2518aa668c4c0e65ca37405a267ea8bef69). The test starts both services on loopback with a fresh chain and wallet, mines a legacy P2PKH output, and builds, broadcasts, and mines both Bonsai transactions. It checks the exact outpoint spent, the fees, and the payment back to the wallet's transparent receiver. The wallet pays the fee of ZIP 317 Revision 3, which counts one logical action for each 800 bytes of a post-quantum input. Zebra v8.0.0-rc.0 does not count the bytes this way, and it refuses these transactions.
+Use Zebra at [`55fd7f75`](https://github.com/ZcashFoundation/zebra/commit/55fd7f753), the commit that releases v8.0.0, or a later version, and the [NU8 lightwalletd build at `8e77e25`](https://github.com/zcashlabs/lightwalletd/commit/8e77e2518aa668c4c0e65ca37405a267ea8bef69). The test starts both services on loopback with a fresh chain and two wallets. It uses Zebra's default regtest relaxation to fund directly from mature coinbase outputs; public Testnet does not have this relaxation. The test covers binary-file sweeps, exact-amount funding from two P2PKH coins, and exact-amount Bonsai spends to transparent and Ironwood destinations. It checks the mined transactions, their outpoints, values, fees and change, and exercises `inspect` with both local lookup and offline verification. The wallet pays the fee of ZIP 317 Revision 3, which counts one logical action for each 800 bytes of a post-quantum input. Zebra v8.0.0-rc.0 does not count the bytes this way, and it refuses these transactions.
 
 ```sh
 cargo build --locked --features regtest_support
