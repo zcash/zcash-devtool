@@ -23,6 +23,15 @@ use super::Context;
 
 pub(crate) mod view;
 
+/// A regtest network for the encoding of keys and addresses. An encoding depends only
+/// on the network type, so no network upgrade activates on this network.
+///
+/// The compiler evaluates this constant, so the failure arm cannot run in the tool.
+pub(crate) const REGTEST_ENCODING: LocalNetwork = match LocalNetwork::new(&[]) {
+    Ok(network) => network,
+    Err(_) => panic!("a network that activates no upgrade respects the activation order"),
+};
+
 pub(crate) fn inspect_mnemonic(mnemonic: bip0039::Mnemonic, context: Option<Context>) {
     eprintln!("Mnemonic phrase");
     eprintln!(" - Language: English");
@@ -214,20 +223,7 @@ pub(crate) fn inspect_sapling_extsk(data: Vec<u8>, network: NetworkType) {
                 let encoded_ufvk = match network {
                     NetworkType::Main => ufvk.encode(&Network::MainNetwork),
                     NetworkType::Test => ufvk.encode(&Network::TestNetwork),
-                    NetworkType::Regtest => ufvk.encode(&LocalNetwork {
-                        overwinter: None,
-                        sapling: None,
-                        blossom: None,
-                        heartwood: None,
-                        canopy: None,
-                        nu5: None,
-                        nu6: None,
-                        nu6_1: None,
-                        nu6_2: None,
-                        nu6_3: None,
-                        nu7: None,
-                        nu8: None,
-                    }),
+                    NetworkType::Regtest => ufvk.encode(&REGTEST_ENCODING),
                 };
                 match encoded_ufvk {
                     Ok(encoded_ufvk) => eprintln!("- UFVK: {encoded_ufvk}"),
@@ -240,20 +236,7 @@ pub(crate) fn inspect_sapling_extsk(data: Vec<u8>, network: NetworkType) {
                 let encoded_ua = match network {
                     NetworkType::Main => default_ua.encode(&Network::MainNetwork),
                     NetworkType::Test => default_ua.encode(&Network::TestNetwork),
-                    NetworkType::Regtest => default_ua.encode(&LocalNetwork {
-                        overwinter: None,
-                        sapling: None,
-                        blossom: None,
-                        heartwood: None,
-                        canopy: None,
-                        nu5: None,
-                        nu6: None,
-                        nu6_1: None,
-                        nu6_2: None,
-                        nu6_3: None,
-                        nu7: None,
-                        nu8: None,
-                    }),
+                    NetworkType::Regtest => default_ua.encode(&REGTEST_ENCODING),
                 };
                 eprintln!("  - Default address: {encoded_ua}");
             }

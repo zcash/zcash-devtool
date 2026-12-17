@@ -1,10 +1,9 @@
 use bech32::{Bech32, Hrp};
 use zcash_address::unified::{self, Container, Encoding};
 use zcash_keys::keys::{UnifiedAddressRequest, UnifiedFullViewingKey};
-use zcash_protocol::{
-    consensus::{Network, NetworkType},
-    local_consensus::LocalNetwork,
-};
+use zcash_protocol::consensus::{Network, NetworkType};
+
+use super::REGTEST_ENCODING;
 
 pub(crate) fn inspect_ufvk(ufvk: unified::Ufvk, network: NetworkType) {
     eprintln!("Unified full viewing key");
@@ -135,20 +134,7 @@ pub(crate) fn inspect_sapling_extfvk(data: Vec<u8>, network: NetworkType) {
                 let encoded_ufvk = match network {
                     NetworkType::Main => ufvk.encode(&Network::MainNetwork),
                     NetworkType::Test => ufvk.encode(&Network::TestNetwork),
-                    NetworkType::Regtest => ufvk.encode(&LocalNetwork {
-                        overwinter: None,
-                        sapling: None,
-                        blossom: None,
-                        heartwood: None,
-                        canopy: None,
-                        nu5: None,
-                        nu6: None,
-                        nu6_1: None,
-                        nu6_2: None,
-                        nu6_3: None,
-                        nu7: None,
-                        nu8: None,
-                    }),
+                    NetworkType::Regtest => ufvk.encode(&REGTEST_ENCODING),
                 };
                 match encoded_ufvk {
                     Ok(encoded_ufvk) => eprintln!("- Equivalent UFVK: {encoded_ufvk}"),
@@ -161,20 +147,7 @@ pub(crate) fn inspect_sapling_extfvk(data: Vec<u8>, network: NetworkType) {
                 let encoded_ua = match network {
                     NetworkType::Main => default_ua.encode(&Network::MainNetwork),
                     NetworkType::Test => default_ua.encode(&Network::TestNetwork),
-                    NetworkType::Regtest => default_ua.encode(&LocalNetwork {
-                        overwinter: None,
-                        sapling: None,
-                        blossom: None,
-                        heartwood: None,
-                        canopy: None,
-                        nu5: None,
-                        nu6: None,
-                        nu6_1: None,
-                        nu6_2: None,
-                        nu6_3: None,
-                        nu7: None,
-                        nu8: None,
-                    }),
+                    NetworkType::Regtest => default_ua.encode(&REGTEST_ENCODING),
                 };
                 eprintln!("  - Default address: {encoded_ua}");
             }

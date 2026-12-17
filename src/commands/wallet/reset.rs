@@ -8,6 +8,7 @@ use zcash_client_backend::{
 use zcash_client_sqlite::{WalletDb, util::SystemClock};
 
 use crate::{
+    commands::wallet::bonsai::multisig::recorded_account_count,
     config::WalletConfig,
     data::{erase_wallet_state, get_db_paths},
     remote::ConnectionArgs,
@@ -20,12 +21,37 @@ pub(crate) struct Command {
     #[arg(short, long)]
     identity: String,
 
+    /// Reset a wallet that holds records of post-quantum threshold wallets, and delete
+    /// those records. After that, `bonsai multisig key-batch` issues multisig account 0
+    /// again, so a new threshold wallet would share its keys with an earlier one.
+    #[arg(long)]
+    erase_multisig_records: bool,
+
     #[command(flatten)]
     connection: ConnectionArgs,
 }
 
+/// A reason why `reset` refuses to erase the wallet state.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub(crate) enum ResetError {
+    /// The wallet database holds records of post-quantum threshold wallets.
+    #[error(
+        "this wallet records {0} multisig account(s) of post-quantum threshold wallets, and a reset deletes these records and the accepted policies; keep a copy of each policy file, then run the command again with --erase-multisig-records"
+    )]
+    MultisigRecords(u64),
+}
+
 impl Command {
     pub(crate) async fn run(self, wallet_dir: Option<String>) -> Result<(), anyhow::Error> {
+        // The reset deletes the wallet database, which holds the records of the multisig
+        // accounts that this wallet issued. Without them, a new threshold wallet would get
+        // an account that an earlier one uses. Refuse before anything is erased.
+        let multisig_accounts = recorded_account_count(wallet_dir.as_ref())?;
+        if multisig_accounts > 0 && !self.erase_multisig_records {
+            return Err(ResetError::MultisigRecords(multisig_accounts).into());
+        }
+
         // Load the wallet network, seed, and birthday from disk.
         let mut config = WalletConfig::read(wallet_dir.as_ref())?;
         let params = config.network();

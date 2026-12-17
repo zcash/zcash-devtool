@@ -205,7 +205,7 @@ impl Command {
         let PcztResult { pczt_parts, .. } =
             builder.build_for_pczt(rng, &zip317::FeeRule::standard())?;
         let created = Creator::build_from_parts(pczt_parts)
-            .map_err(|e| anyhow!("Failed to create PCZT: {e:?}"))?;
+            .map_err(|e| anyhow!("Failed to create the PCZT: {e:?}"))?;
 
         let io_finalized = IoFinalizer::new(created)
             .finalize_io(UnwrapErr(SysRng))
@@ -215,7 +215,10 @@ impl Command {
         // verification by signers.
         let pczt = handle_recipient(
             recipient,
-            (Updater::new(io_finalized)?, self.address),
+            (
+                Updater::new(io_finalized).map_err(|e| anyhow!("Invalid PCZT: {e:?}"))?,
+                self.address,
+            ),
             |_, (updater, user_address)| {
                 updater
                     .update_transparent_with(|mut u| {

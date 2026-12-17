@@ -45,9 +45,13 @@ impl Command {
         let pczt = self
             .key
             .into_iter()
-            .try_fold(Redactor::new(pczt)?, |r, key| {
-                redact_pczt(r, key.split('.')).map_err(|e| anyhow!("Failed to redact '{key}': {e}"))
-            })?
+            .try_fold(
+                Redactor::new(pczt).map_err(|e| anyhow!("Invalid PCZT: {e:?}"))?,
+                |r, key| {
+                    redact_pczt(r, key.split('.'))
+                        .map_err(|e| anyhow!("Failed to redact '{key}': {e}"))
+                },
+            )?
             .finish();
 
         let pczt_bytes = pczt

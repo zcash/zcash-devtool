@@ -87,7 +87,8 @@ impl Command {
         let mut orchard_actions = vec![];
         let mut ironwood_actions = vec![];
 
-        let pczt = Verifier::new(pczt)?
+        let pczt = Verifier::new(pczt)
+            .map_err(|e| anyhow!("Invalid PCZT: {e:?}"))?
             .with_transparent(|bundle| {
                 transparent_inputs = bundle
                     .inputs()

@@ -635,10 +635,31 @@ async fn download_blocks(
     Ok(block_meta)
 }
 
+/// The block at height 1 names the genesis block with a hash of the wrong length.
+#[derive(Debug, thiserror::Error)]
+#[error("the server gave a previous-block hash of {0} bytes for the block at height 1")]
+struct GenesisHashLength(usize);
+
 async fn download_chain_state(
     client: &mut CompactTxStreamerClient<Channel>,
     block_height: BlockHeight,
 ) -> Result<ChainState, anyhow::Error> {
+    // The server gives no tree state for the genesis block: a block ID with height 0 names
+    // no block, and the node has no note commitment tree there. The trees are empty at
+    // that height, so the wallet builds the chain state itself. A scan starts there on a
+    // chain where Sapling is active from height 1, as on regtest.
+    if block_height == BlockHeight::from_u32(0) {
+        let first = client
+            .get_block(BlockId {
+                height: 1,
+                hash: vec![],
+            })
+            .await?
+            .into_inner();
+        let genesis = BlockHash::try_from_slice(&first.prev_hash)
+            .ok_or(GenesisHashLength(first.prev_hash.len()))?;
+        return Ok(ChainState::empty(block_height, genesis));
+    }
     let tree_state = client
         .get_tree_state(BlockId {
             height: block_height.into(),
@@ -796,7 +817,7 @@ async fn refresh_utxos<P: Parameters>(
     let addresses = db_data
         .get_transparent_receivers(account_id, true, true)?
         .into_keys()
-        .map(|addr| addr.encode(params))
+        .filter_map(|receiver| receiver.legacy().map(|addr| addr.encode(params)))
         .collect::<Vec<_>>();
 
     if addresses.is_empty() {

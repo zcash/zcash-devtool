@@ -41,7 +41,7 @@ pub(crate) struct MyOptions {
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
     /// Inspect Zcash-related data
-    Inspect(commands::inspect::Command),
+    Inspect(Box<commands::inspect::Command>),
 
     /// Manipulate a local wallet backed by `zcash_client_sqlite`
     Wallet(commands::Wallet),

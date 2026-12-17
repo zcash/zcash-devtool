@@ -149,21 +149,17 @@ mod tests {
     };
     use zcash_keys::address::UnifiedAddress;
     use zcash_primitives::block::BlockHash;
-    use zcash_protocol::local_consensus::LocalNetwork;
+    use zcash_protocol::consensus::NetworkUpgrade;
 
     #[test]
     fn pq_only_payment_requires_nu8_and_selects_v7() {
         // Give the note ten confirmations just before the target height reaches NU8.
         let base = TestBuilder::DEFAULT_NETWORK;
-        let network = LocalNetwork {
-            nu6: base.nu5,
-            nu6_1: base.nu5,
-            nu6_2: base.nu5,
-            nu6_3: base.nu5,
-            nu7: base.nu5,
-            nu8: Some(base.nu5.unwrap() + 11),
-            ..base
-        };
+        let nu5 = base.activation_height(NetworkUpgrade::Nu5).unwrap();
+        let network = base
+            .activating_through(NetworkUpgrade::Nu7, nu5)
+            .and_then(|network| network.activating_through(NetworkUpgrade::Nu8, nu5 + 11))
+            .unwrap();
         let mut state = TestDsl::from(
             TestBuilder::new()
                 .with_data_store_factory(TestDbFactory::default())

@@ -71,7 +71,7 @@ impl Command {
         let seed_fp = SeedFingerprint::from_seed(seed.expose_secret())
             .ok_or_else(|| anyhow!("Invalid seed length"))?;
 
-        let updater = Updater::new(pczt)?;
+        let updater = Updater::new(pczt).map_err(|e| anyhow!("Invalid PCZT: {e:?}"))?;
 
         let updater = match self.pool {
             PoolType::Transparent => {
