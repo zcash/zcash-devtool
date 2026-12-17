@@ -317,13 +317,17 @@ struct SpentCoin {
 }
 
 /// Returns the key index of the address that a post-quantum output returns change to, or
-/// `None` if the output is a payment.
+/// `None` if `sign` shows the output as a payment.
 ///
-/// ZIP 48 lets a signer show an output as change only if the format, the scheme and the
-/// commitment of the output equal those of a coin of the policy that the transaction
-/// spends. An output to another address of the policy is a payment: a proposer can make a
-/// policy of its own keys at an index that the cosigners never used. `spent` holds the
-/// coins of the policy that the transaction spends.
+/// - Inputs: the format, the scheme and the commitment of the output. `spent` holds the
+///   coins of the policy that the transaction spends.
+/// - Outputs: the key index of the spent coin whose format, scheme and commitment equal
+///   those of the output, or `None` if no spent coin matches.
+///
+/// This rule is devtool's own conservative choice, stricter than ZIP 48. ZIP 48 also lets
+/// a signer present an output to any other address of the policy as change, when an input
+/// spends a coin of the policy. Devtool shows such an output as a payment, with its
+/// address and amount.
 fn change_index(
     format: u8,
     scheme: u8,
