@@ -116,10 +116,10 @@ The setup runs once for each threshold wallet:
 
 | Step | Who | Command | Result |
 | --- | --- | --- | --- |
-| 1 | Each cosigner | `key-batch` | A new multisig account and a key batch file for the coordinator |
+| 1 | Each cosigner | `key-batch` | A new multisig account, a key batch file for the coordinator, and the batch digest on the screen |
 | 2 | Coordinator | `create` | The policy file, for every cosigner |
-| 3 | Each cosigner | `check` | A check of this wallet's keys in the policy, and the policy ID on the screen. Nothing is recorded. |
-| 4 | Each cosigner | `accept --policy-id` | The policy is recorded in this wallet, after the cosigners compared the ID |
+| 3 | Each cosigner | `check` | A check of this wallet's keys in the policy, and the batch digest of each cosigner and the policy ID on the screen. Nothing is recorded. |
+| 4 | Each cosigner | `accept --policy-id --confirmed` | The policy is recorded in this wallet, after the user confirmed the batch digest of every other cosigner and the cosigners compared the ID |
 | 5 | Each cosigner | `address` | The address at an index of the accepted policy |
 
 A payment out of the threshold wallet needs three commands:
@@ -137,20 +137,24 @@ The example sets up a 2-of-3 threshold wallet of Alice, Bob and Carol. Alice is 
 ```sh
 # 1. Each cosigner issues a key batch and sends it to the coordinator. Here each batch has
 #    3 keys, so the threshold wallet has 3 addresses. This version cannot add keys later,
-#    and the cosigner with the fewest keys sets the number of addresses.
+#    and the cosigner with the fewest keys sets the number of addresses. The command
+#    prints the batch digest, which the cosigner reads out to the others in step 4.
 zcash-devtool wallet -w "$wallet" bonsai multisig key-batch -i "$identity" --name Alice --count 3 --out alice.batch
 # 2. The coordinator makes the policy from all key batches and sends it to every cosigner.
 zcash-devtool wallet bonsai multisig create --name Treasury --required 2 \
   alice.batch bob.batch carol.batch --out treasury.policy
 # 3. Each cosigner (the coordinator too) runs check. It checks the cosigner's own keys and
-#    prints the policy and its ID. It records nothing. Read the number of signatures and
-#    the cosigners that it prints.
+#    prints the policy, the batch digest of each cosigner and the policy ID. It records
+#    nothing. Read the number of signatures and the cosigners that it prints.
 zcash-devtool wallet -w "$wallet" bonsai multisig check -i "$identity" treasury.policy
-# 4. The cosigners compare the policy ID over a second channel, for example a call. Each
-#    cosigner then runs accept with that ID. This checks the keys again and records the
-#    policy in its wallet.
+# 4. The cosigners meet over a channel that authenticates each of them, for example a
+#    call. Each cosigner reads out the batch digest that its key-batch printed, and the
+#    others compare it with the digest that check printed for that cosigner. They also
+#    compare the policy ID. Each cosigner then runs accept with that ID and one
+#    --confirmed for each other cosigner. This checks the keys again and records the
+#    policy in its wallet. Here Alice runs it.
 zcash-devtool wallet -w "$wallet" bonsai multisig accept -i "$identity" treasury.policy \
-  --policy-id "$policy_id"
+  --policy-id "$policy_id" --confirmed Bob --confirmed Carol
 # 5. Each cosigner stores a backup copy of the policy file. Then, in its own wallet, it
 #    shows the address at an index of the accepted policy.
 zcash-devtool wallet -w "$wallet" bonsai multisig address treasury.policy \
@@ -159,9 +163,11 @@ zcash-devtool wallet -w "$wallet" bonsai multisig address treasury.policy \
 zcash-devtool wallet -w "$wallet" bonsai multisig list
 ```
 
-The messages are files or text blocks (`--format text`, the default). A key batch must travel over a channel that authenticates the cosigner as its sender, as ZIP 48 requires. A plain email or a chat message does not authenticate the sender. If someone replaced a key batch on the way, the `check` of that cosigner fails, and that cosigner must tell the others. A key batch holds the cosigner's seed fingerprint and account, as ZIP 48 requires. Every cosigner must keep the policy with the seed backup: the seed alone does not recover any address.
+The messages are files or text blocks (`--format text`, the default). A key batch must travel over a channel that authenticates the cosigner as its sender, as ZIP 48 requires. A plain email or a chat message does not authenticate the sender. A key batch holds the cosigner's seed fingerprint and account, as ZIP 48 requires.
 
-The byte encoding of a key batch and of a policy, and the policy ID, are provisional. ZIP 48 does not specify them yet ([zcash/zips#1578](https://github.com/zcash/zips/issues/1578)), so the `ZPQM` message format and the policy ID are devtool's own, and other wallets cannot read them. They will change when ZIP 48 specifies an encoding and librustzcash has the policy and key batch types ([zcash/librustzcash#3657](https://github.com/zcash/librustzcash/issues/3657)).
+ZIP 48 also requires each wallet to establish the authenticity of every other cosigner's batch, including a batch that arrives inside the policy from the coordinator. A coordinator could otherwise replace the keys of one cosigner with its own, and the other cosigners would accept the policy. So `key-batch` prints a batch digest: a short hash of the batch, such as `a6e1-4d0b-384a-3ee2-ab6b-7003-7f6d-acea`. `check` prints the digest of each cosigner's batch as the policy holds it. Each cosigner reads its digest out to the others over a channel that authenticates that cosigner, for example in person or on a call where the others know its voice. `accept` requires `--confirmed <name>` once for each other cosigner, and refuses a name of no cosigner. Each `--confirmed` states that you heard that cosigner read out its digest over such a channel, and that the digest equals the one that `check` printed for that cosigner. If someone replaced a key batch, the digest of that cosigner differs, and the `check` of that cosigner also fails. Cosigner names must be distinct within a policy. Every cosigner must keep the policy with the seed backup: the seed alone does not recover any address.
+
+The byte encoding of a key batch and of a policy, the batch digest and the policy ID are provisional. ZIP 48 does not specify them yet ([zcash/zips#1578](https://github.com/zcash/zips/issues/1578)), so the `ZPQM` message format, the batch digest and the policy ID are devtool's own, and other wallets cannot read them. They will change when ZIP 48 specifies an encoding and librustzcash has the policy and key batch types ([zcash/librustzcash#3657](https://github.com/zcash/librustzcash/issues/3657)). The batch digest is the BLAKE2b hash of the encoded key batch, with a 16-byte output and the personalization `ZcashPQMultisigB`, written as eight groups of four hexadecimal digits.
 
 To pay to the threshold wallet and to spend from it:
 

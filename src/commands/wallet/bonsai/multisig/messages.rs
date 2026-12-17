@@ -1,8 +1,9 @@
 //! The setup messages of a post-quantum threshold wallet, independent of the transport.
 //!
 //! The draft Revision 1 of ZIP 48 specifies the fields of a key batch and of a policy, but
-//! not their byte encoding. The encoding here and the policy ID ([`Policy::id`]) are
-//! therefore provisional and devtool's own: other wallets cannot read them.
+//! not their byte encoding. The encoding here, the policy ID ([`Policy::id`]) and the batch
+//! digest ([`BatchDigest`]) are therefore provisional and devtool's own: other wallets
+//! cannot read them.
 //! [zcash/zips#1578] asks ZIP 48 to specify the encoding, and [zcash/librustzcash#3657]
 //! adds the policy and key batch types to librustzcash. This module then moves to those
 //! types.
@@ -68,6 +69,12 @@ const KEY_INDEX_COUNT: u64 = 1 << 31;
 
 /// The BLAKE2b personalization of a policy ID.
 const POLICY_ID_PERSONALIZATION: &[u8; 16] = b"ZcashPQMultisigP";
+
+/// The BLAKE2b personalization of a batch digest.
+const BATCH_DIGEST_PERSONALIZATION: &[u8; 16] = b"ZcashPQMultisigB";
+
+/// The length of a batch digest in bytes.
+const BATCH_DIGEST_BYTES: usize = 16;
 
 /// The first and the last of the two ranges of Unicode characters that change the
 /// direction of displayed text.
@@ -145,6 +152,10 @@ pub(crate) enum MessageError {
     /// Two cosigners have the same seed fingerprint and account.
     #[error("two cosigners have the same seed fingerprint and account")]
     DuplicateCosigner,
+    /// Two cosigners have the same name. A user names each other cosigner to confirm its
+    /// batch digest, so every name of a policy must be distinct.
+    #[error("two cosigners have the name {0}")]
+    DuplicateName(String),
     /// No text block of the expected type is in the text.
     #[error("no {0} block in the text")]
     ArmorMissing(&'static str),
@@ -252,6 +263,41 @@ impl PolicyId {
 impl fmt::Display for PolicyId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&hex::encode(self.0))
+    }
+}
+
+/// A batch digest: the BLAKE2b hash, with a 16-byte output and the personalization
+/// `ZcashPQMultisigB`, of all bytes of a [`KeyBatch`] message.
+///
+/// Provisional and devtool's own, like the encoding that it hashes: ZIP 48 specifies no
+/// digest. A cosigner reads the digest of its batch out to the other cosigners over a
+/// channel that authenticates it, and each of them compares it with the digest that
+/// [`Policy::batch_digest`] gives for that cosigner. A change to the name, the seed
+/// fingerprint, the account or a key changes the digest. To make another batch with the
+/// same digest, an attacker needs about 2^128 hash evaluations.
+///
+/// The text form is 32 lowercase hexadecimal digits in eight groups of four, joined by
+/// `-`, for example `1a2b-3c4d-5e6f-7a8b-9c0d-1e2f-3a4b-5c6d`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct BatchDigest([u8; BATCH_DIGEST_BYTES]);
+
+impl BatchDigest {
+    /// The digest of the encoded key batch `encoded`.
+    fn of(encoded: &[u8]) -> Self {
+        let hash = blake2b_simd::Params::new()
+            .hash_length(BATCH_DIGEST_BYTES)
+            .personal(BATCH_DIGEST_PERSONALIZATION)
+            .hash(encoded);
+        let mut digest = [0; BATCH_DIGEST_BYTES];
+        digest.copy_from_slice(hash.as_bytes());
+        Self(digest)
+    }
+}
+
+impl fmt::Display for BatchDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let groups: Vec<String> = self.0.chunks(2).map(hex::encode).collect();
+        f.write_str(&groups.join("-"))
     }
 }
 
@@ -495,13 +541,15 @@ impl KeyBatch {
         &self.keys
     }
 
-    pub(crate) fn write<W: Write>(&self, mut writer: W) -> io::Result<()> {
-        write_header(&mut writer, MessageType::KeyBatch, self.network)?;
-        self.name.write(&mut writer)?;
-        self.cosigner.write(&mut writer)?;
-        write_key_type(&mut writer)?;
-        writer.write_all(&self.start.to_u32().to_le_bytes())?;
-        write_keys(writer, &self.keys)
+    pub(crate) fn write<W: Write>(&self, writer: W) -> io::Result<()> {
+        write_batch(
+            writer,
+            self.network,
+            &self.name,
+            &self.cosigner,
+            self.start,
+            &self.keys,
+        )
     }
 
     pub(crate) fn read<R: Read>(mut reader: R) -> Result<Self, MessageError> {
@@ -522,6 +570,30 @@ impl KeyBatch {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, MessageError> {
         decode_all(bytes, |cursor| Self::read(cursor))
     }
+
+    /// The digest of this batch, which its cosigner reads out to the other cosigners.
+    pub(crate) fn digest(&self) -> BatchDigest {
+        BatchDigest::of(&self.encode())
+    }
+}
+
+/// Writes the fields of a key batch. [`KeyBatch::write`] uses it, and so does
+/// [`Policy::batch_digest`], which encodes the batch of a cosigner from the policy.
+/// Unlike [`KeyBatch::new`], it does not bound the number of keys.
+fn write_batch<W: Write>(
+    mut writer: W,
+    network: NetworkType,
+    name: &Name,
+    cosigner: &CosignerId,
+    start: PqKeyIndex,
+    keys: &[PublicKey],
+) -> io::Result<()> {
+    write_header(&mut writer, MessageType::KeyBatch, network)?;
+    name.write(&mut writer)?;
+    cosigner.write(&mut writer)?;
+    write_key_type(&mut writer)?;
+    writer.write_all(&start.to_u32().to_le_bytes())?;
+    write_keys(writer, keys)
 }
 
 /// One cosigner of a policy: its name, who it is, and its key list from index 0.
@@ -633,6 +705,13 @@ impl Policy {
         if cosigners.iter().any(|cosigner| !ids.insert(cosigner.id)) {
             return Err(MessageError::DuplicateCosigner);
         }
+        let mut names = std::collections::HashSet::new();
+        if let Some(repeated) = cosigners
+            .iter()
+            .find(|cosigner| !names.insert(cosigner.name.as_str()))
+        {
+            return Err(MessageError::DuplicateName(repeated.name.0.clone()));
+        }
         if has_duplicate(cosigners.iter().flat_map(|cosigner| &cosigner.keys)) {
             return Err(MessageError::DuplicateKey);
         }
@@ -713,6 +792,26 @@ impl Policy {
 
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, MessageError> {
         decode_all(bytes, |cursor| Self::read(cursor))
+    }
+
+    /// The digest of the key batch from which the policy took the keys of `cosigner`: the
+    /// batch with the network of the policy, and the name, the seed fingerprint, the
+    /// account and the key list of `cosigner`, from key index 0.
+    ///
+    /// The cosigner reads out the digest of the batch that it made. The two digests are
+    /// equal when the policy holds that batch unchanged, and they differ when the policy
+    /// holds another name, seed fingerprint, account or key for the cosigner.
+    pub(crate) fn batch_digest(&self, cosigner: &Cosigner) -> BatchDigest {
+        BatchDigest::of(&encode_with(|bytes| {
+            write_batch(
+                bytes,
+                self.network,
+                &cosigner.name,
+                &cosigner.id,
+                PqKeyIndex::ZERO,
+                &cosigner.keys,
+            )
+        }))
     }
 
     /// The ID that cosigners compare to check that they hold the same policy.
@@ -837,6 +936,10 @@ pub(crate) mod tests {
         ),
     ];
 
+    /// The batch digest of Alice in [`VECTOR`], computed from the encoding rules of this
+    /// module with Python's `hashlib.blake2b`.
+    const ALICE_DIGEST: &str = "a6e1-4d0b-384a-3ee2-ab6b-7003-7f6d-acea";
+
     pub(crate) fn key(hex_key: &str) -> PublicKey {
         PublicKey::from_bytes(&hex::decode(hex_key).unwrap()).unwrap()
     }
@@ -876,6 +979,53 @@ pub(crate) mod tests {
             let bytes = armor::read(MessageType::KeyBatch, text.as_bytes()).unwrap();
             assert_eq!(KeyBatch::decode(&bytes), Ok(batch));
         }
+    }
+
+    #[test]
+    fn a_policy_gives_the_digest_of_each_batch() {
+        let batches = vector_batches();
+        let policy = vector_policy();
+        for (batch, cosigner) in batches.iter().zip(policy.cosigners()) {
+            assert_eq!(policy.batch_digest(cosigner), batch.digest());
+        }
+        // A coordinator that replaces a key of Bob changes the digest of Bob, and of no
+        // other cosigner.
+        let mut replaced = batches.clone();
+        replaced[1] = KeyBatch::new(
+            NetworkType::Test,
+            batches[1].name().clone(),
+            *batches[1].cosigner(),
+            PqKeyIndex::ZERO,
+            vec![
+                batches[1].keys()[0],
+                PublicKey::from_array([7; PUBLIC_KEY_BYTES]),
+            ],
+        )
+        .unwrap();
+        let substituted =
+            Policy::from_batches(Name::new("Treasury".into()).unwrap(), 2, replaced).unwrap();
+        let digests: Vec<BatchDigest> = substituted
+            .cosigners()
+            .iter()
+            .map(|cosigner| substituted.batch_digest(cosigner))
+            .collect();
+        assert_eq!(digests[0], batches[0].digest());
+        assert_ne!(digests[1], batches[1].digest());
+        assert_eq!(digests[2], batches[2].digest());
+    }
+
+    #[test]
+    fn a_batch_digest_is_written_in_groups_of_four_digits() {
+        assert_eq!(
+            BatchDigest([
+                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+                0x66, 0x77
+            ])
+            .to_string(),
+            "0123-4567-89ab-cdef-0011-2233-4455-6677"
+        );
+        // The digest of the batch of Alice in the test vector.
+        assert_eq!(vector_batches()[0].digest().to_string(), ALICE_DIGEST);
     }
 
     #[test]
@@ -965,6 +1115,19 @@ pub(crate) mod tests {
         assert_eq!(
             Policy::from_batches(name(), 2, later),
             Err(MessageError::NotInitialBatch(2))
+        );
+        let mut renamed = batches.clone();
+        renamed[2] = KeyBatch::new(
+            NetworkType::Test,
+            batches[0].name().clone(),
+            *batches[2].cosigner(),
+            PqKeyIndex::ZERO,
+            batches[2].keys().to_vec(),
+        )
+        .unwrap();
+        assert_eq!(
+            Policy::from_batches(name(), 2, renamed),
+            Err(MessageError::DuplicateName("Alice".into()))
         );
         let mut regtest = batches;
         regtest[1] = KeyBatch::new(

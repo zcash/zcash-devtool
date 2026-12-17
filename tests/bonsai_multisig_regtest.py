@@ -1,7 +1,7 @@
 """Run a 2-of-3 post-quantum threshold wallet against a fresh NU8 regtest chain.
 
-Three wallets set up the threshold wallet, one of them pays to its first address, and two
-of the three sign a payment out of it. The test also checks that one signature is not
+Three wallets set up the threshold wallet, each confirming the batch digests of the other
+two, one of them pays to its first address, and two of the three sign a payment out of it. The test also checks that one signature is not
 sufficient.
 """
 
@@ -122,11 +122,17 @@ ephemeral = true
             "--activation-heights", wallet_config, "-s", server,
         )
 
-    # Set up the threshold wallet.
+    # Set up the threshold wallet. Each cosigner keeps the digest of its batch, to read it
+    # out to the others.
+    digests = {}
     for name in COSIGNERS:
-        multisig(
+        issued = multisig(
             name, "key-batch", "-i", identity(name), "--name", name, "--count", "2",
             "--out", directory / f"{name}.batch",
+        )
+        digests[name] = next(
+            line.split(": ", 1)[1] for line in issued.stderr.splitlines()
+            if line.startswith("Batch digest: ")
         )
     policy = directory / "treasury.policy"
     devtool(
@@ -138,6 +144,12 @@ ephemeral = true
     for name in COSIGNERS:
         shown = multisig(name, "check", "-i", identity(name), policy).stdout
         assert f"Signatures required: {REQUIRED} of {len(COSIGNERS)}" in shown
+        # `check` shows the digest of each cosigner's batch, which the others confirm.
+        for cosigner, digest in digests.items():
+            assert any(
+                line.startswith(f"  - {cosigner} (") and line.endswith(f"batch digest {digest}")
+                for line in shown.splitlines()
+            ), shown
         policy_ids.add(
             next(line.split(": ", 1)[1] for line in shown.splitlines()
                  if line.startswith("Policy ID: "))
@@ -149,8 +161,24 @@ ephemeral = true
         "Alice", "address", policy, "--index", "0", "--policy-backed-up", check=False,
     )
     assert early.returncode != 0, early.stdout
+
+    def confirmations(name):
+        return [
+            argument for other in COSIGNERS if other != name
+            for argument in ("--confirmed", other)
+        ]
+
+    # `accept` refuses while the digest of another cosigner is not confirmed.
+    unconfirmed = multisig(
+        "Alice", "accept", "-i", identity("Alice"), policy, "--policy-id", policy_id,
+        "--confirmed", "Bob", check=False,
+    )
+    assert unconfirmed.returncode != 0 and "Carol" in unconfirmed.stderr, unconfirmed.stderr
     for name in COSIGNERS:
-        multisig(name, "accept", "-i", identity(name), policy, "--policy-id", policy_id)
+        multisig(
+            name, "accept", "-i", identity(name), policy, "--policy-id", policy_id,
+            *confirmations(name),
+        )
     addresses = {
         multisig(
             name, "address", policy, "--index", "0", "--policy-backed-up",

@@ -25,17 +25,24 @@
 //! exchange the messages of [`messages`] as files or as text.
 //!
 //! The coordinator makes the policy, so it could replace keys or change the threshold.
-//! Three checks protect a cosigner:
+//! These checks protect a cosigner:
 //! - `check` derives this wallet's keys from its seed and compares them with the policy,
 //!   as ZIP 48 requires. A replaced own key is refused. `check` records nothing.
+//! - `key-batch` prints the digest of the batch ([`messages::BatchDigest`]), and `check`
+//!   prints the digest of each cosigner's batch as the policy holds it. Each cosigner
+//!   reads its digest out to the others over a channel that authenticates it. `accept`
+//!   requires the user to confirm the digest of every other cosigner by name, so a
+//!   replaced batch of another cosigner is refused. ZIP 48 requires a wallet to establish
+//!   the authenticity of each other cosigner's batch, and lets it do so with its user's
+//!   confirmation.
 //! - `check` prints the threshold, the cosigners and the policy ID. Only the user can see
 //!   an extra cosigner or a lower threshold that every cosigner received.
 //! - `accept` records a policy only with the policy ID that the cosigners compared over a
 //!   second channel. A policy that differs between two cosigners has two IDs. `accept`
 //!   makes the key check of `check` again before it records the policy.
 //!
-//! No cosigner sends a confirmation to the others: ZIP 48 has no such message, and a
-//! confirmation that is signed by a key of the policy proves nothing against the party
+//! No cosigner sends a signed confirmation to the others: ZIP 48 has no such message, and
+//! a confirmation that is signed by a key of the policy proves nothing against the party
 //! that made the policy.
 
 mod keys;
@@ -73,11 +80,12 @@ pub(crate) enum Command {
     /// Make the policy of a threshold wallet from the key batches of its cosigners
     /// (coordinator).
     Create(Create),
-    /// Check this wallet's keys in a policy, and print the policy and its ID. This records
-    /// nothing. Compare the ID with every other cosigner, then run `accept`.
+    /// Check this wallet's keys in a policy, and print the policy, the batch digest of each
+    /// cosigner and the policy ID. This records nothing. Confirm the digest of every other
+    /// cosigner and compare the ID with them, then run `accept`.
     Check(Check),
-    /// Record a policy in this wallet, after the cosigners compared its ID. Run `check`
-    /// first to get the ID.
+    /// Record a policy in this wallet, after you confirmed the batch digest of every other
+    /// cosigner and the cosigners compared the policy ID. Run `check` first to get them.
     Accept(Accept),
     /// Record the address index and print the address of an accepted policy. Run `accept`
     /// first.
@@ -181,6 +189,14 @@ pub(crate) struct Accept {
     /// cosigner over a second channel.
     #[arg(long)]
     policy_id: String,
+    /// The name of another cosigner whose batch digest you confirmed. Give this option
+    /// once for each other cosigner of the policy. Confirm a cosigner only after that
+    /// cosigner read out the digest that its `key-batch` printed, over a channel that
+    /// authenticates that cosigner (for example in person, or on a call where you know the
+    /// voice), and you found it equal to the digest that `check` printed for that
+    /// cosigner. ZIP 48 requires this check of each other cosigner's key batch.
+    #[arg(long = "confirmed", value_name = "NAME")]
+    confirmed: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -232,6 +248,21 @@ pub(crate) enum MultisigError {
         "--policy-id is not the ID of this policy file; do not accept it, and ask the coordinator which policy is correct"
     )]
     PolicyIdMismatch,
+    /// A `--confirmed` name is the name of no cosigner of the policy.
+    #[error("no cosigner of this policy has the name {0} that --confirmed gives")]
+    UnknownCosigner(String),
+    /// A `--confirmed` name is the name of this wallet's own cosigner, whose keys `accept`
+    /// checks by derivation.
+    #[error(
+        "{0}, given with --confirmed, is the name of this wallet's own cosigner; give only the names of the other cosigners"
+    )]
+    OwnCosignerConfirmed(String),
+    /// The user did not confirm the batch digest of these other cosigners.
+    #[error(
+        "the batch digest of {} is not confirmed; hear each of them read out its digest over a channel that authenticates them, compare it with the digest that `check` printed, then give --confirmed for each",
+        .0.join(", ")
+    )]
+    UnconfirmedCosigners(Vec<String>),
     /// This wallet has not accepted the policy.
     #[error(
         "this wallet has not accepted the policy; run `check`, compare the policy ID with the other cosigners, then run `accept`"
@@ -337,7 +368,8 @@ fn path_of(network: NetworkType, cosigner: &CosignerId) -> String {
     )
 }
 
-/// Prints the policy, without any address: an address is shown only by `address`.
+/// Prints the policy, without any address: an address is shown only by `address`. Each
+/// cosigner is printed with the digest of its key batch.
 fn print_policy(policy: &Policy) {
     println!("Threshold wallet: {}", policy.name());
     println!(
@@ -347,11 +379,12 @@ fn print_policy(policy: &Policy) {
     );
     for cosigner in policy.cosigners() {
         println!(
-            "  - {} (seed {}…, account {}, {} keys)",
+            "  - {} (seed {}…, account {}, {} keys), batch digest {}",
             cosigner.name(),
             hex::encode(&cosigner.id().seed_fingerprint().to_bytes()[..4]),
             u32::from(cosigner.id().account()),
-            cosigner.keys().len()
+            cosigner.keys().len(),
+            policy.batch_digest(cosigner),
         );
     }
     println!(
@@ -409,7 +442,12 @@ impl KeyBatchCommand {
             batch.keys().len(),
             path_of(wallet.network.network_type(), batch.cosigner()),
         );
-        write_message(&self.output, MessageType::KeyBatch, &batch.encode())
+        write_message(&self.output, MessageType::KeyBatch, &batch.encode())?;
+        eprintln!("Batch digest: {}", batch.digest());
+        eprintln!(
+            "Send the key batch to the coordinator over a channel that authenticates you. Read this digest out to each other cosigner over such a channel, so that each of them can confirm your batch in `accept`."
+        );
+        Ok(())
     }
 }
 
@@ -426,7 +464,7 @@ impl Create {
         test_network(policy.network())?;
         print_policy(&policy);
         eprintln!(
-            "Send the policy to every cosigner. Each cosigner runs `check`, compares the policy ID with the others over a second channel, then runs `accept --policy-id <ID>`."
+            "Send the policy to every cosigner. Each cosigner runs `check`, confirms the batch digest of each other cosigner and compares the policy ID with the others, then runs `accept --policy-id <ID> --confirmed <name>...`."
         );
         write_message(&self.output, MessageType::Policy, &policy.encode())
     }
@@ -488,24 +526,83 @@ impl Check {
         check_own_keys(&wallet, &policy)?;
         print_policy(&policy);
         eprintln!(
-            "This wallet's keys in the policy are correct. Nothing is recorded. Compare the policy ID with every other cosigner over a second channel, then run `accept --policy-id <ID>`."
+            "This wallet's keys in the policy are correct. Nothing is recorded. Hear each other cosigner read out its batch digest over a channel that authenticates it, and compare it with the digest above. Compare the policy ID with every other cosigner over a second channel. Then run `accept --policy-id <ID>` with `--confirmed <name>` for each other cosigner."
         );
         Ok(())
     }
+}
+
+/// Checks that `confirmed` holds the name of every cosigner of `policy` other than `own`,
+/// and no other name. A name may occur more than once.
+///
+/// - Inputs: `own` is the cosigner of `policy` that the wallet is. `confirmed` holds the
+///   names that the user gave with `--confirmed`.
+/// - Outputs: an error for the first name of `confirmed` that is the name of `own` or of
+///   no cosigner, or else for the other cosigners whose names `confirmed` lacks.
+/// - Side effects: none.
+fn check_confirmations(
+    policy: &Policy,
+    own: &Cosigner,
+    confirmed: &[String],
+) -> Result<(), MultisigError> {
+    for name in confirmed {
+        if name == own.name().as_str() {
+            return Err(MultisigError::OwnCosignerConfirmed(name.clone()));
+        }
+        if !policy
+            .cosigners()
+            .iter()
+            .any(|cosigner| cosigner.name().as_str() == name)
+        {
+            return Err(MultisigError::UnknownCosigner(name.clone()));
+        }
+    }
+    let unconfirmed: Vec<String> = policy
+        .cosigners()
+        .iter()
+        .filter(|cosigner| cosigner.id() != own.id())
+        .map(|cosigner| cosigner.name().as_str().to_owned())
+        .filter(|name| !confirmed.contains(name))
+        .collect();
+    if unconfirmed.is_empty() {
+        Ok(())
+    } else {
+        Err(MultisigError::UnconfirmedCosigners(unconfirmed))
+    }
+}
+
+/// Makes every check that `accept` makes before it records `policy`.
+///
+/// - Inputs: `wallet` holds the seed of this cosigner. `policy_id` is the policy ID that
+///   the user compared with the other cosigners, in hexadecimal. `confirmed` holds the
+///   names of the other cosigners whose batch digests the user confirmed.
+/// - Outputs: the cosigner of `policy` that the wallet is. An error if a check of
+///   [`check_own_keys`] fails, if `policy_id` is not the ID of `policy`, or if
+///   [`check_confirmations`] refuses `confirmed`.
+/// - Side effects: none.
+fn verify_acceptance<'a>(
+    wallet: &WalletSeed,
+    policy: &'a Policy,
+    policy_id: &str,
+    confirmed: &[String],
+) -> anyhow::Result<&'a Cosigner> {
+    let own = check_own_keys(wallet, policy)?;
+    let compared: [u8; 32] = hex::decode(policy_id)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or(MultisigError::MalformedPolicyId)?;
+    if messages::PolicyId::from_bytes(compared) != policy.id() {
+        return Err(MultisigError::PolicyIdMismatch.into());
+    }
+    check_confirmations(policy, own, confirmed)?;
+    Ok(own)
 }
 
 impl Accept {
     fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
         let wallet = self.seed.load(wallet_dir)?;
         let policy = Policy::decode(&read_message(&self.policy, MessageType::Policy)?)?;
-        let own = check_own_keys(&wallet, &policy)?;
-        let compared: [u8; 32] = hex::decode(&self.policy_id)
-            .ok()
-            .and_then(|bytes| bytes.try_into().ok())
-            .ok_or(MultisigError::MalformedPolicyId)?;
-        if messages::PolicyId::from_bytes(compared) != policy.id() {
-            return Err(MultisigError::PolicyIdMismatch.into());
-        }
+        let own = verify_acceptance(&wallet, &policy, &self.policy_id, &self.confirmed)?;
         let now = OffsetDateTime::now_utc();
         let recorded = with_store(wallet_dir, |store| {
             match store.issued_key_count(own.id())? {
@@ -539,7 +636,7 @@ impl Accept {
             eprintln!("This wallet had already accepted this policy.");
         }
         eprintln!(
-            "This wallet accepted the policy. Keep a backup of the policy with your seed backup: the seed alone does not recover any address."
+            "This wallet accepted the policy, with the batch digests that you confirmed. Keep a backup of the policy with your seed backup: the seed alone does not recover any address."
         );
         Ok(())
     }
@@ -625,8 +722,90 @@ fn list(wallet_dir: Option<&String>) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use self::messages::tests::vector_policy;
+    use secrecy::SecretVec;
+    use zip32::AccountId;
+
+    use self::messages::tests::{VECTOR, vector_policy};
     use super::*;
+    use crate::data::Network;
+
+    /// The wallet of the cosigner at `position` in [`VECTOR`].
+    fn vector_wallet(position: usize) -> WalletSeed {
+        let seed = [VECTOR[position].0; 32];
+        WalletSeed {
+            network: Network::Test,
+            account: AccountId::ZERO,
+            fingerprint: SeedFingerprint::from_seed(&seed).unwrap(),
+            seed: SecretVec::new(seed.to_vec()),
+        }
+    }
+
+    /// The names of `names`, as `--confirmed` gives them.
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    /// The error of `result`, as a [`MultisigError`].
+    fn multisig_error<T: std::fmt::Debug>(result: anyhow::Result<T>) -> MultisigError {
+        result
+            .unwrap_err()
+            .downcast::<MultisigError>()
+            .expect("a MultisigError")
+    }
+
+    #[test]
+    fn accept_requires_a_confirmation_of_every_other_cosigner() {
+        let policy = vector_policy();
+        let id = policy.id().to_string();
+        // Bob confirms Alice and Carol.
+        let bob = vector_wallet(1);
+        let own = verify_acceptance(&bob, &policy, &id, &names(&["Alice", "Carol"])).unwrap();
+        assert_eq!(own.name().as_str(), "Bob");
+        // A repeated name is accepted.
+        assert!(
+            verify_acceptance(&bob, &policy, &id, &names(&["Carol", "Alice", "Carol"])).is_ok()
+        );
+
+        // Carol is not confirmed, or nobody is.
+        assert_eq!(
+            multisig_error(verify_acceptance(&bob, &policy, &id, &names(&["Alice"]))),
+            MultisigError::UnconfirmedCosigners(names(&["Carol"]))
+        );
+        assert_eq!(
+            multisig_error(verify_acceptance(&bob, &policy, &id, &[])),
+            MultisigError::UnconfirmedCosigners(names(&["Alice", "Carol"]))
+        );
+        // A name of no cosigner, also next to the right names.
+        assert_eq!(
+            multisig_error(verify_acceptance(
+                &bob,
+                &policy,
+                &id,
+                &names(&["Alice", "Carol", "Mallory"])
+            )),
+            MultisigError::UnknownCosigner("Mallory".into())
+        );
+        // Names are compared exactly.
+        assert_eq!(
+            multisig_error(verify_acceptance(
+                &bob,
+                &policy,
+                &id,
+                &names(&["alice", "Carol"])
+            )),
+            MultisigError::UnknownCosigner("alice".into())
+        );
+        // Bob's own name.
+        assert_eq!(
+            multisig_error(verify_acceptance(
+                &bob,
+                &policy,
+                &id,
+                &names(&["Alice", "Bob", "Carol"])
+            )),
+            MultisigError::OwnCosignerConfirmed("Bob".into())
+        );
+    }
 
     #[test]
     fn the_own_cosigner_is_found_by_seed_fingerprint() {
