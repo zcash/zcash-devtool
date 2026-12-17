@@ -894,13 +894,16 @@ mod tests {
     use zip32::{AccountId, fingerprint::SeedFingerprint};
 
     use super::{
-        Confirmation, OutPoint, PUBLIC_KEY_BYTES, PcztKeyOrigin, SpendError, SpentCoin, Zatoshis,
-        ask, build_proposal, change_index, input_key_origins, own_key_of_input, server_coin,
-        service, sign_to_file,
+        Confirmation, ConfirmedInAdvance, OutPoint, PUBLIC_KEY_BYTES, PcztKeyOrigin, SpendError,
+        SpentCoin, Zatoshis, ask, build_proposal, change_index, finalize_copies, input_key_origins,
+        own_key_of_input, read_pczt, server_coin, service, sign_to_file,
     };
     use crate::commands::wallet::bonsai::multisig::{
         CosignerKeys, Policy, WalletSeed, address_commitment,
-        messages::tests::{VECTOR, key, vector_policy},
+        messages::{
+            CosignerId, KeyBatch, Name,
+            tests::{VECTOR, key, vector_policy},
+        },
         own_cosigner,
     };
     use crate::data::Network;
@@ -1001,6 +1004,93 @@ mod tests {
         sign_to_file(&alice, &policy, pczt, &mut answer, &out).unwrap();
         assert_eq!(answer.asked, 1);
         assert!(out.exists());
+    }
+
+    /// A Testnet policy of `required` of `count` cosigners. Cosigner `i` has the seed of 32
+    /// bytes `i + 1` and one key, at index 0 of multisig account 0.
+    fn derived_policy(required: u8, count: u8) -> Policy {
+        let batches = (1..=count)
+            .map(|seed_byte| {
+                let seed = [seed_byte; 32];
+                let key = CosignerKeys::new(&seed, NetworkType::Test, AccountId::ZERO)
+                    .unwrap()
+                    .public_key(PqKeyIndex::ZERO)
+                    .unwrap();
+                KeyBatch::new(
+                    NetworkType::Test,
+                    Name::new(format!("C{seed_byte}")).unwrap(),
+                    CosignerId::new(SeedFingerprint::from_seed(&seed).unwrap(), AccountId::ZERO),
+                    PqKeyIndex::ZERO,
+                    vec![key],
+                )
+                .unwrap()
+            })
+            .collect();
+        Policy::from_batches(Name::new("Treasury".into()).unwrap(), required, batches).unwrap()
+    }
+
+    /// Runs a `required`-of-`count` spend from `propose`, through `sign` by every
+    /// cosigner, to `finalize`. Checks that `required - 1` signatures make no transaction,
+    /// and that `required` or `count` signatures make a transaction. librustzcash verifies
+    /// the input of that transaction with the script rules of ZIP 273 when it extracts it.
+    fn check_k_of_n_spend(required: u8, count: u8) {
+        let policy = derived_policy(required, count);
+        let pczt = proposal(&policy);
+        let directory = tempfile::tempdir().unwrap();
+        let signed: Vec<Pczt> = (1..=count)
+            .map(|seed_byte| {
+                let out = directory.path().join(format!("{seed_byte}.pczt"));
+                sign_to_file(
+                    &wallet(seed_byte),
+                    &policy,
+                    pczt.clone(),
+                    &mut ConfirmedInAdvance,
+                    &out,
+                )
+                .unwrap();
+                read_pczt(&out).unwrap()
+            })
+            .collect();
+        let k = usize::from(required);
+
+        // k - 1 signatures, with the unsigned PCZT so that there is at least one copy.
+        let too_few: Vec<Pczt> = std::iter::once(pczt.clone())
+            .chain(signed[..k - 1].iter().cloned())
+            .collect();
+        assert!(
+            matches!(
+                finalize_copies(too_few),
+                Err(SpendError::Pczt { step, .. }) if step.starts_with("finalizing the spends")
+            ),
+            "{required}-of-{count}"
+        );
+
+        // k signatures, and all n.
+        for copies in [&signed[..k], &signed[..]] {
+            let tx = finalize_copies(copies.to_vec())
+                .unwrap_or_else(|error| panic!("{required}-of-{count}: {error}"));
+            let bundle = tx.transparent_bundle().unwrap();
+            assert_eq!(bundle.pq_inputs().len(), 1);
+            assert_eq!(bundle.vout().len(), 1);
+            assert_eq!(bundle.vout()[0].recipient_address(), Some(RECIPIENT));
+        }
+    }
+
+    #[test]
+    fn a_1_of_2_spend_needs_1_signature() {
+        check_k_of_n_spend(1, 2);
+    }
+
+    #[test]
+    fn a_3_of_3_spend_needs_3_signatures() {
+        check_k_of_n_spend(3, 3);
+    }
+
+    /// The largest policy, with a threshold that is pushed with two bytes. The test signs
+    /// 20 times; in a debug build it takes about a minute and a half.
+    #[test]
+    fn a_17_of_20_spend_needs_17_signatures() {
+        check_k_of_n_spend(17, 20);
     }
 
     #[test]

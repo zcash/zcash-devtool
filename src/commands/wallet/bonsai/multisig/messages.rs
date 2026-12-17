@@ -967,6 +967,28 @@ pub(crate) mod tests {
         Policy::from_batches(Name::new("Treasury".into()).unwrap(), 2, vector_batches()).unwrap()
     }
 
+    /// `count` Testnet key batches of one key each. Batch `i` has the name `C<i>`, the
+    /// seed fingerprint of the seed of 32 bytes `i + 1`, account 0, and a key of 40 bytes
+    /// `i + 1`. The keys are distinct but derived from no seed, so they serve only where
+    /// nothing signs.
+    pub(crate) fn numbered_batches(count: u8) -> Vec<KeyBatch> {
+        (1..=count)
+            .map(|number| {
+                KeyBatch::new(
+                    NetworkType::Test,
+                    Name::new(format!("C{}", number - 1)).unwrap(),
+                    CosignerId::new(
+                        SeedFingerprint::from_seed(&[number; 32]).unwrap(),
+                        AccountId::ZERO,
+                    ),
+                    PqKeyIndex::ZERO,
+                    vec![PublicKey::from_array([number; PUBLIC_KEY_BYTES])],
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+
     #[test]
     fn messages_round_trip_as_bytes_and_text() {
         let policy = vector_policy();
@@ -1059,6 +1081,40 @@ pub(crate) mod tests {
         .unwrap();
         let shorter = Policy::from_batches(Name::new("G".into()).unwrap(), 2, batches).unwrap();
         assert_eq!(shorter.address_count(), 1);
+    }
+
+    #[test]
+    fn policies_have_from_two_to_twenty_cosigners() {
+        let name = || Name::new("G".into()).unwrap();
+        // 20 cosigners, with any threshold from 1 to 20.
+        for required in [1, 17, 20] {
+            let policy = Policy::from_batches(name(), required, numbered_batches(20)).unwrap();
+            assert_eq!(policy.cosigners().len(), 20);
+            assert_eq!(Policy::decode(&policy.encode()), Ok(policy));
+        }
+        // 21 cosigners, through `from_batches`.
+        assert_eq!(
+            Policy::from_batches(name(), 2, numbered_batches(21)),
+            Err(MessageError::CosignerCount(21))
+        );
+        // 21 cosigners, through `decode`: the encoding of the policy of 20 with the count
+        // byte set to 21 and the 21st cosigner appended. Header (7) and name "G" (2): the
+        // threshold is byte 9 and the count byte 10.
+        let batches = numbered_batches(21);
+        let mut bytes = Policy::from_batches(name(), 2, batches[..20].to_vec())
+            .unwrap()
+            .encode();
+        assert_eq!(bytes[10], 20);
+        bytes[10] = 21;
+        let last = &batches[20];
+        Cosigner {
+            name: last.name().clone(),
+            id: *last.cosigner(),
+            keys: last.keys().to_vec(),
+        }
+        .write(&mut bytes)
+        .unwrap();
+        assert_eq!(Policy::decode(&bytes), Err(MessageError::CosignerCount(21)));
     }
 
     #[test]

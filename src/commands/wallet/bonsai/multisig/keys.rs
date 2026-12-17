@@ -185,7 +185,11 @@ pub(crate) fn pq_address(commitment: &[u8; 32], network: NetworkType) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::wallet::bonsai::multisig::messages::tests::{VECTOR, key, vector_policy};
+    use crate::commands::wallet::bonsai::multisig::messages::{
+        Name,
+        tests::{VECTOR, key, numbered_batches, vector_policy},
+    };
+    use zcash_protocol::consensus::Network;
 
     #[test]
     fn derivation_matches_the_known_keys() {
@@ -300,6 +304,56 @@ mod tests {
             keys.register_origins(&wrong),
             Err(KeyError::OriginKeyMismatch)
         );
+    }
+
+    /// A threshold from 17 to 20 is pushed with two bytes, `01` and the threshold; a
+    /// threshold up to 16 with one opcode. The address of each body decodes to the
+    /// commitment of the body, and the body parses back to the same threshold and keys.
+    #[test]
+    fn thresholds_of_seventeen_to_twenty_round_trip_into_an_address() {
+        /// `OP_NUMEQUAL`, the last opcode of a threshold body.
+        const OP_NUMEQUAL: u8 = 0x9c;
+        /// `OP_16`, the push of the number 16.
+        const OP_16: u8 = 0x60;
+        // Each of the 20 key entries is a push of 40 bytes (41 bytes) and a check opcode.
+        const KEY_ENTRIES: usize = 20 * 42;
+
+        for required in 16..=20 {
+            let policy = Policy::from_batches(
+                Name::new("G".into()).unwrap(),
+                required,
+                numbered_batches(20),
+            )
+            .unwrap();
+            let body = address_body(&policy, PqKeyIndex::ZERO).unwrap();
+            let script = body.to_body();
+            let threshold_push: &[u8] = if required == 16 {
+                &[OP_16]
+            } else {
+                &[0x01, required]
+            };
+            assert_eq!(
+                script.0.len(),
+                KEY_ENTRIES + threshold_push.len() + 1,
+                "{required}"
+            );
+            assert_eq!(&script.0[KEY_ENTRIES..script.0.len() - 1], threshold_push);
+            assert_eq!(script.0.last(), Some(&OP_NUMEQUAL));
+
+            let parsed = ThresholdBody::parse(&script).unwrap();
+            assert_eq!(parsed.required(), required);
+            assert_eq!(parsed.keys(), body.keys());
+
+            let encoded = address(&policy, PqKeyIndex::ZERO).unwrap();
+            let decoded = UnifiedAddress::decode(&Network::TestNetwork, &encoded).unwrap();
+            assert_eq!(
+                decoded.pq_p2sh(),
+                Some(&PqP2shReceiver::from_parts(
+                    PqScheme::BONSAI,
+                    *body.commitment().as_bytes()
+                ))
+            );
+        }
     }
 
     #[test]
