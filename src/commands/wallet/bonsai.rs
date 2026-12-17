@@ -95,6 +95,10 @@ struct KeyArgs {
     /// The ZIP 333 mode for this account. Use the same mode for address derivation and spending.
     #[arg(long, value_enum, default_value = "regular")]
     key_mode: KeyMode,
+    /// Allow a Mainnet wallet. These commands are experimental: use them on Mainnet only
+    /// with small amounts.
+    #[arg(long)]
+    mainnet: bool,
 }
 
 #[derive(Debug, Args)]
@@ -158,6 +162,11 @@ pub(crate) struct Spend {
     /// The exact payment in zatoshis. Change returns to the same PQ receiver.
     #[arg(long, requires = "input", value_parser = parse_payment)]
     amount: Option<Zatoshis>,
+    /// An amount in zatoshis to remove from circulation as a ZIP 233 (Network
+    /// Sustainability Mechanism) donation. The transaction carries it as its ZIP 233 amount,
+    /// and the coin pays it in addition to the payment and the fee.
+    #[arg(long, value_parser = parse_payment)]
+    nsm_donation: Option<Zatoshis>,
 }
 
 #[derive(Debug, Args)]
@@ -208,7 +217,7 @@ impl BroadcastArgs {
             return Ok(());
         };
         let network = WalletConfig::read(wallet_dir)?.network();
-        broadcast_transaction(tx, connection, network, wallet_dir).await?;
+        broadcast_transaction(tx, connection, network, wallet_dir, false).await?;
         eprintln!("The server accepted the transaction.");
         Ok(())
     }
@@ -250,10 +259,11 @@ fn load_wallet_seed(
     account: Option<Uuid>,
     identity: &str,
     wallet_dir: Option<&String>,
+    allow_mainnet: bool,
 ) -> anyhow::Result<WalletSeed> {
     let mut config = WalletConfig::read(wallet_dir)?;
     let network = config.network();
-    if network.network_type() == NetworkType::Main {
+    if network.network_type() == NetworkType::Main && !allow_mainnet {
         return Err(SeedError::MainnetWallet.into());
     }
     let (_, path) = get_db_paths(wallet_dir);
@@ -354,7 +364,7 @@ impl KeyArgs {
         &self,
         wallet_dir: Option<&String>,
     ) -> anyhow::Result<(Network, AccountId, SecretVec<u8>)> {
-        let wallet = load_wallet_seed(self.account, &self.identity, wallet_dir)?;
+        let wallet = load_wallet_seed(self.account, &self.identity, wallet_dir, self.mainnet)?;
         Ok((wallet.network, wallet.account, wallet.seed))
     }
 
@@ -499,6 +509,12 @@ impl Spend {
                 .context("The selected output does not match the derived Bonsai key")?;
         signer.register(origin, key);
         let payment = self.build(network, destination, expiry, &signer, input, receiver)?;
+        if let Some(donation) = self.nsm_donation {
+            eprintln!(
+                "NSM donation (ZIP 233 amount): {} zatoshis",
+                donation.into_u64()
+            );
+        }
         self.transfer.finish(network, wallet_dir, payment).await
     }
 
@@ -511,15 +527,19 @@ impl Spend {
         input: PqInputInfo<Zatoshis>,
         receiver: PqP2shReceiver,
     ) -> anyhow::Result<Payment> {
+        let donation = self.nsm_donation.unwrap_or(Zatoshis::ZERO);
+        let available = (input.coin().value() - donation)
+            .context("The selected coin cannot cover the NSM donation")?;
         self.transfer.build(
             network,
-            input.coin().value(),
+            available,
             self.amount,
             &TransparentSigningSet::new(),
             signer,
             |target, value, change| {
                 let ironwood = matches!(destination, SpendDestination::Ironwood(_));
                 let mut builder = bonsai_builder(network, target, expiry, ironwood)?;
+                builder.set_zip233_amount(donation);
                 builder.add_transparent_pq_input(input.clone());
                 match destination {
                     SpendDestination::Transparent(address) => {
@@ -735,7 +755,8 @@ impl Transfer {
                 println!("Change: {} zatoshis", change.into_u64());
             }
         } else if self.broadcast {
-            broadcast_transaction(tx, &self.connection, network, wallet_dir).await?;
+            broadcast_transaction(tx, &self.connection, network, wallet_dir, self.key.mainnet)
+                .await?;
             println!("{}", tx.txid());
         } else {
             let mut data = Vec::new();
@@ -776,7 +797,7 @@ impl Broadcast {
     async fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
         let network = WalletConfig::read(wallet_dir)?.network();
         let tx = read_transaction(&self.transaction)?;
-        broadcast_transaction(&tx, &self.connection, network, wallet_dir).await?;
+        broadcast_transaction(&tx, &self.connection, network, wallet_dir, false).await?;
         println!("{}", tx.txid());
         Ok(())
     }
@@ -794,8 +815,11 @@ async fn broadcast_transaction(
     connection: &ConnectionArgs,
     network: Network,
     wallet_dir: Option<&String>,
+    allow_mainnet: bool,
 ) -> anyhow::Result<()> {
-    ensure_test_network(network)?;
+    if !allow_mainnet {
+        ensure_test_network(network)?;
+    }
     ensure!(
         tx.version() == TxVersion::V7
             && tx.consensus_branch_id() == BranchId::Nu8
@@ -957,6 +981,7 @@ mod tests {
                 identity: String::new(),
                 key_index: 0,
                 key_mode: KeyMode::Regular,
+                mainnet: false,
             },
             previous_transaction: Some(dir.join("fund.bin")),
             output_index: Some(0),
@@ -1245,6 +1270,7 @@ mod tests {
             allow_transparent_fallback: false,
             input: None,
             amount: None,
+            nsm_donation: None,
         };
         let seed = || SeedPqSigner::new(SecretVec::new(vec![7; 32])).unwrap();
         let origin = spend

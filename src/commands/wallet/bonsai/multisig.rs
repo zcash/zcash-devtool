@@ -369,7 +369,7 @@ impl Command {
 
 impl SeedArgs {
     fn load(&self, wallet_dir: Option<&String>) -> anyhow::Result<WalletSeed> {
-        load_wallet_seed(self.account, &self.identity, wallet_dir)
+        load_wallet_seed(self.account, &self.identity, wallet_dir, false)
     }
 }
 
