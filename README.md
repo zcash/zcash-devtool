@@ -151,6 +151,8 @@ python3 tests/bonsai_regtest.py --devtool target/debug/zcash-devtool \
 
 The commands also pay to an address of the threshold wallet and spend from it: one cosigner proposes a payment as a PCZT, each cosigner signs a copy, and k signed copies make the transaction. The spend commands do not select coins from the wallet database: `propose` asks the lightwallet server for the unspent coins of one address of the threshold wallet and spends all of them, as described below.
 
+The [threshold wallet tutorial](doc/threshold-wallet-tutorial.md) runs the whole flow on a local chain, step by step, with every file that the cosigners send to each other.
+
 Terms: a *cosigner* is one of the n parties. The *coordinator* is the cosigner who collects the key batches and makes the policy. A *multisig account* is the account number in the key path below; it is not the devtool wallet account.
 
 Each cosigner uses a new multisig account for each threshold wallet. The wallet database records the multisig accounts, so no multisig account serves two threshold wallets. This holds only while the wallet database is kept. A restore from the seed alone loses the record, and `key-batch` then issues multisig account 0 again. `wallet reset` also deletes the wallet database, so it refuses to run while the wallet records a multisig account, unless you pass `--erase-multisig-records`. The key at index `i` of a multisig account is at `m_pq / 48' / coin_type' / account' / 133273' / 0' / (i', [01, 00])`, where 01 is the Bonsai scheme and 00 is the regular key mode. The address at index `i` requires k signatures from the cosigners' keys at `i`. The script type 133273 and the derivation are provisional.
@@ -251,6 +253,55 @@ python3 tests/bonsai_multisig_regtest.py --devtool target/debug/zcash-devtool \
   --zebrad /path/to/zebrad --lightwalletd /path/to/lightwalletd
 ```
 
+#### A cosigner with a hardware signer
+
+A *hardware signer* is a separate device that holds the seed of a cosigner, for example a Keystone. The devtool wallet of that cosigner holds no seed: make it with `wallet init-fvk`, with the seed fingerprint of the device (`--seed-fingerprint`) and `--hd-account-index`. On regtest, also give `--activation-heights`, as for `wallet init`. The device needs firmware that supports Bonsai keys and the key request of the `pczt` crate.
+
+The hardware signer and the wallet exchange PCZTs as QR codes. `pczt to-qr` and `pczt from-qr` need a build with the `pczt-qr` feature. The [threshold wallet tutorial](doc/threshold-wallet-tutorial.md#a-member-with-a-hardware-signer) has these steps in full, with what the device shows.
+
+Three steps change for this cosigner. The other steps are the same.
+
+```sh
+# 1. In place of key-batch: the wallet issues the multisig account and asks the hardware
+#    signer for the keys. The hardware signer shows the request and returns its public keys.
+zcash-devtool wallet -w "$wallet" bonsai multisig hardware-key-request --name Alice --count 3 \
+  --out alice.key-request.pczt
+zcash-devtool pczt to-qr alice.key-request.pczt
+zcash-devtool pczt from-qr --output alice.key-answer.pczt
+#    hardware-key-batch prints the batch digest, as key-batch does.
+zcash-devtool wallet -w "$wallet" bonsai multisig hardware-key-batch alice.key-answer.pczt \
+  --out alice.batch
+# 3 and 4. check and accept take --hardware in place of the age identity. They compare the
+#    policy with the keys that hardware-key-batch recorded. The other options of accept
+#    are the same.
+zcash-devtool wallet -w "$wallet" bonsai multisig check --hardware treasury.policy
+zcash-devtool wallet -w "$wallet" bonsai multisig accept --hardware treasury.policy \
+  --policy-id "$policy_id" --threshold 2-of-3 --confirmed Bob --confirmed Carol
+# 8. In place of sign: the hardware signer shows the payment and the fee, and signs.
+zcash-devtool pczt to-qr spend.pczt
+zcash-devtool pczt from-qr --output spend.alice.pczt
+```
+
+Nothing in the answer of step 1 proves which party wrote the keys. Scan the answer straight from the screen of the hardware signer, and do not take it from another party. The wallet accepts only the answer to a request that it made, and it records the keys. If a later answer for the same multisig account holds another key, `hardware-key-batch` refuses it.
+
+The wallet of this cosigner holds no seed, so it cannot pay with `wallet send`. Any other wallet can pay to the address.
+
+If the wallet of this cosigner loses its database, it also loses the keys that the hardware signer returned, so `check --hardware` and `accept --hardware` refuse the policy. Make the wallet again with `wallet init-fvk`. Then give the policy file to `hardware-key-request`, in place of the name and the number of keys. The command issues no new multisig account: it asks the hardware signer for the keys of the multisig account that the policy holds for this cosigner. `check` and `accept` then compare the keys that the hardware signer returns with the policy.
+
+```sh
+zcash-devtool wallet -w "$wallet" bonsai multisig hardware-key-request --policy treasury.policy \
+  --out alice.key-request.pczt
+zcash-devtool pczt to-qr alice.key-request.pczt
+zcash-devtool pczt from-qr --output alice.key-answer.pczt
+zcash-devtool wallet -w "$wallet" bonsai multisig hardware-key-batch alice.key-answer.pczt \
+  --out alice.batch
+zcash-devtool wallet -w "$wallet" bonsai multisig check --hardware treasury.policy
+zcash-devtool wallet -w "$wallet" bonsai multisig accept --hardware treasury.policy \
+  --policy-id "$policy_id" --threshold 2-of-3 --confirmed Bob --confirmed Carol
+```
+
+With `--device-emulator`, the regtest test runs this flow for Alice: her wallet holds no seed, and the `pq_device` example of the Keystone firmware gives her keys and signs for her. The test then makes her wallet again without its database, and gets the threshold wallet back with `hardware-key-request --policy`.
+
 ### Video tutorial of Zcash Devtool
 Kris Nuttycombe (@nuttycom) presented this tool during ZconVI. The session is available
 on Youtube [here](https://www.youtube.com/watch?v=5gvQF5oFT8E)
@@ -263,6 +314,9 @@ The code developed in this demo resulted in [this](https://github.com/zcash/zcas
 
 For a step-by-step guide for how to get started using these tools, see [this
 walkthrough](doc/walkthrough.md).
+
+For a step-by-step setup of a post-quantum threshold wallet with three members, see the
+[threshold wallet tutorial](doc/threshold-wallet-tutorial.md).
 
 ## License
 

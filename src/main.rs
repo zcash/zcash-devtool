@@ -286,6 +286,7 @@ fn main() -> Result<(), anyhow::Error> {
                 commands::keystone::Command::Enroll(command) => {
                     command.run(shutdown, wallet_dir).await
                 }
+                commands::keystone::Command::ReadAccounts(command) => command.run(shutdown).await,
             },
 
             Command::CreateMultisigAddress(command) => command.run(),

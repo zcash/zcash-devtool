@@ -38,7 +38,7 @@ uuid = "1"
 
 # Zcash
 orchard = { version = "0.17", default-features = false }
-pczt = { version = "0.11", features = ["io-finalizer", "orchard", "prover", "signer", "spend-finalizer", "transparent", "tx-extractor", "zip-48"] }
+pczt = { version = "0.11", features = ["io-finalizer", "orchard", "pq-key-request", "prover", "signer", "spend-finalizer", "transparent", "tx-extractor", "zip-48"] }
 sapling = { package = "sapling-crypto", version = "0.10" }
 transparent = { package = "zcash_transparent", version = "0.13.1", features = ["test-dependencies", "transparent-inputs"] }
 zcash_address = "0.15.1"
