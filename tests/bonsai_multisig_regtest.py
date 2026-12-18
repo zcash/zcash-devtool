@@ -431,6 +431,46 @@ ephemeral = true
     # ZIP 317 Revision 3: a 2-of-3 threshold input counts as 20 logical actions.
     assert fee == 40_000, fee
 
+    if hardware:
+        # The hardware cosigner lost the wallet database. A new wallet without a seed holds
+        # no key of the hardware signer, so it cannot check the policy.
+        restored = f"{hardware}Restored"
+        wallet(
+            restored, "init-fvk", "--name", hardware, "--fvk", viewing_key,
+            "--seed-fingerprint", fingerprint, "--hd-account-index", "0",
+            "--activation-heights", wallet_config, "-s", server,
+        )
+        lost = multisig(restored, "check", "--hardware", policy, check=False)
+        assert lost.returncode != 0, lost.stdout
+        assert "hardware-key-request --policy" in lost.stderr, lost.stderr
+        # The wallet asks the hardware signer for the keys of the account that the policy
+        # holds, and issues no new account.
+        request = directory / f"{restored}.key-request.pczt"
+        answer = directory / f"{restored}.key-answer.pczt"
+        asked = multisig(restored, "hardware-key-request", "--policy", policy, "--out", request)
+        assert "No new multisig account is issued" in asked.stderr, asked.stderr
+        shown = run_device(request, answer)
+        assert "account 0, key index 0 to 1" in shown, shown
+        again = multisig(
+            restored, "hardware-key-batch", answer, "--out", directory / f"{restored}.batch",
+        )
+        # The device returned the keys of the first setup, so the batch is the same.
+        assert batch_digest(again) == digests[hardware], again.stderr
+        multisig(restored, "check", "--hardware", policy)
+        multisig(
+            restored, "accept", "--hardware", policy, "--policy-id", policy_id,
+            "--threshold", threshold, *confirmations(hardware),
+        )
+        recovered = multisig(
+            restored, "address", policy, "--index", "0", "--policy-backed-up",
+        ).stdout.strip().splitlines()[-1]
+        assert recovered == threshold_address, recovered
+        print(
+            f"{hardware} lost the wallet database and got the threshold wallet back from "
+            "the hardware signer and the policy.",
+            flush=True,
+        )
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
