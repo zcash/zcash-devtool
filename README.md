@@ -286,7 +286,21 @@ Nothing in the answer of step 1 proves which party wrote the keys. Scan the answ
 
 The wallet of this cosigner holds no seed, so it cannot pay with `wallet send`. Any other wallet can pay to the address.
 
-With `--device-emulator`, the regtest test runs this flow for Alice: her wallet holds no seed, and the `pq_device` example of the Keystone firmware gives her keys and signs for her.
+If the wallet of this cosigner loses its database, it also loses the keys that the hardware signer returned, so `check --hardware` and `accept --hardware` refuse the policy. Make the wallet again with `wallet init-fvk`. Then give the policy file to `hardware-key-request`, in place of the name and the number of keys. The command issues no new multisig account: it asks the hardware signer for the keys of the multisig account that the policy holds for this cosigner. `check` and `accept` then compare the keys that the hardware signer returns with the policy.
+
+```sh
+zcash-devtool wallet -w "$wallet" bonsai multisig hardware-key-request --policy treasury.policy \
+  --out alice.key-request.pczt
+zcash-devtool pczt to-qr alice.key-request.pczt
+zcash-devtool pczt from-qr --output alice.key-answer.pczt
+zcash-devtool wallet -w "$wallet" bonsai multisig hardware-key-batch alice.key-answer.pczt \
+  --out alice.batch
+zcash-devtool wallet -w "$wallet" bonsai multisig check --hardware treasury.policy
+zcash-devtool wallet -w "$wallet" bonsai multisig accept --hardware treasury.policy \
+  --policy-id "$policy_id" --threshold 2-of-3 --confirmed Bob --confirmed Carol
+```
+
+With `--device-emulator`, the regtest test runs this flow for Alice: her wallet holds no seed, and the `pq_device` example of the Keystone firmware gives her keys and signs for her. The test then makes her wallet again without its database, and gets the threshold wallet back with `hardware-key-request --policy`.
 
 ### Video tutorial of Zcash Devtool
 Kris Nuttycombe (@nuttycom) presented this tool during ZconVI. The session is available

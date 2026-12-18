@@ -543,6 +543,20 @@ camera.
 Alice's wallet cannot pay with `wallet send`, because it holds no mnemonic phrase. In
 phase 3, another wallet pays to the address.
 
+**If Alice loses her wallet folder.** The device still holds the mnemonic phrase, but the
+wallet lost the keys that the device gave in step 2. Alice makes the wallet again as in
+step 1, and puts the copy of the policy that she stored for step 9 in the new folder. She
+then asks the device for the keys of the same threshold wallet. She gives the policy in
+place of the name and the number of keys, and the wallet issues no new multisig account:
+
+```sh
+"$Z" wallet -w "$C/alice" bonsai multisig hardware-key-request \
+  --policy "$C/alice/treasury.policy" --out "$C/alice/key-request.pczt"
+```
+
+She shows the request to the device, reads the answer and runs `hardware-key-batch`, as in
+step 2. She then runs `check` and `accept` again, as in steps 6 and 8.
+
 What changes on Testnet
 -----------------------
 

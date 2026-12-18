@@ -178,13 +178,22 @@ pub(crate) struct HardwareKeyRequest {
     #[arg(long)]
     account: Option<Uuid>,
     /// The name of this cosigner, as the other cosigners will see it (at most 32 bytes).
-    #[arg(long)]
-    name: String,
+    /// Required without `--policy`.
+    #[arg(long, required_unless_present = "policy")]
+    name: Option<String>,
     /// The number of keys (at most 100). The threshold wallet can give out as many
     /// addresses as the cosigner with the fewest keys has keys. This version cannot add
     /// keys later.
     #[arg(long, default_value_t = 1)]
     count: usize,
+    /// The policy file of a threshold wallet that this cosigner is part of. Use this
+    /// option when the wallet does not hold the keys of the hardware signer any more, for
+    /// example after the wallet database was lost. The command then issues no new multisig
+    /// account: it asks the hardware signer for the keys of the multisig account that the
+    /// policy holds for this cosigner. `check --hardware` and `accept --hardware` then
+    /// compare the keys that the hardware signer returns with the policy.
+    #[arg(long, conflicts_with_all = ["name", "count"])]
+    policy: Option<PathBuf>,
     /// The new file to write: the PCZT that asks the hardware signer for its keys. Show
     /// it to the hardware signer with `pczt to-qr`.
     #[arg(long)]
@@ -397,9 +406,12 @@ pub(crate) enum MultisigError {
     /// The policy holds more own keys than the wallet issued for the account.
     #[error("the policy holds {in_policy} keys of this account, but the wallet issued {issued}")]
     MoreKeysThanIssued { issued: u32, in_policy: usize },
+    /// `hardware-key-request` got neither the name of a new cosigner nor a policy.
+    #[error("give --name for a new multisig account, or --policy for the account of a policy")]
+    NoCosignerName,
     /// The wallet recorded no key of a hardware signer for the multisig account.
     #[error(
-        "this wallet recorded no key of a hardware signer for multisig account {0}; run `hardware-key-request` and `hardware-key-batch` first, or give --identity if this wallet holds the seed"
+        "this wallet recorded no key of a hardware signer for multisig account {0}; run `hardware-key-request --policy <POLICY>` to ask the hardware signer for the keys of this account, then `hardware-key-batch`, or give --identity if this wallet holds the seed"
     )]
     NoHardwareKeys(u32),
     /// The given policy ID is not 64 hexadecimal characters.
@@ -626,32 +638,112 @@ impl KeyBatchCommand {
     }
 }
 
+/// Issues a new multisig account of the seed `fingerprint`, for a cosigner with a
+/// hardware signer.
+///
+/// - Inputs: `name` is the name of the cosigner. `count` is the number of keys.
+/// - Outputs: the cosigner of the new multisig account, and `count` as the store keeps
+///   it. [`MessageError::BatchSize`] if `count` is not between 1 and
+///   [`MAX_BATCH_KEYS`].
+/// - Side effects: records the multisig account in `store`.
+fn issue_hardware_account(
+    store: &impl ThresholdStore<Error = StoreError>,
+    fingerprint: SeedFingerprint,
+    name: &Name,
+    count: usize,
+    now: OffsetDateTime,
+) -> anyhow::Result<(CosignerId, u32)> {
+    // A count in this range fits `u32`.
+    let issued = u32::try_from(count)
+        .ok()
+        .filter(|_| (1..=MAX_BATCH_KEYS).contains(&count))
+        .ok_or(MessageError::BatchSize(
+            u64::try_from(count).unwrap_or(u64::MAX),
+        ))?;
+    let cosigner = CosignerId::new(fingerprint, store.next_account(&fingerprint)?);
+    store.record_account(&cosigner, name, issued, now)?;
+    Ok((cosigner, issued))
+}
+
+/// Finds the multisig account that `policy` holds for the seed `fingerprint`, for a
+/// wallet that does not hold the keys of its hardware signer any more.
+///
+/// The wallet cannot check the keys of `policy` here, because it holds none. It asks the
+/// hardware signer for the keys of the account, and `check` and `accept` compare them
+/// with `policy` afterwards.
+///
+/// - Outputs: the cosigner of `policy` with the seed fingerprint `fingerprint`, and the
+///   number of keys to ask the hardware signer for. That number is the number that the
+///   wallet issued for the account if `store` records the account, and else the number
+///   of keys that `policy` holds for the cosigner. The errors are those of
+///   [`own_cosigner`], and [`MultisigError::MoreKeysThanIssued`] if `store` records the
+///   account with fewer keys than `policy` holds.
+/// - Side effects: records the multisig account in `store` if `store` does not record
+///   it, so that no new threshold wallet gets this account.
+fn hardware_account_of_policy(
+    store: &impl ThresholdStore<Error = StoreError>,
+    fingerprint: &SeedFingerprint,
+    policy: &Policy,
+    now: OffsetDateTime,
+) -> anyhow::Result<(CosignerId, u32)> {
+    let own = own_cosigner(policy, fingerprint)?;
+    let count = match store.issued_key_count(own.id())? {
+        Some(issued) if usize::try_from(issued).is_ok_and(|issued| issued < own.keys().len()) => {
+            return Err(MultisigError::MoreKeysThanIssued {
+                issued,
+                in_policy: own.keys().len(),
+            }
+            .into());
+        }
+        Some(issued) => issued,
+        None => {
+            let count = u32::try_from(own.keys().len()).map_err(|_| StoreError::CorruptInteger)?;
+            store.record_account(own.id(), own.name(), count, now)?;
+            count
+        }
+    };
+    Ok((*own.id(), count))
+}
+
 impl HardwareKeyRequest {
     fn run(self, wallet_dir: Option<&String>) -> anyhow::Result<()> {
         let wallet = load_seed_account(self.account, wallet_dir, false)?;
         let network = wallet.network.network_type();
-        let name = Name::new(self.name)?;
-        // A count in this range fits `u32`.
-        let count = u32::try_from(self.count)
-            .ok()
-            .filter(|_| (1..=MAX_BATCH_KEYS).contains(&self.count))
-            .ok_or(MessageError::BatchSize(
-                u64::try_from(self.count).unwrap_or(u64::MAX),
-            ))?;
         let now = OffsetDateTime::now_utc();
-        let cosigner = with_store(wallet_dir, |store| {
-            let account = store.next_account(&wallet.fingerprint)?;
-            let cosigner = CosignerId::new(wallet.fingerprint, account);
-            store.record_account(&cosigner, &name, count, now)?;
-            Ok(cosigner)
-        })?;
+        let (cosigner, count) = match (&self.policy, self.name) {
+            (Some(path), _) => {
+                let policy = Policy::decode(&read_message(path, MessageType::Policy)?)?;
+                if policy.network() != network {
+                    return Err(MultisigError::WalletNetworkMismatch.into());
+                }
+                let (cosigner, count) = with_store(wallet_dir, |store| {
+                    hardware_account_of_policy(store, &wallet.fingerprint, &policy, now)
+                })?;
+                eprintln!(
+                    "Asking for the {} keys of multisig account {} at {}, which the policy holds for this cosigner. No new multisig account is issued.",
+                    count,
+                    u32::from(cosigner.account()),
+                    path_of(network, &cosigner),
+                );
+                (cosigner, count)
+            }
+            (None, Some(name)) => {
+                let name = Name::new(name)?;
+                let (cosigner, count) = with_store(wallet_dir, |store| {
+                    issue_hardware_account(store, wallet.fingerprint, &name, self.count, now)
+                })?;
+                eprintln!(
+                    "Issued multisig account {} with {} keys at {}.",
+                    u32::from(cosigner.account()),
+                    count,
+                    path_of(network, &cosigner),
+                );
+                (cosigner, count)
+            }
+            // clap requires `--name` when `--policy` is absent.
+            (None, None) => return Err(MultisigError::NoCosignerName.into()),
+        };
         let request = hardware::key_request(network, wallet.network.coin_type(), &cosigner, count)?;
-        eprintln!(
-            "Issued multisig account {} with {} keys at {}.",
-            u32::from(cosigner.account()),
-            count,
-            path_of(network, &cosigner),
-        );
         spend::write_pczt(request, &self.out)?;
         eprintln!(
             "Show the request to the hardware signer with `pczt to-qr {}`. Read its answer with `pczt from-qr --output <ANSWER>`. Then run `hardware-key-batch <ANSWER>`.",
@@ -1188,6 +1280,123 @@ mod tests {
         // The threshold is required.
         assert!(
             Cli::try_parse_from(["accept", "-i", "identity.txt", "p", "--policy-id", "00"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_key_request_for_a_policy_asks_for_the_account_of_the_policy() {
+        let policy = vector_policy();
+        let bob = &policy.cosigners()[1];
+        let fingerprint = *bob.id().seed_fingerprint();
+        let now = OffsetDateTime::UNIX_EPOCH;
+
+        // A wallet that lost its records: the account of the policy is recorded with the
+        // number of keys of the policy, so no new threshold wallet gets this account.
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        let transaction = connection.transaction().unwrap();
+        let store = SqliteThresholdStore::open(&transaction).unwrap();
+        assert_eq!(store.issued_key_count(bob.id()).unwrap(), None);
+        assert_eq!(
+            hardware_account_of_policy(&store, &fingerprint, &policy, now).unwrap(),
+            (*bob.id(), 2)
+        );
+        assert_eq!(store.issued_key_count(bob.id()).unwrap(), Some(2));
+        assert_eq!(
+            store.next_account(&fingerprint).unwrap(),
+            AccountId::try_from(1).unwrap()
+        );
+        // A second request for the same policy records nothing more.
+        assert_eq!(
+            hardware_account_of_policy(&store, &fingerprint, &policy, now).unwrap(),
+            (*bob.id(), 2)
+        );
+        assert_eq!(store.issued_accounts(&fingerprint).unwrap().len(), 1);
+
+        // A wallet that issued the account with more keys asks for all the issued keys,
+        // because `hardware-key-batch` records the keys of a whole account.
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        let transaction = connection.transaction().unwrap();
+        let store = SqliteThresholdStore::open(&transaction).unwrap();
+        store.record_account(bob.id(), bob.name(), 3, now).unwrap();
+        assert_eq!(
+            hardware_account_of_policy(&store, &fingerprint, &policy, now).unwrap(),
+            (*bob.id(), 3)
+        );
+
+        // A wallet that issued the account with fewer keys than the policy holds.
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        let transaction = connection.transaction().unwrap();
+        let store = SqliteThresholdStore::open(&transaction).unwrap();
+        store.record_account(bob.id(), bob.name(), 1, now).unwrap();
+        assert_eq!(
+            multisig_error(hardware_account_of_policy(
+                &store,
+                &fingerprint,
+                &policy,
+                now
+            )),
+            MultisigError::MoreKeysThanIssued {
+                issued: 1,
+                in_policy: 2
+            }
+        );
+
+        // The seed of the wallet is no cosigner of the policy.
+        let stranger = SeedFingerprint::from_seed(&[9; 32]).unwrap();
+        assert_eq!(
+            multisig_error(hardware_account_of_policy(&store, &stranger, &policy, now)),
+            MultisigError::NotACosigner
+        );
+    }
+
+    #[test]
+    fn a_new_hardware_account_is_the_next_account_of_the_seed() {
+        let fingerprint = SeedFingerprint::from_seed(&[1; 32]).unwrap();
+        let name = Name::new("Alice".to_owned()).unwrap();
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        let transaction = connection.transaction().unwrap();
+        let store = SqliteThresholdStore::open(&transaction).unwrap();
+        for account in 0..2 {
+            let (cosigner, count) =
+                issue_hardware_account(&store, fingerprint, &name, 2, now).unwrap();
+            assert_eq!(u32::from(cosigner.account()), account);
+            assert_eq!(count, 2);
+            assert_eq!(store.issued_key_count(&cosigner).unwrap(), Some(2));
+        }
+        for count in [0, MAX_BATCH_KEYS + 1] {
+            assert!(issue_hardware_account(&store, fingerprint, &name, count, now).is_err());
+        }
+        assert_eq!(store.issued_accounts(&fingerprint).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_key_request_takes_a_name_or_a_policy() {
+        use clap::Parser;
+
+        #[derive(Debug, Parser)]
+        struct Cli {
+            #[command(flatten)]
+            request: HardwareKeyRequest,
+        }
+        let new = Cli::try_parse_from(["request", "--name", "Alice", "--count", "2", "--out", "r"])
+            .unwrap();
+        assert_eq!(new.request.name.as_deref(), Some("Alice"));
+        assert_eq!(new.request.count, 2);
+        assert_eq!(new.request.policy, None);
+        let again = Cli::try_parse_from(["request", "--policy", "p", "--out", "r"]).unwrap();
+        assert_eq!(again.request.name, None);
+        assert_eq!(again.request.policy, Some(PathBuf::from("p")));
+        // Neither a name nor a policy.
+        assert!(Cli::try_parse_from(["request", "--out", "r"]).is_err());
+        // The policy gives the name and the number of keys.
+        assert!(
+            Cli::try_parse_from(["request", "--policy", "p", "--name", "Alice", "--out", "r"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["request", "--policy", "p", "--count", "2", "--out", "r"])
                 .is_err()
         );
     }
