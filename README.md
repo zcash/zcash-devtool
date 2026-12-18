@@ -15,6 +15,22 @@ This app has not been written with security in mind. It does however have afford
 such as encryption of the mnemonic seed phrases that should make it viable for small
 scale experimentation, at your own risk.
 
+## Development with Nix
+
+The flake supports x86-64 and ARM64 on Linux and macOS. With Nix flakes enabled:
+
+```sh
+nix develop                   # Rust toolchain from rust-toolchain.toml
+nix develop .#beta            # Rust beta
+nix develop .#nightly         # Rust nightly
+nix build                     # Release binary at ./result/bin/zcash-devtool
+nix run . -- --help            # Run the CLI
+nix flake check               # Build with default features and test with regtest_support
+```
+
+The test check runs the Cargo suite. To run the Python regtest scripts in
+`tests/` separately, provide the `zebrad` and `lightwalletd` binaries.
+
 ## Usage
 
 No binary artifacts are provided for this crate; it is generally used via
