@@ -49,6 +49,25 @@ jobs:
       - name: Clippy with regtest_support
         run: cargo clippy --all-targets --features regtest_support -- -D warnings
 
+  pczt-qr:
+    name: Build, test, and lint with pczt-qr on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macOS-latest]
+    steps:
+      - uses: actions/checkout@v7
+      # The Linux camera backend generates its Video4Linux bindings with libclang.
+      - name: Install libclang
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libclang-dev
+      - name: Build with pczt-qr
+        run: cargo build --features pczt-qr
+      - name: Test the QR code and hardware signer commands
+        run: cargo test --features pczt-qr -- pczt::qr keystone
+      - name: Clippy with pczt-qr
+        run: cargo clippy --all-targets --features pczt-qr -- -D warnings
+
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
