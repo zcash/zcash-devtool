@@ -8,7 +8,9 @@ use minicbor::data::{Int, Type};
 use nokhwa::{
     Camera, nokhwa_check, nokhwa_initialize,
     pixel_format::RgbFormat,
-    utils::{CameraInfo, FrameFormat, RequestedFormat, RequestedFormatType, Resolution},
+    utils::{
+        CameraFormat, CameraInfo, FrameFormat, RequestedFormat, RequestedFormatType, Resolution,
+    },
 };
 use pczt::Pczt;
 use pczt::roles::signer::Signer;
@@ -976,19 +978,45 @@ fn scan_camera_format() -> RequestedFormat<'static> {
 /// the kind of friction that makes people reach for a phone as the steadier/better-positioned
 /// camera in the first place. Without a filter, falls back to the previous behavior: the sole
 /// camera if there's only one, otherwise an interactive numbered prompt.
+/// Returns the cameras that a scan can choose from.
+///
+/// Linux lists every `/dev/video*` node, in no fixed order. One camera usually has several
+/// nodes with the same name, and only the node with the lowest number captures pictures:
+/// the others carry metadata. With `one_node_for_each_name`, the result holds the node with
+/// the lowest number of each name, in increasing order of that number. Without it, the
+/// result holds every camera in the given order.
+fn capture_candidates(cameras: &[CameraInfo], one_node_for_each_name: bool) -> Vec<&CameraInfo> {
+    let mut candidates: Vec<&CameraInfo> = cameras.iter().collect();
+    if one_node_for_each_name {
+        candidates.sort_by_key(|camera| camera.index().as_index().unwrap_or(u32::MAX));
+        let mut names: Vec<String> = Vec::new();
+        candidates.retain(|camera| {
+            let name = camera.human_name();
+            let first = !names.contains(&name);
+            if first {
+                names.push(name);
+            }
+            first
+        });
+    }
+    candidates
+}
+
 async fn select_camera<'a>(
     cameras: &'a [CameraInfo],
     name_filter: Option<&str>,
 ) -> anyhow::Result<&'a CameraInfo> {
+    let candidates = capture_candidates(cameras, cfg!(target_os = "linux"));
     if let Some(filter) = name_filter {
         let filter = filter.to_ascii_lowercase();
-        return cameras
+        return candidates
             .iter()
+            .copied()
             .find(|camera| camera.human_name().to_ascii_lowercase().contains(&filter))
             .ok_or_else(|| {
                 anyhow!(
                     "No camera name contains '{filter}'. Available cameras: {}",
-                    cameras
+                    candidates
                         .iter()
                         .map(|c| c.human_name())
                         .collect::<Vec<_>>()
@@ -997,10 +1025,10 @@ async fn select_camera<'a>(
             });
     }
 
-    if cameras.len() > 1 {
+    if candidates.len() > 1 {
         eprintln!("Available cameras:");
-        for (i, camera) in cameras.iter().enumerate() {
-            eprintln!("{}: {}", i, camera.human_name());
+        for (i, camera) in candidates.iter().enumerate() {
+            eprintln!("{}: {} ({})", i, camera.human_name(), camera.description());
         }
         eprint!("Select a camera: ");
         // `read_u8` reads a single raw byte, not a parsed number -- any non-ASCII-digit byte
@@ -1011,9 +1039,12 @@ async fn select_camera<'a>(
         let index = (byte as char)
             .to_digit(10)
             .ok_or_else(|| anyhow!("Invalid camera selection: expected a single digit"))?;
-        cameras.get(index as usize).ok_or(anyhow!("Invalid camera"))
+        candidates
+            .get(index as usize)
+            .copied()
+            .ok_or(anyhow!("Invalid camera"))
     } else {
-        cameras.first().ok_or(anyhow!("No camera"))
+        candidates.first().copied().ok_or(anyhow!("No camera"))
     }
 }
 
@@ -1153,7 +1184,14 @@ async fn scan_for_ur(
     shutdown: &mut ShutdownListener,
 ) -> anyhow::Result<ScanOutcome> {
     let mut decoder = ur::Decoder::default();
-    let mut progress = ScanProgress::default();
+    let mut progress = ScanProgress {
+        camera: describe_camera_format(camera.camera_format()),
+        ..Default::default()
+    };
+    if matches!(display, ScanDisplay::Plain) {
+        eprintln!("{}", progress.camera);
+    }
+    let mut saved_frames = SavedFrames::from_env();
     let mut interval = tokio::time::interval(Duration::from_millis(interval_ms));
 
     while !decoder.complete() {
@@ -1165,6 +1203,11 @@ async fn scan_for_ur(
 
         let frame = camera.frame()?;
         let decoded = convert_buffer_to_image(frame)?;
+        if let Some(saved) = &mut saved_frames
+            && let Err(error) = saved.save(&decoded)
+        {
+            progress.last_status = format!("Could not save a camera frame: {error}");
+        }
         let detected_result = detect_qr(&decoded);
         let detected = matches!(detected_result, Ok((true, _)));
 
@@ -1222,6 +1265,77 @@ async fn scan_for_ur(
 /// `Err` means a code was found but failed to decode (a corrupted/partial read). Shared by
 /// `from-qr`, `from-qr-batch`, and `batch-sign`'s scan phase.
 ///
+/// The width in pixels of the camera frames that the guide frame of the preview is made for.
+const GUIDE_CAMERA_WIDTH: u32 = 1920;
+
+/// Describes the format of the camera frames for the user, in one line.
+///
+/// A camera with fewer pixels than [`GUIDE_CAMERA_WIDTH`] shows the code of a hardware signer
+/// with fewer pixels for each module, so the line then says how to hold the signer.
+fn describe_camera_format(format: CameraFormat) -> String {
+    let line = format!(
+        "Camera: {}x{} {:?}, {} frames per second",
+        format.width(),
+        format.height(),
+        format.format(),
+        format.frame_rate(),
+    );
+    if format.width() < GUIDE_CAMERA_WIDTH {
+        format!(
+            "{line}. This camera has fewer pixels than the guide frame is made for: hold the signer closer than the frame shows, or use a camera of {GUIDE_CAMERA_WIDTH} pixels in width."
+        )
+    } else {
+        line
+    }
+}
+
+/// Saves some of the camera frames of a scan as PNG files, to find out why a scan reads no
+/// code. The user turns it on with the environment variable [`SavedFrames::VARIABLE`].
+struct SavedFrames {
+    directory: PathBuf,
+    /// The number of frames that the scan has read.
+    read: usize,
+}
+
+impl SavedFrames {
+    /// The environment variable that names the directory for the frames. The directory must
+    /// exist.
+    const VARIABLE: &'static str = "ZCASH_DEVTOOL_SCAN_FRAMES";
+    /// The scan saves one frame of this number of frames.
+    const ONE_OF: usize = 5;
+    /// The scan saves this number of frames at most, because a frame shows what is in front
+    /// of the camera and takes about 1 MB.
+    const MAX_FILES: usize = 40;
+
+    fn from_env() -> Option<Self> {
+        let directory = std::env::var_os(Self::VARIABLE).filter(|value| !value.is_empty())?;
+        Some(Self {
+            directory: PathBuf::from(directory),
+            read: 0,
+        })
+    }
+
+    /// The file for the frame number `read` of a scan, or `None` if the scan does not save
+    /// that frame.
+    fn file_for(&self, read: usize) -> Option<PathBuf> {
+        (read.is_multiple_of(Self::ONE_OF) && read / Self::ONE_OF < Self::MAX_FILES)
+            .then(|| self.directory.join(format!("frame-{read:04}.png")))
+    }
+
+    /// Counts `frame`, and saves it if it is one of the frames to save.
+    fn save(
+        &mut self,
+        frame: &image::ImageBuffer<image::Rgb<u8>, Vec<u8>>,
+    ) -> image::ImageResult<()> {
+        let file = self.file_for(self.read);
+        self.read += 1;
+        match file {
+            Some(file) => frame.save(file),
+            None => Ok(()),
+        }
+    }
+}
+
 /// A hardware signer shows a dense code (61 modules or more) on a small screen. A laptop camera
 /// with a fixed focus sees it at 2.5 to 5 pixels per module, slightly blurred, and often as a dim
 /// screen in front of a bright background. The decoder is tried twice for that reason: on the
@@ -1313,6 +1427,8 @@ struct ScanProgress {
     fragments: Option<(usize, usize)>,
     frames_seen: usize,
     last_status: String,
+    /// The format of the camera frames, as [`describe_camera_format`] gives it.
+    camera: String,
 }
 
 impl ScanProgress {
@@ -1429,6 +1545,7 @@ fn render_preview(
         },
         progress.last_status,
     );
+    let _ = writeln!(out, "{}", progress.camera);
 
     eprint!("{out}");
 }
@@ -1464,38 +1581,126 @@ fn convert_buffer_to_image(
     // `scan_camera_format` does NOT request MJPEG (see its doc comment for why that was tried
     // and abandoned on macOS), but nokhwa's negotiator may still hand back an MJPEG stream on
     // other backends -- decode it via the JPEG decoder rather than falling through to the
-    // raw-YUYV path, which would misread compressed bytes as pixels.
+    // raw paths, which would misread compressed bytes as pixels.
     if buffer.source_frame_format() == FrameFormat::MJPEG {
         return Ok(image::load_from_memory(buffer.buffer())?.to_rgb8());
     }
+    Ok(rgb_from_raw_frame(
+        buffer.source_frame_format(),
+        buffer.resolution(),
+        buffer.buffer(),
+    )?)
+}
 
+/// A camera frame that cannot be turned into a picture.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+enum FrameError {
+    /// The frame has fewer bytes than its pixel format needs for its resolution.
+    #[error(
+        "the camera gave a {format:?} frame of {actual} bytes, but a frame of {width}x{height} pixels needs {expected} bytes"
+    )]
+    TooShort {
+        format: FrameFormat,
+        width: u32,
+        height: u32,
+        expected: usize,
+        actual: usize,
+    },
+    /// The frame is compressed, so it has no fixed number of bytes for each pixel.
+    #[error("a {0:?} frame is compressed and has no raw pixels")]
+    Compressed(FrameFormat),
+}
+
+/// Converts a frame of raw pixels to an RGB picture.
+///
+/// A camera delivers the pixel format that its driver chooses. macOS delivers
+/// [`FrameFormat::YUYV`]. A Linux camera can deliver any format of this function.
+///
+/// - Inputs: `format` is the pixel format of `data`, and `resolution` is its size in pixels.
+/// - Outputs: the picture. [`FrameError::TooShort`] if `data` holds fewer bytes than the
+///   format needs, and [`FrameError::Compressed`] for [`FrameFormat::MJPEG`].
+fn rgb_from_raw_frame(
+    format: FrameFormat,
+    resolution: Resolution,
+    data: &[u8],
+) -> Result<image::ImageBuffer<image::Rgb<u8>, Vec<u8>>, FrameError> {
     let Resolution {
         width_x: width,
         height_y: height,
-    } = buffer.resolution();
-    let mut image_buffer = image::ImageBuffer::<image::Rgb<u8>, Vec<u8>>::new(width, height);
-    let data = buffer.buffer();
-
-    for (y, chunk) in data
-        .chunks_exact((width * 2) as usize)
-        .enumerate()
-        .take(height as usize)
-    {
-        for (x, pixel) in chunk.as_chunks::<4>().0.iter().enumerate() {
-            // `FrameFormat::YUYV` is packed 4:2:2 in Y0 U Y1 V byte order (the fourcc's own
-            // name), not U Y0 V Y1 (UYVY) -- confirmed against a real capture, where reading
-            // this as UYVY pinned red and blue to 0 in every frame.
-            let [y1, u, y2, v] = pixel.map(f32::from);
-            let x = (x * 2) as u32;
-            image_buffer.put_pixel(x, y as u32, yuv_to_rgb(y1, u, v));
-            image_buffer.put_pixel(x + 1, y as u32, yuv_to_rgb(y2, u, v));
+    } = resolution;
+    let (w, h) = (width as usize, height as usize);
+    // The chroma plane of NV12 holds one U and one V byte for each block of 2x2 pixels.
+    let chroma_width = w.div_ceil(2);
+    let expected = match format {
+        FrameFormat::MJPEG => return Err(FrameError::Compressed(format)),
+        // Two pixels share four bytes, so a row has an even number of pixels.
+        FrameFormat::YUYV => chroma_width * 4 * h,
+        FrameFormat::NV12 => w * h + chroma_width * 2 * h.div_ceil(2),
+        FrameFormat::RAWRGB | FrameFormat::RAWBGR => w * h * 3,
+        FrameFormat::GRAY => w * h,
+    };
+    if data.len() < expected {
+        return Err(FrameError::TooShort {
+            format,
+            width,
+            height,
+            expected,
+            actual: data.len(),
+        });
+    }
+    let mut picture = image::ImageBuffer::<image::Rgb<u8>, Vec<u8>>::new(width, height);
+    if w == 0 || h == 0 {
+        return Ok(picture);
+    }
+    match format {
+        FrameFormat::MJPEG => return Err(FrameError::Compressed(format)),
+        FrameFormat::YUYV => {
+            for (y, row) in data.chunks_exact(chroma_width * 4).take(h).enumerate() {
+                for (pair, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
+                    // `FrameFormat::YUYV` is packed 4:2:2 in Y0 U Y1 V byte order (the
+                    // fourcc's own name), not U Y0 V Y1 (UYVY) -- confirmed against a real
+                    // capture, where reading this as UYVY pinned red and blue to 0 in every
+                    // frame.
+                    let [y1, u, y2, v] = pixel.map(f32::from);
+                    let x = (pair * 2) as u32;
+                    picture.put_pixel(x, y as u32, yuv_to_rgb(y1, u, v));
+                    if x + 1 < width {
+                        picture.put_pixel(x + 1, y as u32, yuv_to_rgb(y2, u, v));
+                    }
+                }
+            }
+        }
+        FrameFormat::NV12 => {
+            let (luma, chroma) = data.split_at(w * h);
+            for (x, y, pixel) in picture.enumerate_pixels_mut() {
+                let (column, row) = (x as usize, y as usize);
+                let uv = (row / 2) * chroma_width * 2 + (column / 2) * 2;
+                *pixel = yuv_to_rgb(
+                    f32::from(luma[row * w + column]),
+                    f32::from(chroma[uv]),
+                    f32::from(chroma[uv + 1]),
+                );
+            }
+        }
+        FrameFormat::RAWRGB => {
+            for (pixel, bytes) in picture.pixels_mut().zip(data.as_chunks::<3>().0) {
+                *pixel = image::Rgb(*bytes);
+            }
+        }
+        FrameFormat::RAWBGR => {
+            for (pixel, [b, g, r]) in picture.pixels_mut().zip(data.as_chunks::<3>().0) {
+                *pixel = image::Rgb([*r, *g, *b]);
+            }
+        }
+        FrameFormat::GRAY => {
+            for (pixel, grey) in picture.pixels_mut().zip(data) {
+                *pixel = image::Rgb([*grey; 3]);
+            }
         }
     }
-
-    Ok(image_buffer)
+    Ok(picture)
 }
 
-//YUV to RGB conversion BT.709
 fn yuv_to_rgb(y: f32, u: f32, v: f32) -> image::Rgb<u8> {
     let r = y + 1.5748 * (v - 128.0);
     let g = y - 0.1873 * (u - 128.0) - 0.4681 * (v - 128.0);
@@ -1594,6 +1799,193 @@ mod tests {
     fn detect_qr_finds_nothing_in_a_frame_without_a_code() {
         let wall = image::ImageBuffer::from_pixel(1920, 1080, image::Rgb([225u8, 225, 225]));
         assert_eq!(detect_qr(&wall).unwrap(), (false, None));
+    }
+
+    /// The pixels of a picture, row by row.
+    fn pixels(picture: &image::ImageBuffer<image::Rgb<u8>, Vec<u8>>) -> Vec<[u8; 3]> {
+        picture.pixels().map(|pixel| pixel.0).collect()
+    }
+
+    #[test]
+    fn a_raw_frame_of_each_pixel_format_gives_the_same_picture() {
+        // Two rows of two pixels. With the chroma bytes at 128, a YUV pixel is grey.
+        let grey = |values: [u8; 4]| values.map(|value| [value; 3]).to_vec();
+        let size = Resolution::new(2, 2);
+        let yuyv = [10, 128, 20, 128, 30, 128, 40, 128];
+        assert_eq!(
+            pixels(&rgb_from_raw_frame(FrameFormat::YUYV, size, &yuyv).unwrap()),
+            grey([10, 20, 30, 40])
+        );
+        // NV12: four luma bytes, then one U and one V byte for the block of 2x2 pixels.
+        let nv12 = [10, 20, 30, 40, 128, 128];
+        assert_eq!(
+            pixels(&rgb_from_raw_frame(FrameFormat::NV12, size, &nv12).unwrap()),
+            grey([10, 20, 30, 40])
+        );
+        assert_eq!(
+            pixels(&rgb_from_raw_frame(FrameFormat::GRAY, size, &[10, 20, 30, 40]).unwrap()),
+            grey([10, 20, 30, 40])
+        );
+        let rgb = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        assert_eq!(
+            pixels(&rgb_from_raw_frame(FrameFormat::RAWRGB, size, &rgb).unwrap()),
+            [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]]
+        );
+        assert_eq!(
+            pixels(&rgb_from_raw_frame(FrameFormat::RAWBGR, size, &rgb).unwrap()),
+            [[3, 2, 1], [6, 5, 4], [9, 8, 7], [12, 11, 10]]
+        );
+    }
+
+    #[test]
+    fn a_raw_frame_with_colour_uses_the_chroma_of_its_block() {
+        // One row of two pixels with the same chroma: both pixels get the same colour as
+        // the conversion of one pixel.
+        let size = Resolution::new(2, 1);
+        let expected = yuv_to_rgb(100.0, 90.0, 200.0).0;
+        assert_ne!(expected, [100; 3]);
+        assert_eq!(
+            pixels(&rgb_from_raw_frame(FrameFormat::YUYV, size, &[100, 90, 100, 200]).unwrap()),
+            [expected; 2]
+        );
+        assert_eq!(
+            pixels(&rgb_from_raw_frame(FrameFormat::NV12, size, &[100, 100, 90, 200]).unwrap()),
+            [expected; 2]
+        );
+    }
+
+    #[test]
+    fn a_raw_frame_with_an_odd_width_is_converted() {
+        // Three pixels in a row: the last pixel has its own chroma block.
+        let size = Resolution::new(3, 1);
+        let yuyv = [10, 128, 20, 128, 30, 128, 0, 128];
+        assert_eq!(
+            pixels(&rgb_from_raw_frame(FrameFormat::YUYV, size, &yuyv).unwrap()),
+            [[10; 3], [20; 3], [30; 3]]
+        );
+        let nv12 = [10, 20, 30, 128, 128, 128, 128];
+        assert_eq!(
+            pixels(&rgb_from_raw_frame(FrameFormat::NV12, size, &nv12).unwrap()),
+            [[10; 3], [20; 3], [30; 3]]
+        );
+    }
+
+    #[test]
+    fn a_frame_that_is_too_short_or_compressed_is_refused() {
+        let size = Resolution::new(2, 2);
+        for (format, expected) in [
+            (FrameFormat::YUYV, 8),
+            (FrameFormat::NV12, 6),
+            (FrameFormat::RAWRGB, 12),
+            (FrameFormat::RAWBGR, 12),
+            (FrameFormat::GRAY, 4),
+        ] {
+            assert!(rgb_from_raw_frame(format, size, &vec![0; expected]).is_ok());
+            assert_eq!(
+                rgb_from_raw_frame(format, size, &vec![0; expected - 1]),
+                Err(FrameError::TooShort {
+                    format,
+                    width: 2,
+                    height: 2,
+                    expected,
+                    actual: expected - 1,
+                })
+            );
+        }
+        assert_eq!(
+            rgb_from_raw_frame(FrameFormat::MJPEG, size, &[0; 64]),
+            Err(FrameError::Compressed(FrameFormat::MJPEG))
+        );
+        // A frame without pixels has no bytes to read.
+        assert!(rgb_from_raw_frame(FrameFormat::NV12, Resolution::new(0, 0), &[]).is_ok());
+    }
+
+    #[test]
+    fn linux_device_nodes_of_one_camera_give_one_candidate() {
+        use nokhwa::utils::CameraIndex;
+
+        let node = |name: &str, number: u32| {
+            CameraInfo::new(
+                name,
+                &format!("Video4Linux Device @ /dev/video{number}"),
+                "",
+                CameraIndex::Index(number),
+            )
+        };
+        // Linux lists the nodes in no fixed order. Nodes 1 and 3 carry metadata.
+        let cameras = [
+            node("USB Camera", 3),
+            node("Integrated Camera", 1),
+            node("USB Camera", 2),
+            node("Integrated Camera", 0),
+        ];
+        let numbers = |candidates: Vec<&CameraInfo>| -> Vec<u32> {
+            candidates
+                .iter()
+                .map(|camera| camera.index().as_index().unwrap())
+                .collect()
+        };
+        assert_eq!(numbers(capture_candidates(&cameras, true)), [0, 2]);
+        // Other systems list each camera once, so every entry stays, in the given order.
+        assert_eq!(numbers(capture_candidates(&cameras, false)), [3, 1, 2, 0]);
+        assert!(capture_candidates(&[], true).is_empty());
+    }
+
+    #[test]
+    fn the_camera_line_warns_about_a_camera_with_few_pixels() {
+        let format = |width, height| {
+            CameraFormat::new(Resolution::new(width, height), FrameFormat::MJPEG, 30)
+        };
+        assert_eq!(
+            describe_camera_format(format(1920, 1080)),
+            "Camera: 1920x1080 MJPEG, 30 frames per second"
+        );
+        let small = describe_camera_format(format(1280, 720));
+        assert!(small.starts_with("Camera: 1280x720 MJPEG, 30 frames per second. "));
+        assert!(small.contains("hold the signer closer"));
+    }
+
+    #[test]
+    fn a_scan_saves_one_frame_of_five_and_forty_at_most() {
+        let saved = SavedFrames {
+            directory: PathBuf::from("frames"),
+            read: 0,
+        };
+        assert_eq!(
+            saved.file_for(0),
+            Some(PathBuf::from("frames/frame-0000.png"))
+        );
+        assert_eq!(saved.file_for(1), None);
+        assert_eq!(
+            saved.file_for(5),
+            Some(PathBuf::from("frames/frame-0005.png"))
+        );
+        assert_eq!(
+            saved.file_for(195),
+            Some(PathBuf::from("frames/frame-0195.png"))
+        );
+        assert_eq!(saved.file_for(200), None);
+    }
+
+    #[test]
+    fn a_scan_writes_the_frames_that_it_saves() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut saved = SavedFrames {
+            directory: directory.path().to_owned(),
+            read: 0,
+        };
+        let frame = image::ImageBuffer::from_pixel(4, 2, image::Rgb([1u8, 2, 3]));
+        for _ in 0..6 {
+            saved.save(&frame).unwrap();
+        }
+        let mut files: Vec<String> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        files.sort();
+        assert_eq!(files, ["frame-0000.png", "frame-0005.png"]);
+        let read = image::open(directory.path().join("frame-0005.png")).unwrap();
+        assert_eq!(read.to_rgb8(), frame);
     }
 
     #[test]

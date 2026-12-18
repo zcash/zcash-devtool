@@ -300,6 +300,24 @@ zcash-devtool wallet -w "$wallet" bonsai multisig accept --hardware treasury.pol
   --policy-id "$policy_id" --threshold 2-of-3 --confirmed Bob --confirmed Carol
 ```
 
+##### When the camera reads no code
+
+`pczt from-qr` and `keystone read-accounts` show the picture of the camera in the terminal, with a guide frame. The frame is green while the command sees a code. If it stays yellow:
+
+- Keep bright light out of the picture. A window or a lamp behind the hardware signer puts a haze over the picture, and the code loses its contrast.
+- Do not hold the hardware signer too close. Most laptop cameras have a fixed focus and blur an object that is nearer than about 30 cm. Make the code full screen on the device.
+- Close every other program that uses the camera, for example a video call.
+- Read the line "Camera:" below the picture. It gives the size of the camera pictures. A code of a hardware signer is hard to read on a camera with fewer than 1920 pixels in width.
+- The preview needs a terminal window of 100 columns and about 32 lines. In a smaller window the pictures scroll.
+- On Linux, the build needs `libclang`, for example the package `libclang-dev`, and the user needs access to the `/dev/video*` devices, for example as a member of the group `video`. The commands use the device node with the lowest number of each camera name. Give `--camera <NAME>` to select another camera.
+
+To see what the camera gives to the decoder, set the environment variable `ZCASH_DEVTOOL_SCAN_FRAMES` to an existing directory. The scan then saves one camera picture of five there as PNG files, 40 at most. The pictures show everything that is in front of the camera.
+
+```sh
+mkdir frames
+ZCASH_DEVTOOL_SCAN_FRAMES=frames zcash-devtool pczt from-qr --output alice.key-answer.pczt
+```
+
 With `--device-emulator`, the regtest test runs this flow for Alice: her wallet holds no seed, and the `pq_device` example of the Keystone firmware gives her keys and signs for her. The test then makes her wallet again without its database, and gets the threshold wallet back with `hardware-key-request --policy`.
 
 ### Video tutorial of Zcash Devtool
