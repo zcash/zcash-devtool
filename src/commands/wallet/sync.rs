@@ -28,6 +28,7 @@ use zcash_protocol::consensus::{BlockHeight, Parameters};
 
 use crate::{
     ShutdownListener,
+    commands::wallet::bonsai::multisig::ensure_policy_accounts,
     config::get_wallet_network,
     data::{get_block_path, get_blocks_dir, get_db_paths},
     error,
@@ -91,6 +92,10 @@ impl Command {
         let mut db_cache = FsBlockDb::for_path(fsblockdb_root).map_err(error::Error::from)?;
         let mut db_data = WalletDb::for_path(db_data, params, SystemClock, UnwrapErr(SysRng))?;
         let mut client = self.connection.connect(params, wallet_dir.as_ref()).await?;
+
+        // A threshold wallet whose policy this wallet accepted gets its wallet account
+        // before the scan, so that this run finds its coins.
+        ensure_policy_accounts(&mut db_data, params, &client, wallet_dir.as_ref()).await?;
 
         #[cfg(feature = "tui")]
         let wallet_birthday = db_data

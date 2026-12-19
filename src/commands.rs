@@ -65,6 +65,15 @@ pub(crate) struct Keystone {
     pub(crate) command: keystone::Command,
 }
 
+/// Returns the account with the UUID `account_uuid`, or the default account of the wallet
+/// if `account_uuid` is `None`.
+///
+/// The default account is the only account of the wallet. If the wallet has more than one
+/// account, it is the only account that is not the account of a threshold wallet. The
+/// commands of the wallet add such an account for each policy that the wallet accepted
+/// (see `wallet bonsai multisig accept`). That account holds no key of this wallet, so it
+/// does not replace the account of the wallet as the default. A wallet with two other
+/// accounts has no default account.
 pub(crate) fn select_account<DbT: WalletRead<AccountId = AccountUuid>>(
     db_data: &DbT,
     account_uuid: Option<Uuid>,
@@ -79,9 +88,20 @@ where
             match &account_ids[..] {
                 [] => Err(anyhow!("Wallet contains no accounts.")),
                 [account_id] => Ok(*account_id),
-                _ => Err(anyhow!(
-                    "More than one account is available; please specify the account UUID."
-                )),
+                _ => {
+                    let mut own_accounts = Vec::new();
+                    for account_id in account_ids {
+                        if db_data.get_account_pq_policy(account_id)?.is_none() {
+                            own_accounts.push(account_id);
+                        }
+                    }
+                    match &own_accounts[..] {
+                        [account_id] => Ok(*account_id),
+                        _ => Err(anyhow!(
+                            "More than one account is available; please specify the account UUID."
+                        )),
+                    }
+                }
             }
         }
     }?;

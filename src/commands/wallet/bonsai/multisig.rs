@@ -2,7 +2,9 @@
 //! a k-of-n wallet of Bonsai keys and give out its addresses.
 //!
 //! This module sets up the wallet and shows its addresses. The [`spend`] module pays to
-//! the wallet and spends from it.
+//! the wallet and spends from it. The [`account`] module gives each accepted policy an
+//! account in the wallet database, so that `wallet sync` and `wallet balance` show the
+//! coins of the threshold wallet.
 //!
 //! Terms:
 //! - A *threshold wallet* is the k-of-n wallet that the cosigners share. The commands and
@@ -50,6 +52,7 @@
 //! a confirmation that is signed by a key of the policy proves nothing against the party
 //! that made the policy.
 
+mod account;
 mod hardware;
 mod keys;
 mod messages;
@@ -81,6 +84,8 @@ use self::store::{Recorded, SqliteThresholdStore, StoreError, ThresholdStore};
 use super::{SeedAccount, WalletSeed, load_seed_account, load_wallet_seed};
 use crate::data::get_db_paths;
 
+pub(crate) use self::account::ensure_policy_accounts;
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
     /// Issue a new multisig account for a threshold wallet, and write its key batch for
@@ -102,6 +107,8 @@ pub(crate) enum Command {
     Check(Check),
     /// Record a policy in this wallet, after you confirmed the batch digest of every other
     /// cosigner and the cosigners compared the policy ID. Run `check` first to get them.
+    /// The command contacts no server. The next `wallet sync` makes the wallet account of
+    /// the threshold wallet and finds its coins, and `wallet balance` then shows them.
     Accept(Accept),
     /// Record the address index and print the address of an accepted policy. Run `accept`
     /// first.
@@ -1045,6 +1052,9 @@ impl Accept {
         }
         eprintln!(
             "This wallet accepted the policy, with the batch digests that you confirmed. Keep a backup of the policy with your seed backup: the seed alone does not recover any address."
+        );
+        eprintln!(
+            "The next `wallet sync` makes the wallet account of this threshold wallet. `wallet balance` then shows its coins."
         );
         Ok(())
     }
