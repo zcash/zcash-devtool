@@ -124,3 +124,25 @@ tui = [
     "dep:tokio-util",
     "dep:tui-logger",
 ]
+
+# Replace with crates.io releases when the policy account API is released.
+#
+# `WalletWrite::import_account_pq_policy`, `WalletWrite::extend_account_pq_policy` and
+# `WalletRead::get_account_pq_policy` are on the `pq-policy-accounts` branch of librustzcash.
+# Every librustzcash workspace crate of this tool comes from that one revision, so that their
+# types agree.
+[patch.crates-io]
+equihash = { git = "https://github.com/zcash/librustzcash", rev = "50e1f613695b1b536ad81a09937ffef711027c95" }
+f4jumble = { git = "https://github.com/zcash/librustzcash", rev = "50e1f613695b1b536ad81a09937ffef711027c95" }
+pczt = { git = "https://github.com/zcash/librustzcash", rev = "50e1f613695b1b536ad81a09937ffef711027c95" }
+transparent = { package = "zcash_transparent", git = "https://github.com/zcash/librustzcash", rev = "50e1f613695b1b536ad81a09937ffef711027c95" }
+zcash_address = { git = "https://github.com/zcash/librustzcash", rev = "50e1f613695b1b536ad81a09937ffef711027c95" }
+zcash_client_backend = { git = "https://github.com/zcash/librustzcash", rev = "50e1f613695b1b536ad81a09937ffef711027c95" }
+zcash_client_sqlite = { git = "https://github.com/zcash/librustzcash", rev = "50e1f613695b1b536ad81a09937ffef711027c95" }
+zcash_encoding = { git = "https://github.com/zcash/librustzcash", rev = "50e1f613695b1b536ad81a09937ffef711027c95" }
+zcash_keys = { git = "https://github.com/zcash/librustzcash", rev = "50e1f613695b1b536ad81a09937ffef711027c95" }
+zcash_pool_migration = { git = "https://github.com/zcash/librustzcash", rev = "50e1f613695b1b536ad81a09937ffef711027c95" }
+zcash_primitives = { git = "https://github.com/zcash/librustzcash", rev = "50e1f613695b1b536ad81a09937ffef711027c95" }
+zcash_proofs = { git = "https://github.com/zcash/librustzcash", rev = "50e1f613695b1b536ad81a09937ffef711027c95" }
+zcash_protocol = { git = "https://github.com/zcash/librustzcash", rev = "50e1f613695b1b536ad81a09937ffef711027c95" }
+zip321 = { git = "https://github.com/zcash/librustzcash", rev = "50e1f613695b1b536ad81a09937ffef711027c95" }
