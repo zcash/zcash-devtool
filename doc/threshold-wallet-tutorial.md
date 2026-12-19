@@ -268,7 +268,8 @@ gives the policy ID, the agreed threshold as `--threshold 2-of-3`, and one `--co
 with the name of each other member whose batch digest they compared. `accept` refuses a
 policy with another ID, another threshold or another number of members, and it refuses
 while the name of another member is missing. It makes the key check again, and records the
-policy in the wallet. Each command ends with "This wallet accepted the policy".
+policy in the wallet. Each command prints "This wallet accepted the policy", and then says
+that the next `wallet sync` makes the wallet account of the threshold wallet.
 
 ```sh
 "$Z" wallet -w "$C/alice" bonsai multisig accept -i "$C/alice/identity.txt" \
@@ -357,6 +358,17 @@ N confirms" with that ID. The threshold wallet now holds one coin of 1 ZEC. One
 confirmation is sufficient for the next step, because the next step asks the server, and
 the server reports a coin as soon as a block holds it.
 
+Each member can see the coin in their own wallet. The first `sync` after `accept` prints a
+line that starts with "Registered the threshold wallet Treasury": the wallet now has an
+account that watches the addresses of the policy. `balance` then prints the line "Threshold
+wallet Treasury", with the value 1.00000000 and "(needs 2 of 3 signatures)". The
+"Spendable" lines do not hold this coin, because one member cannot spend it.
+
+```sh
+"$Z" wallet -w "$C/carol" sync -s "$S"
+"$Z" wallet -w "$C/carol" balance
+```
+
 Phase 4: a payment from the wallet
 ----------------------------------
 
@@ -429,6 +441,15 @@ holds the 0.9998 ZEC that the threshold wallet paid to Bob's transparent address
 
 ```sh
 "$Z" wallet -w "$C/bob" sync -s "$S"
+"$Z" wallet -w "$C/bob" balance
+```
+
+`sync` asks the server for unspent coins only, so the line "Threshold wallet Treasury" can
+still show the coin that the threshold wallet spent. `enhance` fetches the transactions of
+each address, and the line then shows the value 0:
+
+```sh
+"$Z" wallet -w "$C/bob" enhance -s "$S"
 "$Z" wallet -w "$C/bob" balance
 ```
 
