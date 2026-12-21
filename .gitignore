@@ -1,4 +1,5 @@
 /target
+/result
 /zec_sqlite_wallet*
 
 # Guard against accidental commits of the `local` and `tmp` paths

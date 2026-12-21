@@ -72,3 +72,17 @@ jobs:
       - uses: actions/checkout@v7
       - name: Check formatting
         run: cargo fmt --all -- --check
+
+  nix:
+    name: Nix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@v23
+      - name: Enable Nix cache
+        uses: DeterminateSystems/magic-nix-cache-action@v15
+      - name: Run flake checks
+        run: nix flake check --print-build-logs
+      - name: Build package
+        run: nix build --no-link
