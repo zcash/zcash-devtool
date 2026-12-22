@@ -66,7 +66,9 @@ use super::{
     with_store,
 };
 use crate::{
-    commands::wallet::bonsai::{BroadcastArgs, bonsai_builder, export_transaction},
+    commands::wallet::bonsai::{
+        BroadcastArgs, bonsai_builder, check_dust_outputs, export_transaction,
+    },
     config::WalletConfig,
     data::Network,
     remote::ConnectionArgs,
@@ -553,7 +555,8 @@ impl Proposal {
 ///   and its amounts. [`SpendError::ValueOverflow`] if the sum of the coins is too large.
 ///   [`SpendError::CoinTooSmall`] if the coins cannot pay the fee and a positive payment
 ///   for [`PaymentAmount::AllCoins`]. [`SpendError::InsufficientFunds`] if the coins
-///   cannot pay the value and the fee for [`PaymentAmount::Exactly`].
+///   cannot pay the value and the fee for [`PaymentAmount::Exactly`]. An error if the
+///   payment or the change is below the dust minimum that Zebra relays.
 ///   [`SpendError::Pczt`] if librustzcash refuses a step.
 /// - Side effects: none.
 fn build_proposal(
@@ -623,7 +626,9 @@ fn build_proposal(
             (payment, Some(change).filter(|c| *c > Zatoshis::ZERO), fee)
         }
     };
-    let PcztResult { pczt_parts, .. } = prepare(payment, change)?
+    let builder = prepare(payment, change)?;
+    check_dust_outputs(&builder)?;
+    let PcztResult { pczt_parts, .. } = builder
         .build_for_pczt(UnwrapErr(SysRng), &rule)
         .map_err(pczt_error("building the PCZT"))?;
     let created = Creator::build_from_parts(pczt_parts).map_err(pczt_error("creating the PCZT"))?;
@@ -1471,6 +1476,37 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_proposal_with_a_dust_payment_or_dust_change_is_refused() {
+        let policy = vector_policy();
+        let target = Network::Test
+            .activation_height(NetworkUpgrade::Nu8)
+            .unwrap();
+        let total = 100_000_000;
+        let coin = (OutPoint::new([5; 32], 1), Zatoshis::const_from_u64(total));
+        let propose = |payment| {
+            build_proposal(
+                Network::Test,
+                target,
+                &policy,
+                PqKeyIndex::ZERO,
+                std::slice::from_ref(&coin),
+                &RECIPIENT,
+                PaymentAmount::Exactly(Zatoshis::const_from_u64(payment)),
+            )
+        };
+        // A payment of 53 zatoshis to a P2PKH address is below its minimum of 54.
+        let error = propose(53).err().expect("an error").to_string();
+        assert!(error.contains("is dust"), "{error}");
+        // A change of 1 zatoshi is below the minimum of a post-quantum output.
+        let fee = propose(30_000_000).unwrap().fee.into_u64();
+        let error = propose(total - fee - 1)
+            .err()
+            .expect("an error")
+            .to_string();
+        assert!(error.contains("is dust"), "{error}");
     }
 
     #[test]
