@@ -1,8 +1,18 @@
 //! `wallet send-manual`: builds a transaction from the inputs and outputs that the operator
 //! names, bypassing the wallet backend's input selection, change strategy and proposal checks.
 
-use clap::Args;
+use std::path::PathBuf;
 
+use clap::Args;
+use rand::{rand_core::UnwrapErr, rngs::SysRng};
+use uuid::Uuid;
+use zcash_client_sqlite::{WalletDb, util::SystemClock};
+use zcash_proofs::prover::LocalTxProver;
+use zcash_protocol::consensus::NetworkType;
+
+use crate::{config::WalletConfig, data::get_db_paths, remote::ConnectionArgs};
+
+pub(crate) mod deliver;
 pub(crate) mod error;
 pub(crate) mod keys;
 pub(crate) mod recipient;
@@ -31,10 +41,169 @@ use self::{
 
 // Options accepted for the `wallet send-manual` command
 #[derive(Debug, Args)]
-pub(crate) struct Command {}
+pub(crate) struct Command {
+    /// The age identity file that decrypts the wallet's mnemonic. Not needed with --dry-run.
+    #[arg(short, long, required_unless_present = "dry_run")]
+    identity: Option<String>,
+
+    /// A note or coin to spend, as <pool>:<txid>:<index>. The pool is sapling, orchard,
+    /// ironwood or transparent. Repeat the flag for each input. `wallet list-unspent` prints
+    /// each unspent note and coin in this form.
+    #[arg(long = "input", required = true)]
+    inputs: Vec<InputRef>,
+
+    /// An output to create, as [<pool>@]<address>:<zatoshis>[:<memo>]. The pool prefix
+    /// selects one receiver of a Unified Address. The memo is the rest of the argument.
+    /// Repeat the flag for each output.
+    #[arg(long = "output")]
+    outputs: Vec<OutputSpec>,
+
+    /// The pool of the change output: sapling, orchard, ironwood, transparent or pq.
+    #[arg(long)]
+    change_pool: Option<OutputPool>,
+
+    /// The account that receives the change. Required when the inputs belong to more than one
+    /// account and --change-address is absent.
+    #[arg(long)]
+    change_account: Option<Uuid>,
+
+    /// An address that receives the change, in place of a receiver of the change account.
+    #[arg(long)]
+    change_address: Option<String>,
+
+    /// The fee in zatoshis. Without this flag, the command pays the ZIP 317 fee.
+    #[arg(long, value_parser = spelling::parse_zatoshis)]
+    fee: Option<Zatoshis>,
+
+    /// The anchor height of every shielded pool that has spends.
+    #[arg(long)]
+    anchor_height: Option<u32>,
+
+    /// The height of the block that the transaction targets. The default is the wallet's chain
+    /// tip plus one.
+    #[arg(long)]
+    target_height: Option<u32>,
+
+    /// The expiry height of the transaction, in place of the builder's default.
+    #[arg(long)]
+    expiry_height: Option<u32>,
+
+    /// The transaction version that the builder is asked to use: 4, 5, 6 or 7. Without this
+    /// flag, the version is 7 when the transaction has a PQ input, a PQ output or a ZIP 233
+    /// amount, and otherwise the builder's default for the target height.
+    #[arg(long, value_parser = crate::commands::wallet::send::parse_tx_version)]
+    tx_version: Option<TxVersion>,
+
+    /// The ZIP 233 amount of the transaction, in zatoshis.
+    #[arg(long, value_parser = spelling::parse_zatoshis)]
+    zip233_amount: Option<Zatoshis>,
+
+    /// Print the resolved transaction and stop before signing.
+    #[arg(long, conflicts_with = "out")]
+    dry_run: bool,
+
+    /// Write the signed transaction to this new file, and do not broadcast it.
+    #[arg(long)]
+    out: Option<PathBuf>,
+
+    /// Permit the command on a Mainnet wallet.
+    #[arg(long)]
+    mainnet: bool,
+
+    #[command(flatten)]
+    connection: ConnectionArgs,
+}
 
 impl Command {
-    pub(crate) async fn run(self, _wallet_dir: Option<String>) -> anyhow::Result<()> {
+    /// Returns the request that the command-line flags describe.
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs: the parsed flags.
+    ///
+    /// Outputs: the request.
+    ///
+    /// Side effects: None.
+    fn request(&self) -> Request {
+        Request {
+            inputs: self.inputs.clone(),
+            outputs: self.outputs.clone(),
+            change_pool: self.change_pool,
+            change_account: self.change_account.map(AccountUuid::from_uuid),
+            change_address: self.change_address.clone(),
+            fee: self.fee,
+            anchor_height: self.anchor_height.map(BlockHeight::from_u32),
+            target_height: self.target_height.map(BlockHeight::from_u32),
+            expiry_height: self.expiry_height.map(BlockHeight::from_u32),
+            tx_version: self.tx_version,
+            zip233: self.zip233_amount.unwrap_or(Zatoshis::ZERO),
+        }
+    }
+
+    /// Builds the transaction, then prints it, writes it to a file, or broadcasts and records
+    /// it.
+    ///
+    /// Preconditions: the wallet at `wallet_dir` exists and has been synced.
+    ///
+    /// Inputs: `wallet_dir` is the wallet directory; the flags describe the transaction.
+    ///
+    /// Outputs: None. Errors: [`SendManualError::MainnetRefused`] for a Mainnet wallet without
+    /// `--mainnet`; [`SendManualError::WalletWithoutSeed`]; the errors of [`prepare`],
+    /// [`Prepared::sign`] and the delivery.
+    ///
+    /// Side effects: reads the wallet; prints a warning to standard error when the change
+    /// output is at or below the ZIP 317 marginal fee; with `--dry-run`, prints the plan and
+    /// stops. Otherwise prints the txid, and either creates the `--out` file, or sends the
+    /// transaction to the light wallet server and records it in the wallet.
+    pub(crate) async fn run(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
+        let mut config = WalletConfig::read(wallet_dir.as_ref())?;
+        let params = config.network();
+        if params.network_type() == NetworkType::Main && !self.mainnet {
+            return Err(SendManualError::MainnetRefused.into());
+        }
+        let request = self.request();
+        let (_, db_path) = get_db_paths(wallet_dir.as_ref());
+        let mut db = WalletDb::for_path(db_path, params, SystemClock, UnwrapErr(SysRng))?;
+        let prepared = prepare(&mut db, &params, &request)?;
+        if let Some(dust) = prepared.uneconomic_change() {
+            eprintln!(
+                "warning: the change output of {} zatoshis is at or below the ZIP 317 marginal \
+                 fee of {} zatoshis; the wallet backend classifies such an output as uneconomic",
+                dust.change.into_u64(),
+                dust.marginal_fee.into_u64(),
+            );
+        }
+        if self.dry_run {
+            deliver::print_plan(&prepared);
+            return Ok(());
+        }
+
+        let identity = self
+            .identity
+            .as_ref()
+            .ok_or(SendManualError::IdentityRequired)?;
+        let identities = age::IdentityFile::from_file(identity.clone())?.into_identities()?;
+        let seed = config
+            .decrypt_seed(identities.iter().map(|i| i.as_ref() as _))?
+            .ok_or(SendManualError::WalletWithoutSeed)?;
+        let prover = LocalTxProver::bundled();
+        let tx = prepared.sign(&db, &seed, &prover, &prover)?;
+
+        match &self.out {
+            Some(path) => deliver::write_transaction(&tx, path)?,
+            None => {
+                // The operator keeps the txid when the connection fails after the server has
+                // relayed the transaction.
+                eprintln!(
+                    "Sending transaction {} to the light wallet server",
+                    tx.txid()
+                );
+                let mut client = self.connection.connect(params, wallet_dir.as_ref()).await?;
+                deliver::broadcast(&mut client, &tx).await?;
+                deliver::record(&params, &mut db, &tx)?;
+            }
+        }
+        println!("{}", tx.txid());
         Ok(())
     }
 }

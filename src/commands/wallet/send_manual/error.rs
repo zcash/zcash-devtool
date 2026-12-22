@@ -118,6 +118,8 @@ pub(crate) enum SendManualError {
     MainnetRefused,
     #[error("the wallet has no chain tip; run `wallet sync` first")]
     ScanRequired,
+    #[error("--identity is required to sign the transaction")]
+    IdentityRequired,
     #[error("the wallet has no mnemonic to sign with")]
     WalletWithoutSeed,
     #[error("wallet database error")]
@@ -132,6 +134,8 @@ pub(crate) enum SendManualError {
     Fee(builder::FeeError<zip317::FeeError>),
     #[error("the transaction builder could not build or sign: {0:?}")]
     Sign(builder::Error<Infallible, PqSignerError>),
+    #[error("cannot send the transaction to the light wallet server")]
+    BroadcastFailed(#[source] Box<tonic::Status>),
     #[error("the light wallet server refused the transaction ({code}): {message}")]
     BroadcastRejected { code: i32, message: String },
     #[error(
