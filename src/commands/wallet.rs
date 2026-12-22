@@ -24,6 +24,7 @@ pub(crate) mod propose;
 pub(crate) mod reset;
 pub(crate) mod restore_mnemonic;
 pub(crate) mod send;
+pub(crate) mod send_manual;
 pub(crate) mod shield;
 pub(crate) mod sync;
 pub(crate) mod tree;
@@ -108,6 +109,10 @@ pub(crate) enum Command {
 
     /// Send funds to the given address
     Send(send::Command),
+
+    /// Build, sign and send a transaction from explicitly named inputs and outputs, bypassing
+    /// the wallet's input selection and change rules
+    SendManual(send_manual::Command),
 
     /// Self-send a small payment with a high target note count, splitting
     /// change into many notes. Run repeatedly (mining/syncing between
