@@ -161,6 +161,8 @@ python3 tests/bonsai_regtest.py --devtool target/debug/zcash-devtool \
   --zebrad /path/to/zebrad --lightwalletd /path/to/lightwalletd
 ```
 
+`tests/send_manual_regtest.py` takes the same toolchain and the same arguments, and covers `wallet send-manual`: it shields two coinbase coins to Ironwood, then spends the one-confirmation Ironwood note to a P2PKH receiver and a post-quantum receiver.
+
 ### Post-quantum threshold wallets on NU8 Testnet and regtest
 
 `wallet bonsai multisig` sets up a k-of-n threshold wallet of Bonsai keys, as the draft Revision 1 of ZIP 48 specifies it, and shows its `tu` addresses.
