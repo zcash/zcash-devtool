@@ -2,7 +2,8 @@
 //!
 //! - `propose` makes a PCZT that spends the coins of one address of the threshold wallet.
 //!   It needs no key. It asks a lightwallet server for the unspent coins of the address,
-//!   and gives each input a key origin for the key of each cosigner.
+//!   and gives each input a key origin for the key of each cosigner. With `--value`, it
+//!   pays that value and returns the change to the same address of the threshold wallet.
 //! - `sign` adds the signature of this cosigner to a copy of the PCZT. It finds its key of
 //!   each input by the key origin that names this wallet's seed. It shows the payments
 //!   and the fee, and it signs and writes the signed copy only after the user confirms.
@@ -10,8 +11,8 @@
 //!   have signed. It writes the transaction to a file. With `--broadcast` it also submits
 //!   it to a lightwallet server; without it, `bonsai broadcast` submits the file.
 //!
-//! No command pays to the threshold wallet: `wallet send` pays to its address, like to any
-//! address. This module cannot spend with `wallet send`, because the wallet crates of
+//! No command of this module pays to the threshold wallet, other than the change of
+//! `propose`: `wallet send` pays to its address, like to any address. This module cannot spend with `wallet send`, because the wallet crates of
 //! librustzcash do not yet track the coins of a threshold wallet (zcash/librustzcash#3662).
 //! librustzcash builds, signs, combines and finalizes the PCZT; this module selects the
 //! coins and the keys.
@@ -97,6 +98,21 @@ pub(crate) enum SpendError {
     /// The coins cannot pay the fee and leave a positive payment.
     #[error("the coins cannot pay the fee and leave a positive payment")]
     CoinTooSmall,
+    /// The value to pay is zero, or more than the maximum amount of money.
+    #[error("the value to pay must be a positive number of zatoshis, at most 21 million ZEC")]
+    InvalidPaymentValue,
+    /// The coins of the address cannot pay the requested value and the fee.
+    #[error(
+        "the coins hold {available} zatoshis, which cannot pay {payment} zatoshis and a fee of {fee} zatoshis"
+    )]
+    InsufficientFunds {
+        /// The value of all unspent coins of the address, in zatoshis.
+        available: u64,
+        /// The value that the user asked to pay, in zatoshis.
+        payment: u64,
+        /// The fee of the transaction with a change output, in zatoshis.
+        fee: u64,
+    },
     /// The file is not a PCZT.
     #[error("the file is not a PCZT: {0}")]
     MalformedPczt(String),
@@ -446,15 +462,44 @@ pub(crate) struct Propose {
     /// The index of the address that holds the coins.
     #[arg(long, default_value_t = 0)]
     index: u32,
-    /// The legacy transparent address that receives the coins, minus the fee.
+    /// The legacy transparent address that receives the payment.
     #[arg(long)]
     address: String,
+    /// The value in zatoshis to pay to the address. The change goes back to the address
+    /// of the threshold wallet at `--index`. Without this option, the address receives
+    /// the value of all coins, minus the fee.
+    #[arg(long, value_parser = parse_payment_value)]
+    value: Option<Zatoshis>,
     /// The new PCZT file to write, for the cosigners to sign.
     #[arg(long)]
     out: PathBuf,
     /// The server that reports the unspent coins of the address and the chain height.
     #[command(flatten)]
     connection: ConnectionArgs,
+}
+
+/// Reads the `--value` option of `propose`.
+///
+/// - Inputs: `text` is a decimal number of zatoshis.
+/// - Outputs: the value. [`SpendError::InvalidPaymentValue`] if `text` is not a number,
+///   if the number is zero, or if it is more than the maximum amount of money.
+/// - Side effects: none.
+fn parse_payment_value(text: &str) -> Result<Zatoshis, SpendError> {
+    text.parse::<u64>()
+        .ok()
+        .and_then(|value| Zatoshis::from_u64(value).ok())
+        .filter(|value| *value > Zatoshis::ZERO)
+        .ok_or(SpendError::InvalidPaymentValue)
+}
+
+/// The value that `propose` pays to the recipient.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaymentAmount {
+    /// The value of all coins, minus the fee. The transaction has no change.
+    AllCoins,
+    /// This value. The rest of the coins, minus the fee, returns to the spent address as
+    /// change.
+    Exactly(Zatoshis),
 }
 
 /// One unspent coin of an address of a threshold wallet, as a lightwallet server reports
@@ -485,15 +530,31 @@ struct Proposal {
     fee: Zatoshis,
 }
 
-/// Builds the PCZT that spends `coins` to `destination`, minus the fee of ZIP 317.
+impl Proposal {
+    /// The value that the PCZT returns to the spent address as change. Zero means that
+    /// the PCZT has no change output.
+    fn change(&self) -> Zatoshis {
+        (self.total - self.payment)
+            .and_then(|rest| rest - self.fee)
+            .unwrap_or(Zatoshis::ZERO)
+    }
+}
+
+/// Builds the PCZT that spends `coins` to `destination`, with the fee of ZIP 317.
 ///
+/// - Preconditions: none.
 /// - Inputs: `coins` holds the outpoint and the value of each coin to spend. Each coin
 ///   is a coin of the address at `index` of `policy`. `target` is the height of the block
-///   that the transaction is for, on `network`.
+///   that the transaction is for, on `network`. `amount` is the value to pay to
+///   `destination`. With [`PaymentAmount::Exactly`], the PCZT returns the rest of the
+///   coins, minus the fee, to the address at `index` of `policy`. It has no change output
+///   if the rest is zero.
 /// - Outputs: the PCZT, with a key origin for the key of each cosigner on every input,
-///   and its amounts. [`SpendError::ValueOverflow`] if the sum of the coins is too large,
-///   [`SpendError::CoinTooSmall`] if the coins cannot pay the fee and a positive payment,
-///   and [`SpendError::Pczt`] if librustzcash refuses a step.
+///   and its amounts. [`SpendError::ValueOverflow`] if the sum of the coins is too large.
+///   [`SpendError::CoinTooSmall`] if the coins cannot pay the fee and a positive payment
+///   for [`PaymentAmount::AllCoins`]. [`SpendError::InsufficientFunds`] if the coins
+///   cannot pay the value and the fee for [`PaymentAmount::Exactly`].
+///   [`SpendError::Pczt`] if librustzcash refuses a step.
 /// - Side effects: none.
 fn build_proposal(
     network: Network,
@@ -502,6 +563,7 @@ fn build_proposal(
     index: PqKeyIndex,
     coins: &[(OutPoint, Zatoshis)],
     destination: &TransparentAddress,
+    amount: PaymentAmount,
 ) -> anyhow::Result<Proposal> {
     let body =
         address_body(policy, index).ok_or(MultisigError::NoAddressAtIndex(index.to_u32()))?;
@@ -519,21 +581,49 @@ fn build_proposal(
     }
 
     let rule = zip317::FeeRule::standard();
-    let prepare = |value| -> anyhow::Result<_> {
+    let prepare = |payment, change: Option<Zatoshis>| -> anyhow::Result<_> {
         let mut builder = bonsai_builder(network, target, None, false)?;
         for input in &inputs {
             builder.add_transparent_pq_input(input.clone());
         }
-        builder.add_transparent_output(destination, value)?;
+        builder.add_transparent_output(destination, payment)?;
+        if let Some(change) = change {
+            builder.add_transparent_pq_output(pq::Output::new(
+                change,
+                pq::Scheme::BONSAI,
+                commitment,
+            ));
+        }
         Ok(builder)
     };
-    let fee = prepare(Zatoshis::ZERO)?
-        .get_fee(&rule)
-        .map_err(pczt_error("calculating the fee"))?;
-    let payment = (total - fee)
-        .filter(|amount| *amount > Zatoshis::ZERO)
-        .ok_or(SpendError::CoinTooSmall)?;
-    let PcztResult { pczt_parts, .. } = prepare(payment)?
+    let fee_of = |change| -> anyhow::Result<Zatoshis> {
+        Ok(prepare(Zatoshis::ZERO, change)?
+            .get_fee(&rule)
+            .map_err(pczt_error("calculating the fee"))?)
+    };
+    let (payment, change, fee) = match amount {
+        PaymentAmount::AllCoins => {
+            let fee = fee_of(None)?;
+            let payment = (total - fee)
+                .filter(|payment| *payment > Zatoshis::ZERO)
+                .ok_or(SpendError::CoinTooSmall)?;
+            (payment, None, fee)
+        }
+        PaymentAmount::Exactly(payment) => {
+            // The fee with a change output is at least the fee without one. If the
+            // change is zero, the PCZT omits the change output and pays this fee.
+            let fee = fee_of(Some(Zatoshis::ZERO))?;
+            let change = (total - payment).and_then(|rest| rest - fee).ok_or(
+                SpendError::InsufficientFunds {
+                    available: total.into_u64(),
+                    payment: payment.into_u64(),
+                    fee: fee.into_u64(),
+                },
+            )?;
+            (payment, Some(change).filter(|c| *c > Zatoshis::ZERO), fee)
+        }
+    };
+    let PcztResult { pczt_parts, .. } = prepare(payment, change)?
         .build_for_pczt(UnwrapErr(SysRng), &rule)
         .map_err(pczt_error("building the PCZT"))?;
     let created = Creator::build_from_parts(pczt_parts).map_err(pczt_error("creating the PCZT"))?;
@@ -571,10 +661,12 @@ fn build_proposal(
 
 impl Propose {
     /// Makes the PCZT that spends every unspent coin of one address of the threshold
-    /// wallet to a legacy address.
+    /// wallet, and pays to a legacy address.
     ///
-    /// - Inputs: the accepted policy, the address index, and the server that reports the
-    ///   coins of the address and the chain height. The command needs no key.
+    /// - Inputs: the accepted policy, the address index, the value to pay, and the server
+    ///   that reports the coins of the address and the chain height. The command needs no
+    ///   key. Without a value, the PCZT pays all coins minus the fee. With a value, the
+    ///   PCZT returns the rest, minus the fee, to the same address as change.
     /// - Outputs: the PCZT file, with a key origin for the key of each cosigner on every
     ///   input.
     /// - Trust in the server: the server gives the outpoint and the value of each coin.
@@ -623,25 +715,42 @@ impl Propose {
             .iter()
             .map(server_coin)
             .collect::<Result<Vec<_>, _>>()?;
-        let Proposal {
-            pczt,
-            total,
-            payment,
-            fee,
-        } = build_proposal(network, target, &policy, index, &coins, &destination)?;
+        let amount = self
+            .value
+            .map_or(PaymentAmount::AllCoins, PaymentAmount::Exactly);
+        let proposal = build_proposal(
+            network,
+            target,
+            &policy,
+            index,
+            &coins,
+            &destination,
+            amount,
+        )?;
         println!(
-            "Spends {} coin(s) with {} zatoshis at index {} of the threshold wallet {}.\nPays {} zatoshis to {}\nFee: {} zatoshis\nSignatures required: {} of {}",
+            "Spends {} coin(s) with {} zatoshis at index {} of the threshold wallet {}.\nPays {} zatoshis to {}",
             coins.len(),
-            total.into_u64(),
+            proposal.total.into_u64(),
             self.index,
             policy.name(),
-            payment.into_u64(),
+            proposal.payment.into_u64(),
             self.address,
-            fee.into_u64(),
+        );
+        let change = proposal.change();
+        if change > Zatoshis::ZERO {
+            println!(
+                "Returns {} zatoshis to the address at index {} (change)",
+                change.into_u64(),
+                self.index,
+            );
+        }
+        println!(
+            "Fee: {} zatoshis\nSignatures required: {} of {}",
+            proposal.fee.into_u64(),
             policy.required(),
             policy.cosigners().len(),
         );
-        write_pczt(pczt, &self.out)
+        write_pczt(proposal.pczt, &self.out)
     }
 }
 
@@ -895,13 +1004,15 @@ mod tests {
     use pczt::Pczt;
     use secrecy::SecretVec;
     use transparent::address::TransparentAddress;
+    use zcash_keys::encoding::AddressCodec;
     use zcash_protocol::consensus::{NetworkType, NetworkUpgrade, Parameters};
     use zip32::{AccountId, fingerprint::SeedFingerprint};
 
     use super::{
-        Confirmation, ConfirmedInAdvance, OutPoint, PUBLIC_KEY_BYTES, PcztKeyOrigin, SpendError,
-        SpentCoin, Zatoshis, ask, build_proposal, change_index, finalize_copies, input_key_origins,
-        own_key_of_input, read_pczt, server_coin, service, sign_to_file,
+        Confirmation, ConfirmedInAdvance, OutPoint, PUBLIC_KEY_BYTES, PaymentAmount, PcztKeyOrigin,
+        ShownOutput, SpendError, SpentCoin, Zatoshis, ask, build_proposal, change_index,
+        finalize_copies, input_key_origins, own_key_of_input, parse_payment_value, read_pczt,
+        server_coin, service, shown_outputs, sign_to_file,
     };
     use crate::commands::wallet::bonsai::multisig::{
         CosignerKeys, Policy, WalletSeed, address_commitment,
@@ -944,6 +1055,7 @@ mod tests {
             PqKeyIndex::ZERO,
             &[coin],
             &RECIPIENT,
+            PaymentAmount::AllCoins,
         )
         .unwrap()
         .pczt
@@ -1270,6 +1382,107 @@ mod tests {
             assert_eq!(
                 server_coin(&malformed),
                 Err(SpendError::MalformedServerCoin)
+            );
+        }
+    }
+
+    #[test]
+    fn a_proposal_with_a_value_returns_the_rest_to_the_spent_address_as_change() {
+        let policy = vector_policy();
+        let target = Network::Test
+            .activation_height(NetworkUpgrade::Nu8)
+            .unwrap();
+        let coin = (
+            OutPoint::new([5; 32], 1),
+            Zatoshis::const_from_u64(100_000_000),
+        );
+        let payment = Zatoshis::const_from_u64(30_000_000);
+        let proposal = build_proposal(
+            Network::Test,
+            target,
+            &policy,
+            PqKeyIndex::ZERO,
+            &[coin],
+            &RECIPIENT,
+            PaymentAmount::Exactly(payment),
+        )
+        .unwrap();
+        assert_eq!(proposal.payment, payment);
+        let change = proposal.change();
+        assert_eq!(
+            change.into_u64(),
+            100_000_000 - 30_000_000 - proposal.fee.into_u64()
+        );
+
+        // `sign` shows the payment, and shows the output to the spent address as change.
+        let spent: Vec<SpentCoin> = proposal
+            .pczt
+            .transparent()
+            .pq_inputs()
+            .iter()
+            .map(|input| SpentCoin {
+                index: PqKeyIndex::ZERO,
+                format: *input.format(),
+                scheme: *input.scheme(),
+                commitment: *input.commitment(),
+            })
+            .collect();
+        let (outputs, fee) = shown_outputs(&proposal.pczt, &spent, &Network::Test).unwrap();
+        assert_eq!(fee, proposal.fee.into_u64());
+        assert_eq!(outputs.len(), 2);
+        assert!(outputs.contains(&ShownOutput::Payment {
+            recipient: RECIPIENT.encode(&Network::Test),
+            value: payment.into_u64(),
+        }));
+        assert!(outputs.contains(&ShownOutput::Change {
+            index: 0,
+            value: change.into_u64(),
+        }));
+    }
+
+    #[test]
+    fn a_proposal_for_more_than_the_coins_minus_the_fee_is_refused() {
+        let policy = vector_policy();
+        let target = Network::Test
+            .activation_height(NetworkUpgrade::Nu8)
+            .unwrap();
+        let coin = (
+            OutPoint::new([5; 32], 1),
+            Zatoshis::const_from_u64(100_000_000),
+        );
+        let error = build_proposal(
+            Network::Test,
+            target,
+            &policy,
+            PqKeyIndex::ZERO,
+            &[coin],
+            &RECIPIENT,
+            PaymentAmount::Exactly(Zatoshis::const_from_u64(100_000_000)),
+        )
+        .err()
+        .expect("an error")
+        .downcast::<SpendError>()
+        .expect("a SpendError");
+        assert!(matches!(
+            error,
+            SpendError::InsufficientFunds {
+                available: 100_000_000,
+                payment: 100_000_000,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_payment_value_is_a_positive_number_of_zatoshis() {
+        assert_eq!(
+            parse_payment_value("30000000"),
+            Ok(Zatoshis::const_from_u64(30_000_000))
+        );
+        for invalid in ["0", "-1", "1.5", "", "2100000000000001"] {
+            assert_eq!(
+                parse_payment_value(invalid),
+                Err(SpendError::InvalidPaymentValue)
             );
         }
     }

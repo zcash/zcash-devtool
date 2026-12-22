@@ -224,10 +224,11 @@ zcash-devtool wallet -w "$wallet" send -i "$identity" --address "$threshold_addr
   --value 100000000 -s "$server"
 # 7. A cosigner proposes a payment of the coins of that address to a legacy address. This
 #    needs no key. The command asks the server for the unspent coins of the address and
-#    spends all of them. The PCZT names the key of each cosigner for each input, by seed
-#    fingerprint and path.
+#    spends all of them. With --value, it pays that many zatoshis and returns the change
+#    to the same address; without it, it pays all coins minus the fee. The PCZT names the
+#    key of each cosigner for each input, by seed fingerprint and path.
 zcash-devtool wallet -w "$wallet" bonsai multisig propose treasury.policy --index 0 \
-  --address "$recipient" --out spend.pczt -s "$server"
+  --address "$recipient" --value 30000000 --out spend.pczt -s "$server"
 # 8. Each signing cosigner signs its own copy. The command signs only coins of this policy
 #    for which the PCZT names this wallet's key. It shows each payment and the fee first,
 #    and asks whether to sign. Without a yes, it writes nothing.
