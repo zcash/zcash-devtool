@@ -238,3 +238,6 @@ impl<P: Parameters + Clone> Prepared<P> {
             .sign(&self.settlement, &keys, spend_prover, output_prover)
     }
 }
+
+#[cfg(test)]
+mod tests;
