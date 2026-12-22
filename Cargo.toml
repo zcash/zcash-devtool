@@ -124,3 +124,7 @@ tui = [
     "dep:tokio-util",
     "dep:tui-logger",
 ]
+
+[dev-dependencies]
+proptest = "1"
+sapling = { package = "sapling-crypto", version = "0.10", features = ["test-dependencies"] }

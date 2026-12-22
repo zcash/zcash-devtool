@@ -3,6 +3,8 @@
 
 use clap::Args;
 
+pub(crate) mod spelling;
+
 // Options accepted for the `wallet send-manual` command
 #[derive(Debug, Args)]
 pub(crate) struct Command {}
