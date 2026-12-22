@@ -98,7 +98,11 @@ pub(crate) enum Command {
     /// List the transactions in the wallet
     ListTx(list_tx::Command),
 
-    /// List the unspent notes in the wallet
+    /// List the unspent notes and coins of an account, each as a `send-manual --input`
+    /// reference followed by its value
+    ///
+    /// The listing omits transparent coins of unmined transactions, and each note or coin worth
+    /// no more than the ZIP 317 marginal fee.
     ListUnspent(list_unspent::Command),
 
     /// Shield transparent funds received by the wallet
