@@ -79,7 +79,13 @@ def wait_until_ready(process, probe):
     raise RuntimeError("Server did not become ready")
 
 
-def run_round_trip(args, directory, services):
+def start_services(args, directory, services):
+    """Start a fresh NU8 regtest node and a light wallet server on loopback.
+
+    Returns the node's RPC port, the light wallet server's address, its process,
+    and the activation-heights file for `wallet init`. Both processes stop when
+    the caller closes `services`.
+    """
     p2p_port, rpc_port, grpc_port, http_port = local_ports(4)
     server = f"127.0.0.1:{grpc_port}"
     node_config = directory / "zebrad.toml"
@@ -142,6 +148,20 @@ ephemeral = true
         )
     )
 
+    def lightwalletd_ready():
+        try:
+            with socket.create_connection(("127.0.0.1", grpc_port), timeout=0.25):
+                return True
+        except OSError:
+            return False
+
+    wait_until_ready(lightwalletd, lightwalletd_ready)
+    return rpc_port, server, lightwalletd, wallet_config
+
+
+def run_round_trip(args, directory, services):
+    rpc_port, server, lightwalletd, wallet_config = start_services(args, directory, services)
+
     def devtool(*command, timeout=30, check=True):
         return subprocess.run(
             [args.devtool, *command],
@@ -153,15 +173,6 @@ ephemeral = true
 
     identity = directory / "alice-identity"
     bob_identity = directory / "bob-identity"
-
-    def lightwalletd_ready():
-        try:
-            with socket.create_connection(("127.0.0.1", grpc_port), timeout=0.25):
-                return True
-        except OSError:
-            return False
-
-    wait_until_ready(lightwalletd, lightwalletd_ready)
     wallet(
         "init", "--name", "Alice", "-i", identity, "-n", "regtest", "--birthday", "2",
         "--activation-heights", wallet_config, "-s", server,
