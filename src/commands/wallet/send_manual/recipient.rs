@@ -21,7 +21,7 @@ use super::{
     spelling::{InputPool, OutputPool, OutputSpec},
 };
 
-/// A receiver that an output pays, together with the bundle that carries the output.
+/// A receiver that an output pays, and the bundle that contains the output.
 #[derive(Clone, Debug)]
 pub(crate) enum Recipient {
     Sapling(sapling::PaymentAddress),
@@ -59,9 +59,10 @@ pub(crate) struct PlannedOutput {
 /// Inputs: `params` and `target_height` give the network and the target block. `pool` is the
 /// operator's `<pool>@` prefix, or `None`. `address` is the encoded address.
 ///
-/// Outputs: the recipient. Without `pool`, the order is the Orchard receiver (in the Ironwood
-/// bundle when NU6.3 is active at `target_height`, otherwise in the Orchard bundle), then
-/// Sapling, then PQ, then legacy transparent. Errors: [`SendManualError::InvalidAddress`],
+/// Outputs: the recipient. Without `pool`, the recipient is the first receiver of a Unified
+/// Address in this order: Orchard (in the Ironwood bundle when NU6.3 is active at
+/// `target_height`, otherwise in the Orchard bundle), Sapling, PQ, legacy transparent. A TEX
+/// address is paid as its P2PKH address. Errors: [`SendManualError::InvalidAddress`],
 /// [`SendManualError::WrongNetwork`], [`SendManualError::NoReceiverInPool`] when the address
 /// has no receiver for `pool`, and [`SendManualError::NoUsableReceiver`] when `pool` is `None`
 /// and the Unified Address has none of those receivers.
@@ -224,13 +225,17 @@ pub(crate) fn default_change_account(
 /// wallet. `inputs` are the resolved inputs. `pool`, `account` and `address` are the
 /// operator's `--change-pool`, `--change-account` and `--change-address`.
 ///
-/// Outputs: with `address`, the receiver that [`recipient_for`] chooses. Otherwise a receiver
-/// of the change account in the change pool: for Sapling, the account's Sapling change address;
-/// for Orchard, the account's internal Orchard address, as the wallet backend chooses it; for
-/// Ironwood, the same address in the Ironwood bundle; for transparent, the account's
-/// default internal transparent address; for PQ, the receiver of the account's first
-/// registered PQ key. Errors: those of [`default_change_pool`] and [`default_change_account`];
-/// [`SendManualError::NoChangeReceiver`] when the account lacks the key; a wallet error.
+/// Outputs: with `address`, the receiver that [`recipient_for`] chooses. Otherwise, a receiver
+/// of the change account in the change pool:
+/// - Sapling: the account's Sapling change address;
+/// - Orchard: the account's internal Orchard address at index 0;
+/// - Ironwood: the internal Orchard address at index 0, in the Ironwood bundle;
+/// - transparent: the account's default internal transparent address;
+/// - PQ: the receiver of the account's first registered PQ key.
+///
+/// Errors: those of [`recipient_for`], [`default_change_pool`] and [`default_change_account`];
+/// [`SendManualError::NoChangeReceiver`] when the account has no UFVK, or has no key or
+/// registered PQ key for the change pool; a wallet error.
 ///
 /// Side effects: None.
 pub(crate) fn change_recipient<P, DbT>(

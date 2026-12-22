@@ -46,7 +46,7 @@ impl Command {
     }
 }
 
-/// Returns each unspent note and coin of an account as an input reference and its value.
+/// Lists the unspent notes and coins of an account, each as an input reference with its value.
 ///
 /// Preconditions: None.
 ///
@@ -54,12 +54,17 @@ impl Command {
 ///
 /// Outputs: the Sapling, Orchard and Ironwood notes, then the legacy transparent coins, then
 /// the PQ coins, each with the input reference that `wallet send-manual --input` accepts. The
-/// legacy coins include those at ephemeral addresses. Each kind of transparent coin is in order
-/// of transaction id and output index. The listing includes locked outputs and shielded notes
-/// with any number of confirmations. It omits transparent coins of unmined transactions, and
-/// each note or coin worth no more than the ZIP 317 marginal fee at the target height, because
-/// the wallet's reads of unspent outputs do not return them. Errors:
-/// [`error::WalletErrorT::ScanRequired`] when the wallet knows no chain tip; a wallet error.
+/// legacy coins include those at ephemeral (ZIP 320) addresses. Each kind of transparent coin
+/// is in order of the displayed transaction id, then of output index. The list includes locked
+/// outputs, and shielded notes with any number of confirmations. The wallet returns none of the
+/// following, so the list omits them:
+/// - each note or coin worth no more than the ZIP 317 marginal fee at the target height;
+/// - the transparent coins of unmined transactions;
+/// - immature coinbase coins;
+/// - PQ coins before NU8 is active at the target height.
+///
+/// Errors: [`error::WalletErrorT::ScanRequired`] when the wallet knows no chain tip; a wallet
+/// error.
 ///
 /// Side effects: None.
 pub(crate) fn unspent_lines<DbT>(

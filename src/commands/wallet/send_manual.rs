@@ -1,5 +1,6 @@
 //! `wallet send-manual`: builds a transaction from the inputs and outputs that the operator
-//! names, bypassing the wallet backend's input selection, change strategy and proposal checks.
+//! names. The command does not use the input selection, change strategy or proposal checks of
+//! the wallet backend.
 
 use std::path::PathBuf;
 
@@ -42,32 +43,47 @@ use self::{
 // Options accepted for the `wallet send-manual` command
 #[derive(Debug, Args)]
 pub(crate) struct Command {
-    /// The age identity file that decrypts the wallet's mnemonic. Not needed with --dry-run.
+    /// The age identity file of the wallet. The command uses it to decrypt the wallet's
+    /// mnemonic. Not needed with --dry-run.
     #[arg(short, long, required_unless_present = "dry_run")]
     identity: Option<String>,
 
     /// A note or coin to spend, as <pool>:<txid>:<index>. The pool is sapling, orchard,
-    /// ironwood or transparent. Repeat the flag for each input. `wallet list-unspent` prints
-    /// each unspent note and coin in this form.
+    /// ironwood or transparent. For a note, the index counts the outputs or actions in the
+    /// pool's bundle. For a coin, the index counts the transparent outputs of the transaction,
+    /// legacy outputs before PQ outputs. Repeat the flag for each input. `wallet list-unspent`
+    /// prints the unspent notes and coins of an account in this form.
     #[arg(long = "input", required = true)]
     inputs: Vec<InputRef>,
 
-    /// An output to create, as [<pool>@]<address>:<zatoshis>[:<memo>]. The pool prefix
-    /// selects one receiver of a Unified Address. The memo is the rest of the argument.
+    /// An output to create, as [<pool>@]<address>:<zatoshis>[:<memo>]. The pool is sapling,
+    /// orchard, ironwood, transparent or pq. With a pool, the command pays that receiver of the
+    /// address. With the pool ironwood, the command pays the Orchard receiver in the Ironwood
+    /// pool. Without a pool, the command pays the first receiver of the address in the order
+    /// Orchard (in the Ironwood pool once NU6.3 is active), Sapling, PQ, legacy transparent.
+    /// The command pays a TEX address as a P2PKH output. The memo is the rest of the argument
+    /// after the zatoshi value. The command refuses a memo on a transparent or PQ output.
     /// Repeat the flag for each output.
     #[arg(long = "output")]
     outputs: Vec<OutputSpec>,
 
-    /// The pool of the change output: sapling, orchard, ironwood, transparent or pq.
+    /// The pool of the change output: sapling, orchard, ironwood, transparent or pq. Without
+    /// --change-address, the default is the shielded pool of the input notes, and the command
+    /// refuses inputs that include notes of more than one shielded pool or no note at all.
+    /// With --change-address, the command pays the receiver of that address in this pool.
+    /// With --change-address and without --change-pool, the command pays the first receiver of
+    /// that address in the order Orchard (in the Ironwood pool once NU6.3 is active), Sapling,
+    /// PQ, legacy transparent.
     #[arg(long)]
     change_pool: Option<OutputPool>,
 
-    /// The account that receives the change. Required when the inputs belong to more than one
-    /// account and --change-address is absent.
-    #[arg(long)]
+    /// The account to pay the change to. Without this flag, the change account is the account
+    /// that owns every input, and the command refuses inputs of more than one account. The
+    /// command refuses this flag together with --change-address.
+    #[arg(long, conflicts_with = "change_address")]
     change_account: Option<Uuid>,
 
-    /// An address that receives the change, in place of a receiver of the change account.
+    /// An address to pay the change to, in place of a receiver of the change account.
     #[arg(long)]
     change_address: Option<String>,
 
@@ -75,38 +91,47 @@ pub(crate) struct Command {
     #[arg(long, value_parser = spelling::parse_zatoshis)]
     fee: Option<Zatoshis>,
 
-    /// The anchor height of every shielded pool that has spends.
+    /// The anchor height of every shielded pool that has spends. Without this flag, the
+    /// command chooses for each pool the highest height, at or below the chain tip and below
+    /// the target height, at which the wallet can compute an anchor and a witness for each
+    /// input in the pool.
     #[arg(long)]
     anchor_height: Option<u32>,
 
-    /// The height of the block that the transaction targets. The default is the wallet's chain
-    /// tip plus one.
+    /// The target height: the height at which the transaction is expected to be mined. The
+    /// command builds the transaction under the consensus rules at this height. The default is
+    /// the wallet's chain tip plus one.
     #[arg(long)]
     target_height: Option<u32>,
 
-    /// The expiry height of the transaction, in place of the builder's default.
+    /// The expiry height of the transaction. The default is the target height plus the default
+    /// expiry delta of the network upgrade that is active at the target height.
     #[arg(long)]
     expiry_height: Option<u32>,
 
-    /// The transaction version that the builder is asked to use: 4, 5, 6 or 7. Without this
-    /// flag, the version is 7 when the transaction has a PQ input, a PQ output or a ZIP 233
-    /// amount, and otherwise the builder's default for the target height.
+    /// The transaction version: 4, 5, 6 or 7. Without this flag, the command uses version 7
+    /// when the transaction has a PQ input, a PQ output or a nonzero ZIP 233 amount. In every
+    /// other case, the command uses the default version for the target height.
     #[arg(long, value_parser = crate::commands::wallet::send::parse_tx_version)]
     tx_version: Option<TxVersion>,
 
-    /// The ZIP 233 amount of the transaction, in zatoshis.
+    /// The ZIP 233 amount of the transaction in zatoshis: the value to remove from
+    /// circulation. The default is 0.
     #[arg(long, value_parser = spelling::parse_zatoshis)]
     zip233_amount: Option<Zatoshis>,
 
-    /// Print the resolved transaction and stop before signing.
+    /// Print the target height, inputs, outputs, change, fee, ZIP 233 amount and anchor
+    /// heights, then stop before signing.
     #[arg(long, conflicts_with = "out")]
     dry_run: bool,
 
-    /// Write the signed transaction to this new file, and do not broadcast it.
+    /// Write the signed transaction to a new file at this path. The command then neither sends
+    /// the transaction to the light wallet server nor records it in the wallet. The command
+    /// refuses a path where a file exists.
     #[arg(long)]
     out: Option<PathBuf>,
 
-    /// Permit the command on a Mainnet wallet.
+    /// Allow the command to run on a Mainnet wallet.
     #[arg(long)]
     mainnet: bool,
 
@@ -140,21 +165,26 @@ impl Command {
         }
     }
 
-    /// Builds the transaction, then prints it, writes it to a file, or broadcasts and records
-    /// it.
+    /// Builds the transaction that the flags describe, and then does one of three things:
+    /// prints the plan, writes the signed transaction to a file, or sends the signed
+    /// transaction to the light wallet server and records the transaction in the wallet.
     ///
     /// Preconditions: the wallet at `wallet_dir` exists and has been synced.
     ///
     /// Inputs: `wallet_dir` is the wallet directory; the flags describe the transaction.
     ///
     /// Outputs: None. Errors: [`SendManualError::MainnetRefused`] for a Mainnet wallet without
-    /// `--mainnet`; [`SendManualError::WalletWithoutSeed`]; the errors of [`prepare`],
-    /// [`Prepared::sign`] and the delivery.
+    /// `--mainnet`; the errors of [`prepare`]; [`SendManualError::IdentityRequired`] when
+    /// `--identity` is absent; an error when the identity file cannot be read or does not
+    /// decrypt the mnemonic; [`SendManualError::WalletWithoutSeed`] when the wallet has no
+    /// mnemonic; the errors of [`Prepared::sign`], [`deliver::write_transaction`],
+    /// [`deliver::broadcast`] and [`deliver::record`].
     ///
     /// Side effects: reads the wallet; prints a warning to standard error when the change
     /// output is at or below the ZIP 317 marginal fee; with `--dry-run`, prints the plan and
-    /// stops. Otherwise prints the txid, and either creates the `--out` file, or sends the
-    /// transaction to the light wallet server and records it in the wallet.
+    /// stops. Otherwise either creates the `--out` file, or prints the txid to standard error,
+    /// sends the transaction to the light wallet server and records the transaction in the
+    /// wallet. Then prints the txid to standard output.
     pub(crate) async fn run(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
         let mut config = WalletConfig::read(wallet_dir.as_ref())?;
         let params = config.network();
@@ -168,7 +198,8 @@ impl Command {
         if let Some(dust) = prepared.uneconomic_change() {
             eprintln!(
                 "warning: the change output of {} zatoshis is at or below the ZIP 317 marginal \
-                 fee of {} zatoshis; the wallet backend classifies such an output as uneconomic",
+                 fee of {} zatoshis; the wallet's input selection and `wallet list-unspent` skip \
+                 such an output",
                 dust.change.into_u64(),
                 dust.marginal_fee.into_u64(),
             );
@@ -230,19 +261,25 @@ pub(crate) struct Prepared<P> {
     pub(crate) settlement: Settlement,
 }
 
-/// Resolves a request against the wallet and settles its fee and change.
+/// Reads the requested inputs from the wallet, and chooses the recipients, anchors, fee and
+/// change of the transaction.
 ///
 /// Preconditions: None.
 ///
 /// Inputs: `db` is the wallet; `params` is its network; `request` is the operator's request.
 ///
-/// Outputs: the prepared transaction. The default anchor of each pool is at or below the lower
-/// of the chain tip and the block before the target block. Errors:
-/// [`SendManualError::ScanRequired`] when the wallet has no chain tip; the errors of input
-/// resolution, recipient choice, spend data, anchor choice and fee settlement;
-/// [`SendManualError::ChangeAccountWithoutSeed`] when the Orchard change pairs with a spend
-/// that a change account without a key derivation would have to sign; the errors of
-/// [`TxShape::populate`] for the settled transaction.
+/// Outputs: the prepared transaction. For each pool, the default anchor height is at or below
+/// both the chain tip and the target height minus one. Errors:
+/// - [`SendManualError::ScanRequired`] when the wallet has no chain tip;
+/// - the errors of [`resolve::resolve_inputs`], [`keys::spend_data`],
+///   [`recipient::plan_output`], [`recipient::change_recipient`],
+///   [`shape::witness_inputs`] and [`settle::settle_fee`];
+/// - [`SendManualError::NoChangeReceiver`] when a change account that owns no input has no
+///   unified full viewing key;
+/// - [`SendManualError::ChangeAccountWithoutSeed`] when the transaction has Orchard change
+///   after NU6.3 and the change account is not derived from a seed. The builder pairs such
+///   change with a spend, which needs the change account's spend authorizing key;
+/// - the errors of [`TxShape::populate`] for the settled transaction.
 ///
 /// Side effects: None. The wallet is read and not written.
 pub(crate) fn prepare<P, DbT>(
@@ -282,8 +319,8 @@ where
                 .map_or_else(|| recipient::default_change_account(&inputs), Ok)?,
         ),
     };
-    // The change account may own no input; its key still controls the Orchard change and
-    // its outgoing viewing key still encrypts the outputs.
+    // The change account may own no input. The builder still needs the account's UFVK for
+    // Orchard change and for the outgoing viewing key of the outputs.
     if let Some(account) = change_account
         && !spend_data.ufvks.contains_key(&account)
     {
@@ -334,7 +371,8 @@ where
             account: account.expose_uuid(),
         });
     }
-    // Populating the settled transaction once reports the builder's refusals before signing.
+    // Populate the builder once now, so that a refusal of the builder appears before signing
+    // and in a dry run.
     shape.populate(settlement.change)?;
     Ok(Prepared { shape, settlement })
 }
@@ -347,7 +385,7 @@ pub(crate) struct UneconomicChange {
 }
 
 impl<P: Parameters + Clone> Prepared<P> {
-    /// Reports a change output that the wallet backend would classify as uneconomic.
+    /// Checks whether the change output is worth no more than the ZIP 317 marginal fee.
     ///
     /// Preconditions: None.
     ///
@@ -372,7 +410,8 @@ impl<P: Parameters + Clone> Prepared<P> {
     ///
     /// Preconditions: `db` is the wallet that [`prepare`] read.
     ///
-    /// Inputs: `seed` is the wallet's seed; the provers create the Sapling proofs.
+    /// Inputs: `db` is the wallet; `seed` is the wallet's seed; `spend_prover` and
+    /// `output_prover` create the Sapling proofs.
     ///
     /// Outputs: the signed transaction. Errors: those of [`keys::signing_keys`] and
     /// [`TxShape::sign`].

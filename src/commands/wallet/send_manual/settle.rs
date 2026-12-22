@@ -49,8 +49,10 @@ pub(crate) fn sum(values: impl IntoIterator<Item = Zatoshis>) -> Result<Zatoshis
 /// - `fee_without_change`: computes the ZIP 317 fee of the transaction without one.
 ///
 /// Outputs: the settlement. With an explicit fee, the change is the remainder after the
-/// outputs, the ZIP 233 amount and the fee; zero change means no change output. With the ZIP 317
-/// fee, the remainder after the outputs and the ZIP 233 amount settles as follows:
+/// outputs, the ZIP 233 amount and the fee, and a zero remainder means no change output.
+/// [`SendManualError::Shortfall`] is the error when the inputs cannot pay the outputs, the
+/// ZIP 233 amount and the explicit fee. With the ZIP 317 fee, the function settles the
+/// remainder after the outputs and the ZIP 233 amount as follows:
 /// - above the fee with a change output: that fee, and the rest as change;
 /// - equal to the fee without a change output: that fee, and no change output;
 /// - otherwise at or above the fee without a change output: [`SendManualError::ChangeTooSmall`];
@@ -58,8 +60,8 @@ pub(crate) fn sum(values: impl IntoIterator<Item = Zatoshis>) -> Result<Zatoshis
 ///
 /// An error of either fee computation passes through unchanged.
 ///
-/// Side effects: calls `fee_without_change` only in the ZIP 317 case, and only when the change
-/// would not be positive.
+/// Side effects: calls `fee_with_change` only in the ZIP 317 case. Calls `fee_without_change`
+/// only in the ZIP 317 case, and only when the change would not be positive.
 pub(crate) fn settle_fee(
     totals: &Totals,
     explicit_fee: Option<Zatoshis>,

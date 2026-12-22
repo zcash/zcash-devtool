@@ -161,7 +161,7 @@ python3 tests/bonsai_regtest.py --devtool target/debug/zcash-devtool \
   --zebrad /path/to/zebrad --lightwalletd /path/to/lightwalletd
 ```
 
-`tests/send_manual_regtest.py` takes the same toolchain and the same arguments, and covers `wallet send-manual`: it shields two coinbase coins to Ironwood, then spends the one-confirmation Ironwood note to a P2PKH receiver and a post-quantum receiver.
+`tests/send_manual_regtest.py` tests `wallet send-manual` with the same toolchain and the same arguments as `tests/bonsai_regtest.py`. The script shields two coinbase coins to one Ironwood note. After one confirmation, the script spends that note to a P2PKH receiver and a post-quantum receiver. The script then spends the post-quantum coin and the Ironwood change note in one version 7 transaction, which removes 1000 zatoshis from circulation under ZIP 233.
 
 ### Post-quantum threshold wallets on NU8 Testnet and regtest
 

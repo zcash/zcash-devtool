@@ -141,17 +141,19 @@ pub(crate) struct SigningKeys {
 /// Preconditions: `spend_data` came from [`spend_data`] for the same `inputs`.
 ///
 /// Inputs: `db` is the wallet; `params` is its network; `seed` is the wallet's seed;
-/// `inputs` are the resolved inputs; `change_signer` is the account whose Orchard spend
-/// authorizing key signs the spend that the builder pairs with the Orchard change, or `None`.
+/// `inputs` are the resolved inputs; `change_signer` is the change account when the builder
+/// pairs Orchard change with a spend, which needs that account's spend authorizing key, or
+/// `None`.
 ///
 /// Outputs: the signing keys of every account that owns an input, and of `change_signer`. The
 /// Sapling keys include the internal key of each account, for change notes. The Orchard keys
 /// also sign Ironwood spends. Errors: [`SendManualError::InvalidSeed`] when `seed` is not a
 /// ZIP 32 seed; [`SendManualError::AccountWithoutSeed`] when an input's account has no key
 /// derivation; [`SendManualError::SeedMismatch`] when that account's seed fingerprint is not
-/// the seed's; [`SendManualError::ChangeAccountWithoutSeed`] and
-/// [`SendManualError::ChangeAccountSeedMismatch`] for the same faults of a `change_signer` that
-/// owns no input; [`SendManualError::SpendingKeyDerivation`] and
+/// the seed's; [`SendManualError::ChangeAccountWithoutSeed`] when a `change_signer` that owns
+/// no input has no key derivation; [`SendManualError::ChangeAccountSeedMismatch`] when the seed
+/// fingerprint of such a `change_signer` is not the seed's;
+/// [`SendManualError::SpendingKeyDerivation`] and
 /// [`SendManualError::KeyDerivation`] when a key cannot be derived; a wallet error.
 ///
 /// Side effects: None.

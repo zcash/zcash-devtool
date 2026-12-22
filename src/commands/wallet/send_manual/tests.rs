@@ -732,8 +732,8 @@ fn after_nu6_3_orchard_change_pairs_with_a_signed_spend() {
 
 /// Funds the test account of `st` with one scanned Orchard note.
 ///
-/// Accounts that the test adds must exist before this: an account added later leaves its
-/// birthday range unscanned, and the wallet then spends nothing.
+/// Call this function after the test adds its other accounts. An account added later has an
+/// unscanned birthday range, and the wallet then spends no note.
 fn fund_orchard(st: &mut State, value: u64) {
     let fvk = st.test_account_orchard().unwrap().clone();
     let (h, _, _) = st.generate_next_block(&fvk, AddressType::DefaultExternal, z(value));

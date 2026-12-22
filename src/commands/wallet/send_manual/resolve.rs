@@ -67,9 +67,9 @@ pub(crate) struct ResolvedInput {
 /// Inputs: `db` is the wallet. `inputs` are the operator's input references, in order.
 /// `target_height` is the height of the block that the transaction targets.
 ///
-/// Outputs: one resolved input for each reference, in the same order. The read applies no
+/// Outputs: one resolved input for each reference, in the same order. The function applies no
 /// confirmation policy and includes locked outputs. Errors:
-/// [`SendManualError::DuplicateInput`] for a reference that appears twice;
+/// [`SendManualError::DuplicateInput`] for a reference that appears more than once;
 /// [`SendManualError::UnknownInput`] when the wallet has no record of receiving the input;
 /// [`SendManualError::InputNotSpendable`] when the wallet records the input but cannot spend
 /// it, or when no wallet account owns it; a wallet error, unchanged.
@@ -119,7 +119,7 @@ fn shielded_pool(pool: InputPool) -> Option<ShieldedPool> {
 
 /// Explains why the wallet did not return an input as spendable.
 ///
-/// Preconditions: the spendable-output read of `input` at `target_height` returned nothing.
+/// Preconditions: the wallet returned no spendable output for `input` at `target_height`.
 ///
 /// Inputs: `db` is the wallet; `input` is the operator's input reference; `target_height` is
 /// the height of the block that the transaction targets.

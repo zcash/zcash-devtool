@@ -21,14 +21,17 @@ pub(crate) enum SendManualError {
     #[error("the wallet has no record of receiving input {0}")]
     UnknownInput(InputRef),
     #[error(
-        "the wallet records input {0} but cannot spend it: the output is spent, is unmined, is an \
-         immature coinbase output, belongs to no wallet account, or its transaction has expired"
+        "the wallet records input {0} but cannot spend it at the target height. Possible causes: \
+         the output is spent, the note is unmined, the transaction that created the output has \
+         expired, the coin is an immature coinbase output or a PQ coin before NU8, or no wallet \
+         account owns the output"
     )]
     InputNotSpendable(InputRef),
-    #[error("input {0} appears more than once")]
+    #[error("input {0} appears more than once in the --input list")]
     DuplicateInput(InputRef),
     #[error(
-        "input {input} belongs to account {account}, which has no full viewing key or key derivation"
+        "input {input} belongs to account {account}, which has no full viewing key or is not \
+         derived from a seed"
     )]
     AccountWithoutSeed { input: InputRef, account: Uuid },
     #[error("input {input} belongs to account {account}, whose seed is not the wallet's mnemonic")]
@@ -44,33 +47,37 @@ pub(crate) enum SendManualError {
     #[error("the wallet's seed is not a ZIP 32 seed of 32 to 252 bytes")]
     InvalidSeed,
     #[error(
-        "the Orchard change pairs with a spend that change account {account} must sign, but the \
-         account has no key derivation"
+        "after NU6.3, Orchard change needs a spend signed with the key of change account \
+         {account}, but the account is not derived from a seed; pass --change-pool or \
+         --change-address to pay the change elsewhere"
     )]
     ChangeAccountWithoutSeed { account: Uuid },
     #[error(
-        "the Orchard change pairs with a spend that change account {account} must sign, but the \
-         account's seed is not the wallet's mnemonic"
+        "after NU6.3, Orchard change needs a spend signed with the key of change account \
+         {account}, but the account's seed is not the wallet's mnemonic; pass --change-pool or \
+         --change-address to pay the change elsewhere"
     )]
     ChangeAccountSeedMismatch { account: Uuid },
     #[error(
-        "input {0} pays an address that send-manual cannot sign for; only P2PKH and PQ coins are supported"
+        "input {0} is a coin at an address that send-manual cannot sign for. send-manual \
+         spends only P2PKH coins at wallet-derived addresses, and PQ coins at PQ receivers"
     )]
     UnsupportedTransparentInput(InputRef),
-    #[error("input {0} pays a PQ receiver without a registered public key")]
+    #[error("input {0} is a coin at a PQ receiver whose public key the wallet has not registered")]
     PqKeyNotRegistered(InputRef),
     #[error(
         "the inputs belong to more than one account; pass --change-account or --change-address"
     )]
     AmbiguousChangeAccount,
     #[error(
-        "the inputs do not come from exactly one shielded pool; pass --change-pool or --change-address"
+        "the inputs include notes of more than one shielded pool, or no note; pass --change-pool \
+         or --change-address"
     )]
     AmbiguousChangePool,
     #[error("account {account} has no {pool} receiver for change")]
     NoChangeReceiver { account: Uuid, pool: OutputPool },
     #[error(
-        "the inputs total {inputs} zatoshis, which is less than the outputs ({outputs}), \
+        "the inputs total {inputs} zatoshis, less than the sum of the outputs ({outputs}), \
          the fee ({fee}) and the ZIP 233 amount ({zip233})"
     )]
     Shortfall {
@@ -80,19 +87,22 @@ pub(crate) enum SendManualError {
         zip233: u64,
     },
     #[error(
-        "{remainder} zatoshis remain after the outputs and the ZIP 233 amount: enough for the \
-         ZIP 317 fee without a change output ({fee_without_change}), but no change remains \
-         after the fee with one ({fee_with_change}); pass --fee {remainder} to pay the whole \
-         remainder as fee, or change the outputs"
+        "{remainder} zatoshis remain after the outputs and the ZIP 233 amount. The ZIP 317 fee \
+         is {fee_without_change} zatoshis without a change output and {fee_with_change} \
+         zatoshis with one, so a change output would have no value. Pass --fee {remainder} to \
+         pay the whole remainder as fee, or change the outputs"
     )]
     ChangeTooSmall {
         remainder: u64,
         fee_with_change: u64,
         fee_without_change: u64,
     },
-    #[error("value overflow while adding up inputs or outputs")]
+    #[error("a note value, or a sum of input or output values, exceeds the maximum supply")]
     ValueOverflow,
-    #[error("the wallet cannot compute a {pool:?} anchor at or above height {height}")]
+    #[error(
+        "the wallet cannot compute a {pool:?} anchor and the witnesses of the {pool:?} inputs at \
+         any height that the command tried; the lowest height tried is {height}"
+    )]
     AnchorNotComputable {
         pool: ShieldedPool,
         height: BlockHeight,
@@ -110,7 +120,7 @@ pub(crate) enum SendManualError {
     NoReceiverInPool { address: String, pool: OutputPool },
     #[error("address {0} has no receiver that send-manual can pay")]
     NoUsableReceiver(String),
-    #[error("output {0} has a memo but pays a transparent or PQ receiver")]
+    #[error("output {0} has a memo, but a transparent or PQ output has no memo field")]
     MemoToTransparent(OutputSpec),
     #[error("output {0} has a memo longer than 512 bytes")]
     InvalidMemo(OutputSpec),
@@ -128,7 +138,7 @@ pub(crate) enum SendManualError {
     Tree(#[source] Box<ShardTreeError<commitment_tree::Error>>),
     #[error("the transaction builder refused an input or output: {0:?}")]
     Populate(builder::Error<Infallible>),
-    #[error("the transaction builder could not add a transparent input: {0:?}")]
+    #[error("the transaction builder refused a transparent input or output: {0:?}")]
     TransparentInput(transparent::builder::Error),
     #[error("the transaction builder could not compute the fee: {0:?}")]
     Fee(builder::FeeError<zip317::FeeError>),

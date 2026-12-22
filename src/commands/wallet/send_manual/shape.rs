@@ -63,8 +63,8 @@ fn shielded_position(spend: &InputSpend) -> Option<(ShieldedPool, Position)> {
     }
 }
 
-/// A tree's root at a checkpoint, and the Merkle path to that root of each input of the tree,
-/// paired with the input's index in the input list.
+/// A tree's root at a checkpoint, and a Merkle path to that root for each input in the tree.
+/// Each path is paired with the input's index in the input list.
 type RootAndPaths<H, const DEPTH: u8> = (H, Vec<(usize, MerklePath<H, DEPTH>)>);
 
 /// Reads the root of a note commitment tree at a checkpoint, and the Merkle path of each
@@ -114,7 +114,8 @@ where
 ///
 /// Preconditions: None.
 ///
-/// Inputs: `pool_inputs` are the inputs of `pool`; `search_top` is the highest height that the
+/// Inputs: `db` is the wallet; `pool` is the shielded pool; `pool_inputs` are the inputs of
+/// `pool`; `search_top` is the highest height that the
 /// default choice tries; `requested` is the operator's `--anchor-height`; `read` reads the
 /// root and witnesses at a height, or returns `None` when it cannot.
 ///
@@ -189,7 +190,7 @@ where
 /// `--anchor-height`.
 ///
 /// Outputs: the anchors, and each input paired with its witness (`None` for a transparent
-/// input). Errors: those of the anchor choice; a tree error.
+/// input). Errors: those of [`anchor_and_witnesses`]; a tree error.
 ///
 /// Side effects: None. The wallet is read and not written.
 pub(crate) fn witness_inputs<DbT>(
@@ -289,8 +290,8 @@ pub(crate) struct TxShape<P> {
 }
 
 impl<P: Parameters + Clone> TxShape<P> {
-    /// Returns the account whose key controls the spend that the builder pairs with Orchard
-    /// change.
+    /// Returns the change account when the builder pairs Orchard change with a spend, which
+    /// needs the change account's spend authorizing key.
     ///
     /// Preconditions: None.
     ///
@@ -321,9 +322,10 @@ impl<P: Parameters + Clone> TxShape<P> {
     ///
     /// Inputs: `change` is the value of the change output, or `None` for no change output.
     ///
-    /// Outputs: the builder. The builder proposes `version` when it is `Some`; otherwise V7
-    /// when the transaction has a PQ input, a PQ output or a nonzero ZIP 233 amount, and the
-    /// builder's default version for the target height in every other case. Errors:
+    /// Outputs: the builder. The function proposes `version` to the builder when `version` is
+    /// `Some`. Otherwise it proposes V7 when the transaction has a PQ input, a PQ output or a
+    /// nonzero ZIP 233 amount, and leaves the builder's default version for the target height
+    /// in every other case. Errors:
     /// [`SendManualError::Populate`] and
     /// [`SendManualError::TransparentInput`] when the builder refuses an input or output;
     /// [`SendManualError::NoChangeReceiver`] when the change account has no Orchard key for
@@ -452,9 +454,10 @@ impl<P: Parameters + Clone> TxShape<P> {
                 R::Sapling(pa) => builder
                     .add_sapling_output::<Infallible>(sapling_ovk, *pa, value, memo)
                     .map_err(SendManualError::Populate),
-                // After NU6.3 the Orchard bundle permits no cross-address transfers, and change
-                // to the change account pairs with a spend that the account's key controls, as
-                // the wallet backend does. An explicit change address is an ordinary output.
+                // After NU6.3, the consensus rules permit no transfer between addresses in the
+                // Orchard bundle. So, as in the wallet backend, the builder pairs change to the
+                // change account with a spend signed with the account's key. Change to an
+                // explicit change address is an ordinary output.
                 R::Orchard(addr) if is_change => match self.orchard_change_account() {
                     None => builder
                         .add_orchard_output::<Infallible>(orchard_ovk.clone(), *addr, value, memo)
@@ -536,8 +539,8 @@ impl<P: Parameters + Clone> TxShape<P> {
     ///
     /// Preconditions: `keys` came from `signing_keys` for the inputs of this shape.
     ///
-    /// Inputs: `settlement` gives the fee and the change; `keys` sign the inputs; the provers
-    /// create the Sapling proofs.
+    /// Inputs: `settlement` holds the fee and the change; `keys` are the signing keys;
+    /// `spend_prover` and `output_prover` create the Sapling proofs.
     ///
     /// Outputs: the signed transaction. Errors: those of [`Self::populate`];
     /// [`SendManualError::Sign`] when the builder cannot build or sign.

@@ -13,7 +13,8 @@ use zcash_protocol::{consensus::Parameters, value::Zatoshis};
 
 use super::{Prepared, error::SendManualError};
 
-/// Prints the inputs, outputs, change, fee, ZIP 233 amount and anchors of `prepared`.
+/// Prints the target height, inputs, outputs, change, fee, ZIP 233 amount and anchor heights
+/// of `prepared`.
 ///
 /// Preconditions: None.
 ///
@@ -79,7 +80,7 @@ pub(crate) fn write_transaction(tx: &Transaction, path: &Path) -> Result<(), Sen
     Ok(())
 }
 
-/// Submits `tx` to the light wallet server.
+/// Sends `tx` to the light wallet server.
 ///
 /// Preconditions: None.
 ///
@@ -117,8 +118,8 @@ pub(crate) async fn broadcast(
 ///
 /// Outputs: None. Errors: [`SendManualError::StoreAfterBroadcast`].
 ///
-/// Side effects: writes to the wallet; the write marks each input spent and stores each
-/// output to a wallet receiver.
+/// Side effects: writes to the wallet. The function marks each wallet input as spent, and
+/// stores each output that pays a wallet receiver.
 pub(crate) fn record<P, DbT>(
     params: &P,
     db: &mut DbT,
