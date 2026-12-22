@@ -109,10 +109,11 @@ pub(crate) enum Command {
     /// List the policies that this wallet accepted.
     List,
     /// Make a PCZT that spends the coins of one address of a threshold wallet and pays to a
-    /// legacy transparent address. With `--value`, the PCZT pays that value and returns the
-    /// change to the same address of the threshold wallet. Without it, the PCZT pays all
-    /// coins minus the fee. The cosigners then sign it. To pay to a threshold wallet, use
-    /// `wallet send` with its address.
+    /// legacy transparent address or a Unified Address. A payment to the Orchard receiver of
+    /// a Unified Address enters the Ironwood pool. With `--value`, the PCZT pays that value
+    /// and returns the change to the same address of the threshold wallet. Without it, the
+    /// PCZT pays all coins minus the fee. The cosigners then sign it. To pay to a threshold
+    /// wallet, use `wallet send` with its address.
     Propose(spend::Propose),
     /// Add this cosigner's signature to a PCZT that spends coins of a threshold wallet.
     /// This wallet signs only coins of the given policy. The command shows the payments
