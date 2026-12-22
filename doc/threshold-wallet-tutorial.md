@@ -362,7 +362,10 @@ Phase 4: a payment from the wallet
 
 **Step 13. Bob proposes a payment.** `propose` asks the server for the unspent coins of the
 address, and makes a transaction that pays all of them to one address, minus the fee. Here
-the money goes back to Bob's transparent address. The result is a *PCZT*, a partially
+the money goes back to Bob's transparent address. To pay only part of the coins, add
+`--value` with a number of zatoshis: the transaction then returns the rest, minus the
+fee, to the address of the threshold wallet as change, and `sign` shows that output as
+change. The result is a *PCZT*, a partially
 created Zcash transaction: a file that holds the transaction and, later, the signatures.
 `propose` needs no key, so any member can run it.
 
