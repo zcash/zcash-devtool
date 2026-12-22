@@ -4,9 +4,14 @@
 //!   It needs no key. It asks a lightwallet server for the unspent coins of the address,
 //!   and gives each input a key origin for the key of each cosigner. With `--value`, it
 //!   pays that value and returns the change to the same address of the threshold wallet.
+//!   It pays a legacy transparent address, or a Unified Address. A payment to the Orchard
+//!   receiver of a Unified Address enters the Ironwood pool, and `propose` creates the
+//!   proof of the Ironwood part.
 //! - `sign` adds the signature of this cosigner to a copy of the PCZT. It finds its key of
 //!   each input by the key origin that names this wallet's seed. It shows the payments
 //!   and the fee, and it signs and writes the signed copy only after the user confirms.
+//!   Before it shows an Ironwood payment, it checks the value and the recipient of the
+//!   payment against the commitments of the Ironwood action.
 //! - `finalize` merges the signed copies and makes the transaction when enough cosigners
 //!   have signed. It writes the transaction to a file. With `--broadcast` it also submits
 //!   it to a lightwallet server; without it, `bonsai broadcast` submits the file.
@@ -27,9 +32,9 @@ use clap::Args;
 use pczt::{
     Pczt,
     roles::{
-        combiner::Combiner, creator::Creator, io_finalizer::IoFinalizer, signer::Signer,
-        spend_finalizer::SpendFinalizer, tx_extractor::TransactionExtractor, updater::Updater,
-        verifier::Verifier,
+        combiner::Combiner, creator::Creator, io_finalizer::IoFinalizer, prover::Prover,
+        signer::Signer, spend_finalizer::SpendFinalizer, tx_extractor::TransactionExtractor,
+        updater::Updater, verifier::Verifier,
     },
 };
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
@@ -46,11 +51,17 @@ use transparent::{
     },
     pczt::PqKeyOrigin as PcztKeyOrigin,
 };
+use zcash_address::ZcashAddress;
 use zcash_client_backend::proto::service;
-use zcash_keys::{encoding::AddressCodec, keys::transparent::pq::PqKeyIndex};
+use zcash_keys::{
+    address::{Address, UnifiedAddress},
+    encoding::AddressCodec,
+    keys::transparent::pq::PqKeyIndex,
+};
 use zcash_primitives::transaction::{Transaction, builder::PcztResult, fees::zip317};
 use zcash_protocol::{
     consensus::{BlockHeight, NetworkConstants, NetworkUpgrade, Parameters},
+    memo::MemoBytes,
     value::Zatoshis,
 };
 use zcash_script::script;
@@ -66,8 +77,12 @@ use super::{
     with_store,
 };
 use crate::{
-    commands::wallet::bonsai::{
-        BroadcastArgs, bonsai_builder, check_dust_outputs, export_transaction,
+    commands::{
+        pczt::prove::orchard_proving_key,
+        wallet::bonsai::{
+            BroadcastArgs, SpendDestination, bonsai_builder, check_dust_outputs,
+            export_transaction, spend_destination,
+        },
     },
     config::WalletConfig,
     data::Network,
@@ -91,9 +106,6 @@ pub(crate) enum SpendError {
     /// A coin does not belong to the address at the given index of the policy.
     #[error("a coin is not a coin of the address at index {0} of this policy")]
     CoinNotOfAddress(u32),
-    /// The recipient is not a legacy transparent address of the wallet's network.
-    #[error("the recipient is not a legacy transparent address of this network")]
-    InvalidRecipient,
     /// NU8 is not active at the target height.
     #[error("NU8 is not active at the target height")]
     Nu8NotActive,
@@ -121,10 +133,35 @@ pub(crate) enum SpendError {
     /// The PCZT has no post-quantum input.
     #[error("the PCZT has no post-quantum input")]
     NoPqInput,
-    /// The PCZT has a Sapling, Orchard or Ironwood part. `sign` cannot show it, so it
-    /// does not sign.
-    #[error("the PCZT has a shielded part, which this command cannot show; it does not sign")]
+    /// The PCZT has a Sapling or Orchard part. `sign` cannot show it, so it does not sign.
+    #[error(
+        "the PCZT has a Sapling or Orchard part, which this command cannot show; it does not sign"
+    )]
     ShieldedPart,
+    /// An action of the Ironwood part spends a note of non-zero value, or does not state
+    /// the value of its spent note. `sign` shows only payments into Ironwood, so it does
+    /// not sign.
+    #[error(
+        "Ironwood action {0} spends a note of non-zero or unstated value; this wallet does not sign it"
+    )]
+    IronwoodSpend(usize),
+    /// The value or the recipient that an Ironwood action states does not match the
+    /// commitments of the action, or the PCZT omits them.
+    #[error(
+        "the value or the recipient of Ironwood action {action} does not match its commitments ({reason}); this wallet does not sign it"
+    )]
+    IronwoodUnverified {
+        /// The position of the action in the Ironwood part.
+        action: usize,
+        /// The check that failed, as the orchard crate reports it.
+        reason: String,
+    },
+    /// The user-facing address of an Ironwood output is not a Unified Address whose
+    /// Orchard receiver is the recipient of the output.
+    #[error(
+        "the address that the PCZT shows for Ironwood action {0} is not the recipient of the output; this wallet does not sign it"
+    )]
+    IronwoodAddressMismatch(usize),
     /// The sum of the values of the inputs or the outputs is too large.
     #[error("the sum of the values in the PCZT is too large")]
     ValueOverflow,
@@ -360,15 +397,118 @@ fn change_index(
         .map(|coin| coin.index)
 }
 
+/// The Ironwood payments of `pczt`, after a check of each one against the commitments of
+/// its action.
+///
+/// - Preconditions: none.
+/// - Inputs: `pczt` is the PCZT to sign, on `network`.
+/// - Outputs: the payments with a non-zero value. An Ironwood output of zero value moves
+///   no money, so the list omits it. [`SpendError::IronwoodSpend`] if an action spends a
+///   note of non-zero or unstated value. [`SpendError::IronwoodUnverified`] if the value
+///   commitment of an action does not match the stated values, or if the note commitment
+///   of its output does not match the stated recipient and value.
+///   [`SpendError::IronwoodAddressMismatch`] if the user-facing address of an output is
+///   not a Unified Address whose Orchard receiver is the recipient. [`SpendError::Pczt`]
+///   if librustzcash cannot read the Ironwood part.
+/// - Side effects: none.
+///
+/// Without a user-facing address, the payment shows a Unified Address with the Orchard
+/// receiver of the output alone.
+fn ironwood_payments<P: Parameters>(
+    pczt: &Pczt,
+    network: &P,
+) -> Result<Vec<ShownOutput>, SpendError> {
+    if pczt.ironwood().actions().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut payments = Ok(Vec::new());
+    Verifier::new(pczt.clone())
+        .map_err(pczt_error("checking the PCZT"))?
+        .with_ironwood::<std::convert::Infallible, _>(|bundle| {
+            payments = bundle
+                .actions()
+                .iter()
+                .enumerate()
+                .map(|(position, action)| ironwood_payment(position, action, network))
+                .filter_map(Result::transpose)
+                .collect();
+            Ok(())
+        })
+        .map_err(pczt_error("reading the Ironwood part"))?;
+    payments
+}
+
+/// The payment of one Ironwood action, after the checks that [`ironwood_payments`] lists.
+///
+/// - Preconditions: none.
+/// - Inputs: `position` is the position of `action` in the Ironwood part.
+/// - Outputs: `None` if the output has zero value, or the payment. The errors of
+///   [`ironwood_payments`] for this action.
+/// - Side effects: none.
+fn ironwood_payment<P: Parameters>(
+    position: usize,
+    action: &orchard::pczt::Action,
+    network: &P,
+) -> Result<Option<ShownOutput>, SpendError> {
+    if action.spend().value().map(|v| v.inner()) != Some(0) {
+        return Err(SpendError::IronwoodSpend(position));
+    }
+    let unverified = |error: orchard::pczt::VerifyError| SpendError::IronwoodUnverified {
+        action: position,
+        reason: format!("{error:?}"),
+    };
+    action.verify_cv_net().map_err(unverified)?;
+    action
+        .output()
+        .verify_note_commitment(action.spend())
+        .map_err(unverified)?;
+    // Both checks passed, so the PCZT states the recipient and the value.
+    let (Some(recipient), Some(value)) = (action.output().recipient(), action.output().value())
+    else {
+        return Err(unverified(orchard::pczt::VerifyError::MissingValue));
+    };
+    if value.inner() == 0 {
+        return Ok(None);
+    }
+    let shown = match action.output().user_address() {
+        Some(encoded) => {
+            let names_recipient = ZcashAddress::try_from_encoded(encoded)
+                .ok()
+                .and_then(|address| {
+                    address
+                        .convert_if_network::<Address>(network.network_type())
+                        .ok()
+                })
+                .is_some_and(|address| match address {
+                    Address::Unified(ua) => ua.orchard() == Some(recipient),
+                    _ => false,
+                });
+            if !names_recipient {
+                return Err(SpendError::IronwoodAddressMismatch(position));
+            }
+            encoded.clone()
+        }
+        None => UnifiedAddress::from_receivers(Some(*recipient), None, None, None, None)
+            .map(|ua| ua.encode(network))
+            .ok_or(SpendError::IronwoodAddressMismatch(position))?,
+    };
+    Ok(Some(ShownOutput::Payment {
+        recipient: format!("{shown} (Ironwood)"),
+        value: value.inner(),
+    }))
+}
+
 /// The outputs of `pczt` and its fee in zatoshis, as `sign` shows them.
 ///
 /// ZIP 48 tells a signer to show every output that is not change as a payment.
 /// [`change_index`] says which post-quantum outputs are change. `spent` holds the coins of
-/// the policy that the PCZT spends.
+/// the policy that the PCZT spends. [`ironwood_payments`] checks and lists the Ironwood
+/// payments.
 ///
 /// # Errors
 ///
-/// - [`SpendError::ShieldedPart`] if the PCZT has a Sapling, Orchard or Ironwood part.
+/// - [`SpendError::ShieldedPart`] if the PCZT has a Sapling or Orchard part.
+/// - The errors of [`ironwood_payments`].
 /// - [`SpendError::ValueOverflow`] if a sum of values is too large.
 /// - [`SpendError::OutputsExceedInputs`] if the outputs spend more than the inputs.
 fn shown_outputs<P: Parameters>(
@@ -379,10 +519,10 @@ fn shown_outputs<P: Parameters>(
     if !pczt.sapling().spends().is_empty()
         || !pczt.sapling().outputs().is_empty()
         || !pczt.orchard().actions().is_empty()
-        || !pczt.ironwood().actions().is_empty()
     {
         return Err(SpendError::ShieldedPart);
     }
+    let ironwood = ironwood_payments(pczt, network)?;
     let bundle = pczt.transparent();
     let inputs = sum_values(
         bundle
@@ -391,12 +531,17 @@ fn shown_outputs<P: Parameters>(
             .map(|input| *input.value())
             .chain(bundle.pq_inputs().iter().map(|input| *input.value())),
     )?;
+    // Every Ironwood spend has zero value, so the Ironwood payments are the value that
+    // enters the Ironwood pool.
     let outputs = sum_values(
         bundle
             .outputs()
             .iter()
             .map(|output| *output.value())
-            .chain(bundle.pq_outputs().iter().map(|output| *output.value())),
+            .chain(bundle.pq_outputs().iter().map(|output| *output.value()))
+            .chain(ironwood.iter().map(|payment| match payment {
+                ShownOutput::Payment { value, .. } | ShownOutput::Change { value, .. } => *value,
+            })),
     )?;
     let fee = inputs
         .checked_sub(outputs)
@@ -434,6 +579,7 @@ fn shown_outputs<P: Parameters>(
             },
         });
     }
+    shown.extend(ironwood);
     Ok((shown, fee))
 }
 
@@ -464,9 +610,16 @@ pub(crate) struct Propose {
     /// The index of the address that holds the coins.
     #[arg(long, default_value_t = 0)]
     index: u32,
-    /// The legacy transparent address that receives the payment.
+    /// The address that receives the payment: a legacy transparent address, or a Unified
+    /// Address. A payment to a Unified Address goes to its Orchard receiver, and enters the
+    /// Ironwood pool. Without an Orchard receiver, it goes to the legacy transparent receiver.
     #[arg(long)]
     address: String,
+    /// Allow a payment to the legacy transparent receiver of a Unified Address that has a
+    /// Sapling receiver and no Orchard receiver. A Bonsai input cannot pay a Sapling
+    /// receiver.
+    #[arg(long)]
+    allow_transparent_fallback: bool,
     /// The value in zatoshis to pay to the address. The change goes back to the address
     /// of the threshold wallet at `--index`. Without this option, the address receives
     /// the value of all coins, minus the fee.
@@ -492,6 +645,16 @@ fn parse_payment_value(text: &str) -> Result<Zatoshis, SpendError> {
         .and_then(|value| Zatoshis::from_u64(value).ok())
         .filter(|value| *value > Zatoshis::ZERO)
         .ok_or(SpendError::InvalidPaymentValue)
+}
+
+/// The recipient of a payment that `propose` makes.
+struct Recipient {
+    /// The output that receives the payment.
+    destination: SpendDestination,
+    /// The expiry height of the Unified Address, if the address has one.
+    expiry: Option<BlockHeight>,
+    /// The address as the user gave it. `sign` shows it for an Ironwood payment.
+    encoded: String,
 }
 
 /// The value that `propose` pays to the recipient.
@@ -542,15 +705,16 @@ impl Proposal {
     }
 }
 
-/// Builds the PCZT that spends `coins` to `destination`, with the fee of ZIP 317.
+/// Builds the PCZT that spends `coins` and pays `recipient`, with the fee of ZIP 317.
 ///
 /// - Preconditions: none.
 /// - Inputs: `coins` holds the outpoint and the value of each coin to spend. Each coin
 ///   is a coin of the address at `index` of `policy`. `target` is the height of the block
 ///   that the transaction is for, on `network`. `amount` is the value to pay to
-///   `destination`. With [`PaymentAmount::Exactly`], the PCZT returns the rest of the
+///   `recipient`. With [`PaymentAmount::Exactly`], the PCZT returns the rest of the
 ///   coins, minus the fee, to the address at `index` of `policy`. It has no change output
-///   if the rest is zero.
+///   if the rest is zero. For an Ironwood recipient, the PCZT holds the proof of the
+///   Ironwood part, and the output holds the address that the user gave.
 /// - Outputs: the PCZT, with a key origin for the key of each cosigner on every input,
 ///   and its amounts. [`SpendError::ValueOverflow`] if the sum of the coins is too large.
 ///   [`SpendError::CoinTooSmall`] if the coins cannot pay the fee and a positive payment
@@ -558,14 +722,15 @@ impl Proposal {
 ///   cannot pay the value and the fee for [`PaymentAmount::Exactly`]. An error if the
 ///   payment or the change is below the dust minimum that Zebra relays.
 ///   [`SpendError::Pczt`] if librustzcash refuses a step.
-/// - Side effects: none.
+/// - Side effects: none. For an Ironwood recipient, building the proving key and the proof
+///   takes several seconds.
 fn build_proposal(
     network: Network,
     target: BlockHeight,
     policy: &Policy,
     index: PqKeyIndex,
     coins: &[(OutPoint, Zatoshis)],
-    destination: &TransparentAddress,
+    recipient: &Recipient,
     amount: PaymentAmount,
 ) -> anyhow::Result<Proposal> {
     let body =
@@ -584,12 +749,25 @@ fn build_proposal(
     }
 
     let rule = zip317::FeeRule::standard();
+    let ironwood = matches!(recipient.destination, SpendDestination::Ironwood(_));
     let prepare = |payment, change: Option<Zatoshis>| -> anyhow::Result<_> {
-        let mut builder = bonsai_builder(network, target, None, false)?;
+        let mut builder = bonsai_builder(network, target, recipient.expiry, ironwood)?;
         for input in &inputs {
             builder.add_transparent_pq_input(input.clone());
         }
-        builder.add_transparent_output(destination, payment)?;
+        match &recipient.destination {
+            SpendDestination::Transparent(address) => {
+                builder.add_transparent_output(address, payment)?;
+            }
+            SpendDestination::Ironwood(address) => {
+                builder.add_ironwood_output::<zip317::FeeError>(
+                    None,
+                    *address,
+                    payment,
+                    MemoBytes::empty(),
+                )?;
+            }
+        }
         if let Some(change) = change {
             builder.add_transparent_pq_output(pq::Output::new(
                 change,
@@ -653,15 +831,76 @@ fn build_proposal(
         })
         .map_err(pczt_error("adding the key origins"))?
         .finish();
-    let pczt = IoFinalizer::new(with_origins)
+    let updated = match &recipient.destination {
+        SpendDestination::Transparent(_) => with_origins,
+        SpendDestination::Ironwood(address) => {
+            with_user_address(with_origins, address, payment, &recipient.encoded)?
+        }
+    };
+    let finalized = IoFinalizer::new(updated)
         .finalize_io(UnwrapErr(SysRng))
         .map_err(pczt_error("finalizing the inputs and outputs"))?;
+    let pczt = if ironwood {
+        let branch_id = *finalized.global().consensus_branch_id();
+        let proving_key = orchard_proving_key(branch_id)?;
+        Prover::new(finalized)
+            .map_err(pczt_error("checking the PCZT before proving"))?
+            .create_ironwood_proof(UnwrapErr(SysRng), &proving_key)
+            .map_err(pczt_error("creating the Ironwood proof"))?
+            .finish()
+    } else {
+        finalized
+    };
     Ok(Proposal {
         pczt,
         total,
         payment,
         fee,
     })
+}
+
+/// Records `encoded` as the user-facing address of the Ironwood output that pays `value`
+/// to `address`.
+///
+/// - Preconditions: none.
+/// - Inputs: `pczt` holds an Ironwood output of `value` to `address`. `encoded` is the
+///   address as the user gave it.
+/// - Outputs: the PCZT with the user-facing address on that output.
+///   [`SpendError::Pczt`] if the PCZT has no such output, or if librustzcash refuses the
+///   update.
+/// - Side effects: none.
+fn with_user_address(
+    pczt: Pczt,
+    address: &orchard::Address,
+    value: Zatoshis,
+    encoded: &str,
+) -> Result<Pczt, SpendError> {
+    let mut position = None;
+    let pczt = Verifier::new(pczt)
+        .map_err(pczt_error("checking the new PCZT"))?
+        .with_ironwood::<std::convert::Infallible, _>(|bundle| {
+            position = bundle.actions().iter().position(|action| {
+                action.output().recipient().as_ref() == Some(address)
+                    && action.output().value().map(|v| v.inner()) == Some(value.into_u64())
+            });
+            Ok(())
+        })
+        .map_err(pczt_error("reading the Ironwood part"))?
+        .finish();
+    let position = position.ok_or(SpendError::Pczt {
+        step: "finding the Ironwood payment",
+        reason: "no Ironwood output pays the recipient".to_owned(),
+    })?;
+    Ok(Updater::new(pczt)
+        .map_err(pczt_error("checking the new PCZT"))?
+        .update_ironwood_with(|mut updater| {
+            updater.update_action_with(position, |mut action| {
+                action.set_output_user_address(encoded.to_owned());
+                Ok(())
+            })
+        })
+        .map_err(pczt_error("adding the address of the Ironwood payment"))?
+        .finish())
 }
 
 impl Propose {
@@ -684,8 +923,6 @@ impl Propose {
         let index = address_index(&policy, self.index)?;
         let group_address =
             address(&policy, index).ok_or(MultisigError::NoAddressAtIndex(self.index))?;
-        let destination = TransparentAddress::decode(&network, &self.address)
-            .map_err(|_| SpendError::InvalidRecipient)?;
 
         let mut client = self.connection.connect(network, wallet_dir).await?;
         let info = client
@@ -704,6 +941,17 @@ impl Propose {
         if !network.is_nu_active(NetworkUpgrade::Nu8, target) {
             return Err(SpendError::Nu8NotActive.into());
         }
+        let (destination, expiry) = spend_destination(
+            network,
+            &self.address,
+            target,
+            self.allow_transparent_fallback,
+        )?;
+        let recipient = Recipient {
+            destination,
+            expiry,
+            encoded: self.address.clone(),
+        };
         let reported = client
             .get_address_utxos(service::GetAddressUtxosArg {
                 addresses: vec![group_address],
@@ -723,15 +971,7 @@ impl Propose {
         let amount = self
             .value
             .map_or(PaymentAmount::AllCoins, PaymentAmount::Exactly);
-        let proposal = build_proposal(
-            network,
-            target,
-            &policy,
-            index,
-            &coins,
-            &destination,
-            amount,
-        )?;
+        let proposal = build_proposal(network, target, &policy, index, &coins, &recipient, amount)?;
         println!(
             "Spends {} coin(s) with {} zatoshis at index {} of the threshold wallet {}.\nPays {} zatoshis to {}",
             coins.len(),
@@ -1015,9 +1255,10 @@ mod tests {
 
     use super::{
         Confirmation, ConfirmedInAdvance, OutPoint, PUBLIC_KEY_BYTES, PaymentAmount, PcztKeyOrigin,
-        ShownOutput, SpendError, SpentCoin, Zatoshis, ask, build_proposal, change_index,
-        finalize_copies, input_key_origins, own_key_of_input, parse_payment_value, read_pczt,
-        server_coin, service, shown_outputs, sign_to_file,
+        Recipient, ShownOutput, SpendDestination, SpendError, SpentCoin, UnifiedAddress, Updater,
+        Zatoshis, ask, build_proposal, change_index, finalize_copies, input_key_origins,
+        own_key_of_input, parse_payment_value, read_pczt, server_coin, service, shown_outputs,
+        sign_to_file,
     };
     use crate::commands::wallet::bonsai::multisig::{
         CosignerKeys, Policy, WalletSeed, address_commitment,
@@ -1043,6 +1284,41 @@ mod tests {
     /// The legacy address that the test proposals pay to.
     const RECIPIENT: TransparentAddress = TransparentAddress::PublicKeyHash([7; 20]);
 
+    /// [`RECIPIENT`] as the recipient of a proposal.
+    fn transparent_recipient() -> Recipient {
+        Recipient {
+            destination: SpendDestination::Transparent(RECIPIENT),
+            expiry: None,
+            encoded: RECIPIENT.encode(&Network::Test),
+        }
+    }
+
+    /// An Orchard address, and a Unified Address on Testnet that holds it.
+    fn orchard_recipient(seed_byte: u8) -> (orchard::Address, String) {
+        let key = orchard::keys::SpendingKey::from_bytes([seed_byte; 32]).unwrap();
+        let address = orchard::keys::FullViewingKey::from(&key)
+            .address_at(0u32, orchard::keys::Scope::External);
+        let encoded = UnifiedAddress::from_receivers(Some(address), None, None, None, None)
+            .unwrap()
+            .encode(&Network::Test);
+        (address, encoded)
+    }
+
+    /// The coins that a PCZT spends, as `sign` records them: each one at index 0 of the
+    /// policy.
+    fn spent_at_index_0(pczt: &Pczt) -> Vec<SpentCoin> {
+        pczt.transparent()
+            .pq_inputs()
+            .iter()
+            .map(|input| SpentCoin {
+                index: PqKeyIndex::ZERO,
+                format: *input.format(),
+                scheme: *input.scheme(),
+                commitment: *input.commitment(),
+            })
+            .collect()
+    }
+
     /// A PCZT that spends one coin of 1 ZEC at the address at index 0 of `policy` to
     /// [`RECIPIENT`], on Testnet at the activation height of NU8.
     fn proposal(policy: &Policy) -> Pczt {
@@ -1059,7 +1335,7 @@ mod tests {
             policy,
             PqKeyIndex::ZERO,
             &[coin],
-            &RECIPIENT,
+            &transparent_recipient(),
             PaymentAmount::AllCoins,
         )
         .unwrap()
@@ -1196,6 +1472,52 @@ mod tests {
             assert_eq!(bundle.vout().len(), 1);
             assert_eq!(bundle.vout()[0].recipient_address(), Some(RECIPIENT));
         }
+    }
+
+    #[test]
+    fn a_2_of_3_spend_to_ironwood_signs_and_finalizes() {
+        let policy = derived_policy(2, 3);
+        let target = Network::Test
+            .activation_height(NetworkUpgrade::Nu8)
+            .unwrap();
+        let coin = (
+            OutPoint::new([5; 32], 1),
+            Zatoshis::const_from_u64(100_000_000),
+        );
+        let (orchard_address, encoded) = orchard_recipient(7);
+        let pczt = build_proposal(
+            Network::Test,
+            target,
+            &policy,
+            PqKeyIndex::ZERO,
+            &[coin],
+            &Recipient {
+                destination: SpendDestination::Ironwood(orchard_address),
+                expiry: None,
+                encoded,
+            },
+            PaymentAmount::AllCoins,
+        )
+        .unwrap()
+        .pczt;
+        let directory = tempfile::tempdir().unwrap();
+        let signed: Vec<Pczt> = (1..=2)
+            .map(|seed_byte| {
+                let out = directory.path().join(format!("{seed_byte}.pczt"));
+                sign_to_file(
+                    &wallet(seed_byte),
+                    &policy,
+                    pczt.clone(),
+                    &mut ConfirmedInAdvance,
+                    &out,
+                )
+                .unwrap();
+                read_pczt(&out).unwrap()
+            })
+            .collect();
+        let tx = finalize_copies(signed).unwrap();
+        assert!(tx.transparent_bundle().unwrap().vout().is_empty());
+        assert!(tx.ironwood_bundle().is_some());
     }
 
     #[test]
@@ -1408,7 +1730,7 @@ mod tests {
             &policy,
             PqKeyIndex::ZERO,
             &[coin],
-            &RECIPIENT,
+            &transparent_recipient(),
             PaymentAmount::Exactly(payment),
         )
         .unwrap();
@@ -1420,18 +1742,7 @@ mod tests {
         );
 
         // `sign` shows the payment, and shows the output to the spent address as change.
-        let spent: Vec<SpentCoin> = proposal
-            .pczt
-            .transparent()
-            .pq_inputs()
-            .iter()
-            .map(|input| SpentCoin {
-                index: PqKeyIndex::ZERO,
-                format: *input.format(),
-                scheme: *input.scheme(),
-                commitment: *input.commitment(),
-            })
-            .collect();
+        let spent = spent_at_index_0(&proposal.pczt);
         let (outputs, fee) = shown_outputs(&proposal.pczt, &spent, &Network::Test).unwrap();
         assert_eq!(fee, proposal.fee.into_u64());
         assert_eq!(outputs.len(), 2);
@@ -1461,7 +1772,7 @@ mod tests {
             &policy,
             PqKeyIndex::ZERO,
             &[coin],
-            &RECIPIENT,
+            &transparent_recipient(),
             PaymentAmount::Exactly(Zatoshis::const_from_u64(100_000_000)),
         )
         .err()
@@ -1493,7 +1804,7 @@ mod tests {
                 &policy,
                 PqKeyIndex::ZERO,
                 std::slice::from_ref(&coin),
-                &RECIPIENT,
+                &transparent_recipient(),
                 PaymentAmount::Exactly(Zatoshis::const_from_u64(payment)),
             )
         };
@@ -1521,5 +1832,75 @@ mod tests {
                 Err(SpendError::InvalidPaymentValue)
             );
         }
+    }
+
+    #[test]
+    fn a_proposal_to_a_unified_address_pays_its_orchard_receiver_in_ironwood() {
+        let policy = vector_policy();
+        let target = Network::Test
+            .activation_height(NetworkUpgrade::Nu8)
+            .unwrap();
+        let coin = (
+            OutPoint::new([5; 32], 1),
+            Zatoshis::const_from_u64(100_000_000),
+        );
+        let (orchard_address, encoded) = orchard_recipient(7);
+        let payment = Zatoshis::const_from_u64(30_000_000);
+        let proposal = build_proposal(
+            Network::Test,
+            target,
+            &policy,
+            PqKeyIndex::ZERO,
+            &[coin],
+            &Recipient {
+                destination: SpendDestination::Ironwood(orchard_address),
+                expiry: None,
+                encoded: encoded.clone(),
+            },
+            PaymentAmount::Exactly(payment),
+        )
+        .unwrap();
+        assert!(proposal.pczt.transparent().outputs().is_empty());
+        assert!(!proposal.pczt.ironwood().actions().is_empty());
+        assert!(proposal.pczt.ironwood().zkproof().is_some());
+
+        // `sign` shows the Ironwood payment with the address that the user gave, the
+        // change, and a fee that counts the value that enters Ironwood.
+        let spent = spent_at_index_0(&proposal.pczt);
+        let (outputs, fee) = shown_outputs(&proposal.pczt, &spent, &Network::Test).unwrap();
+        assert_eq!(fee, proposal.fee.into_u64());
+        assert_eq!(outputs.len(), 2);
+        assert!(outputs.contains(&ShownOutput::Payment {
+            recipient: format!("{encoded} (Ironwood)"),
+            value: payment.into_u64(),
+        }));
+        assert!(outputs.contains(&ShownOutput::Change {
+            index: 0,
+            value: proposal.change().into_u64(),
+        }));
+
+        // `sign` refuses a PCZT that shows another address for the payment.
+        let (_, other) = orchard_recipient(8);
+        let position = proposal
+            .pczt
+            .ironwood()
+            .actions()
+            .iter()
+            .position(|action| action.output().user_address().is_some())
+            .unwrap();
+        let relabelled = Updater::new(proposal.pczt)
+            .unwrap()
+            .update_ironwood_with(|mut updater| {
+                updater.update_action_with(position, |mut action| {
+                    action.set_output_user_address(other);
+                    Ok(())
+                })
+            })
+            .unwrap()
+            .finish();
+        assert_eq!(
+            shown_outputs(&relabelled, &spent, &Network::Test),
+            Err(SpendError::IronwoodAddressMismatch(position))
+        );
     }
 }

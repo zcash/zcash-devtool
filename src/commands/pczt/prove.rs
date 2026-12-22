@@ -23,6 +23,30 @@ use zip32::fingerprint::SeedFingerprint;
 
 use crate::{config::WalletConfig, error::Error, parse_hex};
 
+/// Builds the proving key of the Orchard circuit for a PCZT. On every branch where the
+/// Ironwood pool exists, the Orchard and Ironwood bundles use one circuit, so the key also
+/// proves an Ironwood bundle.
+///
+/// - Preconditions: none.
+/// - Inputs: `raw_branch_id` is the consensus branch ID of the PCZT.
+/// - Outputs: the proving key for the circuit version of that branch. An error if the
+///   branch ID is unknown, or if the branch does not support Orchard.
+/// - Side effects: none. Building the key takes several seconds.
+pub(crate) fn orchard_proving_key(
+    raw_branch_id: u32,
+) -> anyhow::Result<orchard::circuit::ProvingKey> {
+    let branch_id = zcash_protocol::consensus::BranchId::try_from(raw_branch_id)
+        .map_err(|_| anyhow!("PCZT has an unknown consensus branch ID"))?;
+    let version = zcash_primitives::transaction::components::orchard::bundle_version_for_branch(
+        branch_id,
+        orchard::ValuePool::Orchard,
+    )
+    .ok_or_else(|| anyhow!("PCZT's consensus branch {branch_id:?} does not support Orchard"))?;
+    Ok(orchard::circuit::ProvingKey::build(
+        version.circuit_version(),
+    ))
+}
+
 // Options accepted for the `pczt prove` command
 #[derive(Debug, Args)]
 pub(crate) struct Command {
@@ -240,18 +264,7 @@ impl Command {
         let needs_orchard = prover_role.requires_orchard_proof();
         let needs_ironwood = prover_role.requires_ironwood_proof();
         if needs_orchard || needs_ironwood {
-            let branch_id = zcash_protocol::consensus::BranchId::try_from(raw_branch_id)
-                .map_err(|_| anyhow!("PCZT has an unknown consensus branch ID"))?;
-            let pk = orchard::circuit::ProvingKey::build(
-                zcash_primitives::transaction::components::orchard::bundle_version_for_branch(
-                    branch_id,
-                    orchard::ValuePool::Orchard,
-                )
-                .ok_or_else(|| {
-                    anyhow!("PCZT's consensus branch {branch_id:?} does not support Orchard")
-                })?
-                .circuit_version(),
-            );
+            let pk = orchard_proving_key(raw_branch_id)?;
             if needs_orchard {
                 prover_role = prover_role
                     .create_orchard_proof(UnwrapErr(SysRng), &pk)

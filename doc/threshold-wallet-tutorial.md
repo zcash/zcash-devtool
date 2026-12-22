@@ -365,7 +365,9 @@ address, and makes a transaction that pays all of them to one address, minus the
 the money goes back to Bob's transparent address. To pay only part of the coins, add
 `--value` with a number of zatoshis: the transaction then returns the rest, minus the
 fee, to the address of the threshold wallet as change, and `sign` shows that output as
-change. The result is a *PCZT*, a partially
+change. `--address` also accepts a Unified Address: the payment then goes to its Orchard
+receiver and enters the Ironwood pool. `propose` creates the proof of the Ironwood part,
+which takes a few seconds. The result is a *PCZT*, a partially
 created Zcash transaction: a file that holds the transaction and, later, the signatures.
 `propose` needs no key, so any member can run it.
 
