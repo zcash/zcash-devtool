@@ -4,6 +4,7 @@
 use clap::Args;
 
 pub(crate) mod error;
+pub(crate) mod keys;
 pub(crate) mod recipient;
 pub(crate) mod resolve;
 pub(crate) mod settle;
