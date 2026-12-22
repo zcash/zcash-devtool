@@ -134,14 +134,14 @@ pub(crate) struct Fund {
     transparent_index: u32,
     /// A wallet-owned coin: TXID:VOUT:ZATOSHIS:SCOPE:INDEX. Repeat for multiple coins
     /// from the selected account. SCOPE is external or internal.
-    #[arg(long, requires_all = ["address", "amount"])]
+    #[arg(long, requires_all = ["address", "value"])]
     input: Vec<LegacyCoin>,
     /// A Unified Address on this network containing the PQ receiver to pay.
     #[arg(long, requires = "input")]
     address: Option<String>,
     /// The exact payment in zatoshis. Change returns to the first input's address.
     #[arg(long, requires = "input", value_parser = parse_payment)]
-    amount: Option<Zatoshis>,
+    value: Option<Zatoshis>,
 }
 
 #[derive(Debug, Args)]
@@ -157,11 +157,11 @@ pub(crate) struct Spend {
     #[arg(long)]
     allow_transparent_fallback: bool,
     /// The coin to spend: TXID:VOUT:ZATOSHIS. VOUT is the transaction-wide output index.
-    #[arg(long, requires = "amount")]
+    #[arg(long, requires = "value")]
     input: Option<ExplicitCoin>,
     /// The exact payment in zatoshis. Change returns to the same PQ receiver.
     #[arg(long, requires = "input", value_parser = parse_payment)]
-    amount: Option<Zatoshis>,
+    value: Option<Zatoshis>,
     /// An amount in zatoshis to remove from circulation as a ZIP 233 (Network
     /// Sustainability Mechanism) donation. The transaction carries it as its ZIP 233 amount,
     /// and the coin pays it in addition to the payment and the fee.
@@ -502,7 +502,7 @@ impl Fund {
         let payment = self.transfer.build(
             network,
             input_value,
-            self.amount,
+            self.value,
             &signing_set,
             &signer,
             |target, value, change| {
@@ -569,7 +569,7 @@ impl Spend {
         self.transfer.build(
             network,
             available,
-            self.amount,
+            self.value,
             &TransparentSigningSet::new(),
             signer,
             |target, value, change| {
@@ -1305,7 +1305,7 @@ mod tests {
             address: String::new(),
             allow_transparent_fallback: false,
             input: None,
-            amount: None,
+            value: None,
             nsm_donation: None,
         };
         let seed = || SeedPqSigner::new(SecretVec::new(vec![7; 32])).unwrap();

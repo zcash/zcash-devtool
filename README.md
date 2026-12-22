@@ -78,11 +78,11 @@ bob_ua=$(zcash-devtool wallet -w "$bob" bonsai address -i "$bob_identity" --key-
 zcash-devtool wallet -w "$bob" bonsai address -i "$bob_identity" --key-index 0 --details
 zcash-devtool wallet -w "$alice" bonsai fund -i "$alice_identity" \
   --input "$txid1:$vout1:$value1:external:0" --input "$txid2:$vout2:$value2:external:1" \
-  --address "$bob_ua" --amount 100000 --target-height "$next_height" --broadcast -s "$server"
+  --address "$bob_ua" --value 100000 --target-height "$next_height" --broadcast -s "$server"
 # After confirmation, get the new height and the PQ outpoint from your node.
 zcash-devtool wallet -w "$bob" bonsai spend -i "$bob_identity" --key-index 0 \
   --input "$fund_txid:$pq_vout:100000" --address "$alice_address" \
-  --amount 20000 --target-height "$next_height" --output bonsai-spend.bin
+  --value 20000 --target-height "$next_height" --output bonsai-spend.bin
 ```
 
 `address` prints a PQ-only Unified Address. `--details` also prints the public key, single-key body and receiver bytes as hex. ZIP 333 supports the external scope; use the same key index and `--key-mode` (`regular` by default, or `high-volume`) to derive and spend.
