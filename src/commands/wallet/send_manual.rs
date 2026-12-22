@@ -4,6 +4,7 @@
 use clap::Args;
 
 pub(crate) mod error;
+pub(crate) mod settle;
 pub(crate) mod spelling;
 
 // Options accepted for the `wallet send-manual` command
