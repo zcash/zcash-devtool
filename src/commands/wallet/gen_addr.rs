@@ -36,8 +36,10 @@ pub(crate) struct Command {
     account_id: Option<Uuid>,
 
     /// A pool for which the address must carry a receiver. Repeat the flag to name
-    /// several pools. The address carries a receiver for each named pool and no others,
-    /// and at least one named pool must be shielded.
+    /// several pools. The address carries a receiver for each named pool and no others.
+    ///
+    /// If `transparent` is the only named pool, the command prints a legacy transparent
+    /// P2PKH address instead of a unified address.
     ///
     /// If unset, the address carries a receiver for each shielded pool that the account's
     /// viewing key supports at the chosen diversifier index, and no transparent receiver.
@@ -67,15 +69,22 @@ impl Command {
         let (ua, _) = db_data
             .get_next_available_address(account.id(), address_request(&self.pools)?)?
             .ok_or_else(|| anyhow!("Account {:?} was not found", account.id()))?;
-        let ua_str = ua.encode(&params);
-        println!("     Address: {ua_str}");
+        let address = if is_transparent_only(&self.pools) {
+            ua.transparent()
+                .and_then(|receiver| receiver.legacy())
+                .map(|legacy| Address::Transparent(*legacy))
+                .ok_or_else(|| anyhow!("The wallet returned an address with no P2PKH receiver"))?
+        } else {
+            Address::from(ua)
+        };
+        let address_str = address.encode(&params);
+        println!("     Address: {address_str}");
 
-        let zaddr = Address::from(ua).to_zcash_address(&params);
-        inspect(zaddr);
+        inspect(address.to_zcash_address(&params));
 
         #[cfg(feature = "qr")]
         if self.display_qr {
-            let code = QrCode::new(ua_str)?;
+            let code = QrCode::new(address_str)?;
             let ua_qr = code
                 .render::<unicode::Dense1x2>()
                 .dark_color(unicode::Dense1x2::Light)
@@ -89,14 +98,32 @@ impl Command {
     }
 }
 
+/// Returns whether `pools` names the transparent pool and no other pool.
+///
+/// - Preconditions: none.
+/// - Inputs: `pools` is the list of `--pool` options, in any order, with repetitions.
+/// - Outputs: `true` if `pools` is not empty and each entry is [`Pool::Transparent`].
+/// - Side effects: none.
+fn is_transparent_only(pools: &[Pool]) -> bool {
+    !pools.is_empty() && pools.iter().all(|pool| *pool == Pool::Transparent)
+}
+
 /// Returns the address request for an address that carries a receiver for each of `pools`
 /// and no others.
 ///
-/// If `pools` is empty, the request allows each shielded receiver and omits the
-/// transparent receiver. Fails if `pools` is not empty and names no shielded pool.
+/// - Preconditions: none.
+/// - Inputs: `pools` is the list of `--pool` options, in any order, with repetitions.
+/// - Outputs: the request. If `pools` is empty, the request allows each shielded receiver
+///   and omits the transparent receiver. If `pools` names only the transparent pool, the
+///   request is [`UnifiedAddressRequest::TRANSPARENT_ONLY`]. An error if librustzcash
+///   refuses the combination of receivers.
+/// - Side effects: none.
 fn address_request(pools: &[Pool]) -> anyhow::Result<UnifiedAddressRequest> {
     if pools.is_empty() {
         return Ok(UnifiedAddressRequest::SHIELDED);
+    }
+    if is_transparent_only(pools) {
+        return Ok(UnifiedAddressRequest::TRANSPARENT_ONLY);
     }
     let requirement = |pool| {
         if pools.contains(&pool) {
@@ -120,7 +147,7 @@ mod tests {
         UnifiedAddressRequest,
     };
 
-    use super::{Pool, address_request};
+    use super::{Pool, address_request, is_transparent_only};
 
     fn requirements(
         pools: &[Pool],
@@ -159,7 +186,14 @@ mod tests {
     }
 
     #[test]
-    fn transparent_only_is_rejected() {
-        assert!(address_request(&[Pool::Transparent]).is_err());
+    fn transparent_alone_requests_only_a_p2pkh_receiver() {
+        assert_eq!(requirements(&[Pool::Transparent]), (Omit, Omit, Require));
+        assert_eq!(
+            requirements(&[Pool::Transparent, Pool::Transparent]),
+            (Omit, Omit, Require)
+        );
+        assert!(is_transparent_only(&[Pool::Transparent]));
+        assert!(!is_transparent_only(&[]));
+        assert!(!is_transparent_only(&[Pool::Transparent, Pool::Sapling]));
     }
 }
