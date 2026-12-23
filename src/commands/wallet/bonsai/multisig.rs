@@ -86,6 +86,16 @@ use crate::data::get_db_paths;
 
 pub(crate) use self::account::ensure_policy_accounts;
 
+/// Fixtures of this module for the tests of other commands.
+#[cfg(test)]
+pub(crate) mod testing {
+    pub(crate) use super::account::{
+        Registration, register,
+        tests::{birthday_height, wallet_with_one_account},
+    };
+    pub(crate) use super::messages::tests::vector_policy;
+}
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
     /// Issue a new multisig account for a threshold wallet, and write its key batch for

@@ -8,11 +8,46 @@ use zcash_client_backend::{
 use zcash_client_sqlite::{WalletDb, util::SystemClock};
 
 use crate::{
-    commands::wallet::bonsai::multisig::recorded_account_count,
+    commands::{own_accounts, wallet::bonsai::multisig::recorded_account_count},
     config::WalletConfig,
     data::{erase_wallet_state, get_db_paths},
     remote::ConnectionArgs,
 };
+
+/// Returns the name and the key source that `reset` gives the account it re-creates from
+/// the seed: those of the first account of the wallet that is not the account of a
+/// threshold wallet.
+///
+/// An account of a threshold wallet holds no key of this wallet, so its name and key source
+/// do not describe the re-created account. If every account is the account of a threshold
+/// wallet, the re-created account gets neither.
+///
+/// - Outputs: the name and the key source. The errors are those of the wallet database,
+///   and a refusal if the wallet has no account.
+/// - Side effects: reads the wallet database.
+fn preserved_account_details<DbT>(
+    db_data: &DbT,
+) -> Result<(Option<String>, Option<String>), anyhow::Error>
+where
+    DbT: WalletRead<AccountId = zcash_client_sqlite::AccountUuid>,
+    DbT::Error: std::error::Error + Sync + Send + 'static,
+{
+    if db_data.get_account_ids()?.is_empty() {
+        return Err(anyhow!("Wallet has no accounts"));
+    }
+    match own_accounts(db_data)?.first() {
+        Some(account_id) => {
+            let account = db_data
+                .get_account(*account_id)?
+                .ok_or(anyhow!("Account missing: {:?}", account_id))?;
+            Ok((
+                account.name().map(String::from),
+                account.source().key_source().map(String::from),
+            ))
+        }
+        None => Ok((None, None)),
+    }
+}
 
 // Options accepted for the `reset` command
 #[derive(Debug, Args)]
@@ -72,17 +107,7 @@ impl Command {
         let (account_name, key_source) = {
             let (_, db_data) = get_db_paths(wallet_dir.as_ref());
             let db_data = WalletDb::for_path(db_data, params, SystemClock, UnwrapErr(SysRng))?;
-
-            let account_id = *db_data
-                .get_account_ids()?
-                .first()
-                .ok_or(anyhow!("Wallet has no accounts"))?;
-
-            let account = db_data.get_account(account_id)?.expect("exists");
-            (
-                account.name().map(String::from),
-                account.source().key_source().map(String::from),
-            )
+            preserved_account_details(&db_data)?
         };
 
         let birthday = super::init::Command::get_wallet_birthday(
@@ -112,5 +137,40 @@ impl Command {
             birthday,
             key_source.as_deref(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use secrecy::SecretVec;
+    use zcash_client_backend::data_api::WalletWrite;
+
+    use super::preserved_account_details;
+    use crate::commands::wallet::bonsai::multisig::testing::{
+        register, vector_policy, wallet_with_one_account,
+    };
+
+    #[test]
+    fn a_reset_keeps_the_details_of_the_first_own_account() {
+        let (mut wallet, own_account, birthday) = wallet_with_one_account();
+        register(&mut wallet, &vector_policy(), &birthday).unwrap();
+
+        // Every account is the account of a threshold wallet: nothing to keep.
+        wallet.delete_account(own_account).unwrap();
+        assert_eq!(preserved_account_details(&wallet).unwrap(), (None, None));
+
+        // The own account comes after the policy account in the order of the wallet.
+        wallet
+            .create_account(
+                "Mine",
+                &SecretVec::new(vec![0u8; 32]),
+                &birthday,
+                Some("mine"),
+            )
+            .unwrap();
+        assert_eq!(
+            preserved_account_details(&wallet).unwrap(),
+            (Some("Mine".to_owned()), Some("mine".to_owned()))
+        );
     }
 }

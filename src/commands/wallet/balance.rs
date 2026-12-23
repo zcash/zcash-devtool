@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use anyhow::anyhow;
 use clap::Args;
 use iso_currency::Currency;
@@ -6,7 +8,7 @@ use rust_decimal::{Decimal, prelude::FromPrimitive};
 use tracing::{info, warn};
 use uuid::Uuid;
 use zcash_client_backend::{
-    data_api::{Account as _, WalletRead, WalletSummary, wallet::ConfirmationsPolicy},
+    data_api::{Account as _, AccountBalance, WalletRead, wallet::ConfirmationsPolicy},
     tor,
 };
 use zcash_client_sqlite::{AccountUuid, WalletDb, error::SqliteClientError};
@@ -103,7 +105,7 @@ impl Command {
                             "name": wallet.name,
                             "required": wallet.policy.required(),
                             "cosigners": wallet.policy.cosigners().len(),
-                            "value": wallet.value(&wallet_summary)?.into_u64(),
+                            "value": wallet.value(wallet_summary.account_balances())?.into_u64(),
                         }))
                     })
                     .collect::<Result<Vec<_>, ThresholdBalanceError>>()?,
@@ -167,7 +169,7 @@ impl Command {
                     "Threshold wallet {} (account {}): {} (needs {} of {} signatures)",
                     wallet.name.as_deref().unwrap_or("without a name"),
                     wallet.account.expose_uuid(),
-                    printer.format(wallet.value(&wallet_summary)?, net),
+                    printer.format(wallet.value(wallet_summary.account_balances())?, net),
                     wallet.policy.required(),
                     wallet.policy.cosigners().len(),
                 );
@@ -191,10 +193,12 @@ enum ThresholdBalanceError {
 
 /// The account of a threshold wallet, as `balance` shows it.
 ///
-/// The account stores the policy of the threshold wallet and watches its addresses. A
-/// coin of the threshold wallet needs the signatures of `required` cosigners, so the
-/// wallet database never counts it as spendable. It counts the coin as value that waits
-/// to become spendable.
+/// The account stores the policy of the threshold wallet and watches its addresses. Its
+/// value is the total balance of the account ([`AccountBalance::total`]), the value that
+/// `wallet balance <UUID>` shows on its "Balance" line. The wallet database files each coin
+/// of the account under one category of the balance, such as value pending spendability or
+/// locked value. The total covers each category except uneconomic value: coins worth no
+/// more than the ZIP 317 marginal fee.
 struct ThresholdWallet {
     account: AccountUuid,
     name: Option<String>,
@@ -202,15 +206,15 @@ struct ThresholdWallet {
 }
 
 impl ThresholdWallet {
-    /// Returns the value of the coins of the threshold wallet that `summary` counts.
+    /// Returns the total value of the coins of the threshold wallet in `balances`, the
+    /// balances of the accounts of a wallet summary.
     fn value(
         &self,
-        summary: &WalletSummary<AccountUuid>,
+        balances: &HashMap<AccountUuid, AccountBalance>,
     ) -> Result<Zatoshis, ThresholdBalanceError> {
-        summary
-            .account_balances()
+        balances
             .get(&self.account)
-            .map(|balance| balance.pq_balance().value_pending_spendability())
+            .map(|balance| balance.total())
             .ok_or(ThresholdBalanceError::NoBalance(self.account))
     }
 }
@@ -287,5 +291,89 @@ impl ValuePrinter {
             }
             ValuePrinter::ZecOnly => format_zec(value, network),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use transparent::bundle::OutPoint;
+    use zcash_client_backend::{
+        data_api::{
+            WalletWrite,
+            locking::{LockOwner, OutputLockStore},
+            wallet::ConfirmationsPolicy,
+        },
+        wallet::{OutputRef, WalletTransparentOutput},
+    };
+    use zcash_keys::keys::transparent::pq::{PqKeyIndex, receiver_output};
+    use zcash_primitives::transaction::TxId;
+    use zcash_protocol::{PoolType, value::Zatoshis};
+
+    use super::{PqWalletPolicy, ThresholdWallet};
+    use crate::commands::wallet::bonsai::multisig::testing::{
+        Registration, birthday_height, register, vector_policy, wallet_with_one_account,
+    };
+
+    #[test]
+    fn a_threshold_wallet_shows_the_balance_of_its_account() {
+        let (mut wallet, _, birthday) = wallet_with_one_account();
+        let policy = vector_policy();
+        let Registration::Imported(account) = register(&mut wallet, &policy, &birthday).unwrap()
+        else {
+            panic!("the first call adds the policy account");
+        };
+        let wallet_policy = PqWalletPolicy::try_from(&policy).unwrap();
+
+        // Two coins at the address at key index 1 of the policy, mined at the chain tip.
+        let receiver = wallet_policy
+            .receiver(PqKeyIndex::from_u32(1).unwrap())
+            .unwrap();
+        for (txid, value) in [([1; 32], 60_000_000), ([2; 32], 30_000_000)] {
+            let coin = WalletTransparentOutput::from_pq_coin(
+                OutPoint::new(txid, 0),
+                receiver_output(&receiver, Zatoshis::const_from_u64(value)),
+                Some(birthday_height()),
+                None,
+                None,
+                None,
+            );
+            wallet.put_received_transparent_utxo(&coin).unwrap();
+        }
+        // A pending proposal locks the second coin.
+        wallet
+            .lock_outputs(
+                &[OutputRef::new(
+                    TxId::from_bytes([2; 32]),
+                    PoolType::Transparent,
+                    0,
+                )],
+                LockOwner::new([9; 32]),
+                birthday_height() + 100,
+            )
+            .unwrap();
+
+        let summary = wallet
+            .get_wallet_snapshot(ConfirmationsPolicy::MIN)
+            .unwrap()
+            .unwrap();
+        let balance = &summary.account_balances()[&account];
+        assert_eq!(
+            balance.pq_balance().value_pending_spendability(),
+            Zatoshis::const_from_u64(60_000_000)
+        );
+        assert_eq!(
+            balance.pq_balance().locked_value(),
+            Zatoshis::const_from_u64(30_000_000)
+        );
+
+        // The value is that of the "Balance" line of the account: both coins.
+        let threshold_wallet = ThresholdWallet {
+            account,
+            name: None,
+            policy: wallet_policy,
+        };
+        let value = threshold_wallet.value(summary.account_balances()).unwrap();
+        assert_eq!(value, Zatoshis::const_from_u64(90_000_000));
+        assert_eq!(value, balance.total());
     }
 }

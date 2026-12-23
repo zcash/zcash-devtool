@@ -271,15 +271,21 @@ where
 /// account, so the next `wallet sync` scans the blocks from the birthday of the wallet
 /// again.
 ///
+/// A policy that cannot be registered does not stop the others: the function reports it
+/// and goes on (see [`register_each`]). The scan of the accounts of the wallet does not
+/// need any policy account, so `wallet sync` also scans after this function fails.
+///
 /// - Inputs: `wallet` is the wallet database in `wallet_dir`, on `network`. `client` is
 ///   the server that gives the state of the chain before the birthday.
-/// - Outputs: nothing. The errors are those of [`register`],
-///   [`RegistrationError::NoWalletBirthday`], [`RegistrationError::Store`], and the
-///   errors of the server.
+/// - Outputs: nothing. The errors are those that concern every policy:
+///   [`RegistrationError::NoWalletBirthday`], [`RegistrationError::Store`],
+///   [`RegistrationError::Wallet`], and the errors of the server.
 /// - Side effects: reads the tables of devtool. If a policy is not registered, it asks
 ///   the server for the state of the chain before the birthday, which shows the birthday
 ///   to the server, registers the policy, and writes one line to the standard error
-///   stream. If every policy is registered, it makes no request and writes nothing.
+///   stream. It writes one line to the standard error stream for each policy that it
+///   cannot register. If every policy is registered, it makes no request and writes
+///   nothing.
 pub(crate) async fn ensure_policy_accounts<W>(
     wallet: &mut W,
     network: Network,
@@ -297,11 +303,12 @@ where
     };
     let mut unregistered = Vec::new();
     for stored in &accepted {
-        match policy_account(wallet, stored.policy())? {
-            PolicyAccount::Complete(_) => {}
-            PolicyAccount::Missing | PolicyAccount::OtherKeys(_) => {
+        match policy_account(wallet, stored.policy()) {
+            Ok(PolicyAccount::Complete(_)) => {}
+            Ok(PolicyAccount::Missing | PolicyAccount::OtherKeys(_)) => {
                 unregistered.push(stored.policy());
             }
+            Err(error) => report_failure(stored.policy(), &error),
         }
     }
     if unregistered.is_empty() {
@@ -314,9 +321,9 @@ where
         .ok_or(RegistrationError::NoWalletBirthday)?;
     let birthday =
         init::Command::get_wallet_birthday(client.clone(), &network, birthday_height, None).await?;
-    for policy in unregistered {
-        match register(wallet, policy, &birthday)? {
-            Registration::Imported(account) => eprintln!(
+    for (policy, result) in register_each(wallet, unregistered, &birthday) {
+        match result {
+            Ok(Registration::Imported(account)) => eprintln!(
                 "Registered the threshold wallet {} ({} of {} signatures) as wallet account {}, with birthday height {}. `wallet sync` finds its coins, and `wallet balance` shows them.",
                 policy.name(),
                 policy.required(),
@@ -324,19 +331,50 @@ where
                 account.expose_uuid(),
                 u32::from(birthday.height()),
             ),
-            Registration::Extended(account) => eprintln!(
+            Ok(Registration::Extended(account)) => eprintln!(
                 "Added the new keys of the threshold wallet {} to wallet account {}.",
                 policy.name(),
                 account.expose_uuid(),
             ),
-            Registration::AlreadyRegistered(_) => {}
+            Ok(Registration::AlreadyRegistered(_)) => {}
+            Err(error) => report_failure(policy, &error),
         }
     }
     Ok(())
 }
 
+/// Registers each policy of `policies` in `wallet`, as [`register`] does, and goes on after
+/// a policy that it cannot register.
+///
+/// - Inputs: `birthday` is the birthday of each new policy account.
+/// - Outputs: each policy of `policies`, in their order, with the result of [`register`]
+///   for it.
+/// - Side effects: those of [`register`], for each policy.
+pub(crate) fn register_each<'p, W>(
+    wallet: &mut W,
+    policies: impl IntoIterator<Item = &'p Policy>,
+    birthday: &AccountBirthday,
+) -> Vec<(&'p Policy, Result<Registration, RegistrationError>)>
+where
+    W: WalletRead<AccountId = AccountUuid, Error = SqliteClientError> + WalletWrite,
+{
+    policies
+        .into_iter()
+        .map(|policy| (policy, register(wallet, policy, birthday)))
+        .collect()
+}
+
+/// Writes one line to the standard error stream about a policy that the wallet cannot
+/// register.
+fn report_failure(policy: &Policy, error: &RegistrationError) {
+    eprintln!(
+        "Warning: cannot register the threshold wallet {}: {error}. `wallet sync` goes on without it, so `wallet balance` does not show its coins.",
+        policy.name(),
+    );
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use rand::{rand_core::UnwrapErr, rngs::SysRng};
     use secrecy::SecretVec;
     use transparent::bundle::OutPoint;
@@ -354,17 +392,18 @@ mod tests {
 
     use super::*;
     use crate::commands::{
-        select_account,
+        select_account, select_only_account,
         wallet::bonsai::multisig::messages::tests::{vector_policy, vector_policy_with},
     };
 
-    type TestWallet = WalletDb<rusqlite::Connection, TestNetwork, SystemClock, UnwrapErr<SysRng>>;
+    pub(crate) type TestWallet =
+        WalletDb<rusqlite::Connection, TestNetwork, SystemClock, UnwrapErr<SysRng>>;
 
     /// Creates a Testnet wallet in memory that holds one account with a seed.
     ///
     /// - Outputs: the wallet, its account, and the birthday of that account. The chain
     ///   tip of the wallet is the birthday height.
-    fn wallet_with_one_account() -> (TestWallet, AccountUuid, AccountBirthday) {
+    pub(crate) fn wallet_with_one_account() -> (TestWallet, AccountUuid, AccountBirthday) {
         let mut wallet =
             WalletDb::for_path(":memory:", TEST_NETWORK, SystemClock, UnwrapErr(SysRng)).unwrap();
         init_wallet_db(&mut wallet, None).unwrap();
@@ -381,7 +420,7 @@ mod tests {
         (wallet, account, birthday)
     }
 
-    fn birthday_height() -> BlockHeight {
+    pub(crate) fn birthday_height() -> BlockHeight {
         TEST_NETWORK
             .activation_height(NetworkUpgrade::Nu5)
             .expect("NU5 is active on Testnet")
@@ -422,6 +461,48 @@ mod tests {
 
         // The account of the wallet stays the default account of the commands.
         assert_eq!(select_account(&wallet, None).unwrap().id(), own_account);
+    }
+
+    #[test]
+    fn a_command_that_deletes_an_account_has_no_default_beside_a_policy_account() {
+        let (mut wallet, own_account, birthday) = wallet_with_one_account();
+        assert_eq!(
+            select_only_account(&wallet, None).unwrap().id(),
+            own_account
+        );
+
+        register(&mut wallet, &vector_policy(), &birthday).unwrap();
+        assert_eq!(select_account(&wallet, None).unwrap().id(), own_account);
+        assert!(select_only_account(&wallet, None).is_err());
+        assert_eq!(
+            select_only_account(&wallet, Some(own_account.expose_uuid()))
+                .unwrap()
+                .id(),
+            own_account
+        );
+    }
+
+    #[test]
+    fn a_policy_that_cannot_be_registered_does_not_stop_the_others() {
+        let (mut wallet, _, birthday) = wallet_with_one_account();
+        let other_network = vector_policy_with(NetworkType::Main, [2, 2, 2]);
+        let policy = vector_policy();
+
+        let results = register_each(&mut wallet, [&other_network, &policy], &birthday);
+        assert_eq!(results.len(), 2);
+        assert!(std::ptr::eq(results[0].0, &other_network));
+        assert!(matches!(
+            results[0].1,
+            Err(RegistrationError::NetworkMismatch { .. })
+        ));
+        assert!(std::ptr::eq(results[1].0, &policy));
+        let Ok(Registration::Imported(account)) = results[1].1 else {
+            panic!("the second policy gets its policy account");
+        };
+        assert_eq!(
+            policy_account(&wallet, &policy).unwrap(),
+            PolicyAccount::Complete(account)
+        );
     }
 
     #[test]

@@ -94,8 +94,15 @@ impl Command {
         let mut client = self.connection.connect(params, wallet_dir.as_ref()).await?;
 
         // A threshold wallet whose policy this wallet accepted gets its wallet account
-        // before the scan, so that this run finds its coins.
-        ensure_policy_accounts(&mut db_data, params, &client, wallet_dir.as_ref()).await?;
+        // before the scan, so that this run finds its coins. The scan of the other
+        // accounts needs no policy account, so it runs even if registration fails.
+        if let Err(error) =
+            ensure_policy_accounts(&mut db_data, params, &client, wallet_dir.as_ref()).await
+        {
+            eprintln!(
+                "Warning: cannot register the accepted threshold wallets: {error:#}. `wallet sync` goes on without them, so `wallet balance` does not show their coins."
+            );
+        }
 
         #[cfg(feature = "tui")]
         let wallet_birthday = db_data
