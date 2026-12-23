@@ -134,14 +134,14 @@ pub(crate) struct Fund {
     transparent_index: u32,
     /// A wallet-owned coin: TXID:VOUT:ZATOSHIS:SCOPE:INDEX. Repeat for multiple coins
     /// from the selected account. SCOPE is external or internal.
-    #[arg(long, requires_all = ["address", "amount"])]
+    #[arg(long, requires_all = ["address", "value"])]
     input: Vec<LegacyCoin>,
     /// A Unified Address on this network containing the PQ receiver to pay.
     #[arg(long, requires = "input")]
     address: Option<String>,
     /// The exact payment in zatoshis. Change returns to the first input's address.
     #[arg(long, requires = "input", value_parser = parse_payment)]
-    amount: Option<Zatoshis>,
+    value: Option<Zatoshis>,
 }
 
 #[derive(Debug, Args)]
@@ -157,11 +157,11 @@ pub(crate) struct Spend {
     #[arg(long)]
     allow_transparent_fallback: bool,
     /// The coin to spend: TXID:VOUT:ZATOSHIS. VOUT is the transaction-wide output index.
-    #[arg(long, requires = "amount")]
+    #[arg(long, requires = "value")]
     input: Option<ExplicitCoin>,
     /// The exact payment in zatoshis. Change returns to the same PQ receiver.
     #[arg(long, requires = "input", value_parser = parse_payment)]
-    amount: Option<Zatoshis>,
+    value: Option<Zatoshis>,
     /// An amount in zatoshis to remove from circulation as a ZIP 233 (Network
     /// Sustainability Mechanism) donation. The transaction carries it as its ZIP 233 amount,
     /// and the coin pays it in addition to the payment and the fee.
@@ -250,19 +250,32 @@ struct WalletSeed {
     seed: SecretVec<u8>,
 }
 
-/// Loads the seed of the wallet account `account` (or of the only account), decrypted
-/// with the age identity file `identity`.
+/// A wallet account of a Testnet or regtest wallet that is derived from a seed. The
+/// wallet does not need to hold the seed: a hardware signer can hold it.
+struct SeedAccount {
+    network: Network,
+    /// The ZIP 32 account index of the wallet account.
+    account: AccountId,
+    /// The ZIP 32 fingerprint of the seed that derives the wallet account.
+    fingerprint: SeedFingerprint,
+}
+
+/// Loads the wallet account `account` (or the only account), without its seed.
 ///
-/// The single-key commands and the multisig commands both use this function, so that one
-/// place holds the Mainnet refusal and the check of the seed against the account.
-fn load_wallet_seed(
+/// - Inputs: `account` is the UUID of the wallet account, or `None` if the wallet has one
+///   account. `wallet_dir` is the wallet directory. `allow_mainnet` is true if the caller
+///   accepts a Mainnet wallet.
+/// - Outputs: the network of the wallet, and the account index and the seed fingerprint
+///   of the wallet account. The errors are [`SeedError::MainnetWallet`] for a Mainnet
+///   wallet when `allow_mainnet` is false, and [`SeedError::AccountWithoutSeed`] for an
+///   account that records no seed fingerprint.
+/// - Side effects: reads the wallet configuration and the wallet database.
+fn load_seed_account(
     account: Option<Uuid>,
-    identity: &str,
     wallet_dir: Option<&String>,
     allow_mainnet: bool,
-) -> anyhow::Result<WalletSeed> {
-    let mut config = WalletConfig::read(wallet_dir)?;
-    let network = config.network();
+) -> anyhow::Result<SeedAccount> {
+    let network = WalletConfig::read(wallet_dir)?.network();
     if network.network_type() == NetworkType::Main && !allow_mainnet {
         return Err(SeedError::MainnetWallet.into());
     }
@@ -273,19 +286,42 @@ fn load_wallet_seed(
         .source()
         .key_derivation()
         .ok_or(SeedError::AccountWithoutSeed)?;
+    Ok(SeedAccount {
+        network,
+        account: derivation.account_index(),
+        fingerprint: *derivation.seed_fingerprint(),
+    })
+}
+
+/// Loads the seed of the wallet account `account` (or of the only account), decrypted
+/// with the age identity file `identity`.
+///
+/// The single-key commands and the multisig commands both use this function, so that one
+/// place holds the check of the seed against the account. [`load_seed_account`] holds the
+/// Mainnet refusal.
+fn load_wallet_seed(
+    account: Option<Uuid>,
+    identity: &str,
+    wallet_dir: Option<&String>,
+    allow_mainnet: bool,
+) -> anyhow::Result<WalletSeed> {
+    let SeedAccount {
+        network,
+        account,
+        fingerprint,
+    } = load_seed_account(account, wallet_dir, allow_mainnet)?;
+    let mut config = WalletConfig::read(wallet_dir)?;
     let identities = age::IdentityFile::from_file(identity.to_owned())?.into_identities()?;
     let seed = config
         .decrypt_seed(identities.iter().map(|identity| identity.as_ref() as _))?
         .ok_or(SeedError::WalletWithoutSeed)?;
-    if SeedFingerprint::from_seed(seed.expose_secret()).as_ref()
-        != Some(derivation.seed_fingerprint())
-    {
+    if SeedFingerprint::from_seed(seed.expose_secret()) != Some(fingerprint) {
         return Err(SeedError::SeedAccountMismatch.into());
     }
     Ok(WalletSeed {
         network,
-        account: derivation.account_index(),
-        fingerprint: *derivation.seed_fingerprint(),
+        account,
+        fingerprint,
         seed,
     })
 }
@@ -466,7 +502,7 @@ impl Fund {
         let payment = self.transfer.build(
             network,
             input_value,
-            self.amount,
+            self.value,
             &signing_set,
             &signer,
             |target, value, change| {
@@ -533,7 +569,7 @@ impl Spend {
         self.transfer.build(
             network,
             available,
-            self.amount,
+            self.value,
             &TransparentSigningSet::new(),
             signer,
             |target, value, change| {
@@ -1269,7 +1305,7 @@ mod tests {
             address: String::new(),
             allow_transparent_fallback: false,
             input: None,
-            amount: None,
+            value: None,
             nsm_donation: None,
         };
         let seed = || SeedPqSigner::new(SecretVec::new(vec![7; 32])).unwrap();

@@ -94,11 +94,11 @@ bob_ua=$(zcash-devtool wallet -w "$bob" bonsai address -i "$bob_identity" --key-
 zcash-devtool wallet -w "$bob" bonsai address -i "$bob_identity" --key-index 0 --details
 zcash-devtool wallet -w "$alice" bonsai fund -i "$alice_identity" \
   --input "$txid1:$vout1:$value1:external:0" --input "$txid2:$vout2:$value2:external:1" \
-  --address "$bob_ua" --amount 100000 --target-height "$next_height" --broadcast -s "$server"
+  --address "$bob_ua" --value 100000 --target-height "$next_height" --broadcast -s "$server"
 # After confirmation, get the new height and the PQ outpoint from your node.
 zcash-devtool wallet -w "$bob" bonsai spend -i "$bob_identity" --key-index 0 \
   --input "$fund_txid:$pq_vout:100000" --address "$alice_address" \
-  --amount 20000 --target-height "$next_height" --output bonsai-spend.bin
+  --value 20000 --target-height "$next_height" --output bonsai-spend.bin
 ```
 
 `address` prints a PQ-only Unified Address. `--details` also prints the public key, single-key body and receiver bytes as hex. ZIP 333 supports the external scope; use the same key index and `--key-mode` (`regular` by default, or `high-volume`) to derive and spend.
@@ -169,6 +169,8 @@ python3 tests/bonsai_regtest.py --devtool target/debug/zcash-devtool \
 
 The commands also pay to an address of the threshold wallet and spend from it: one cosigner proposes a payment as a PCZT, each cosigner signs a copy, and k signed copies make the transaction. The spend commands do not select coins from the wallet database: `propose` asks the lightwallet server for the unspent coins of one address of the threshold wallet and spends all of them, as described below.
 
+The [threshold wallet tutorial](doc/threshold-wallet-tutorial.md) runs the whole flow on a local chain, step by step, with every file that the cosigners send to each other.
+
 Terms: a *cosigner* is one of the n parties. The *coordinator* is the cosigner who collects the key batches and makes the policy. A *multisig account* is the account number in the key path below; it is not the devtool wallet account.
 
 Each cosigner uses a new multisig account for each threshold wallet. The wallet database records the multisig accounts, so no multisig account serves two threshold wallets. This holds only while the wallet database is kept. A restore from the seed alone loses the record, and `key-batch` then issues multisig account 0 again. `wallet reset` also deletes the wallet database, so it refuses to run while the wallet records a multisig account, unless you pass `--erase-multisig-records`. The key at index `i` of a multisig account is at `m_pq / 48' / coin_type' / account' / 133273' / 0' / (i', [01, 00])`, where 01 is the Bonsai scheme and 00 is the regular key mode. The address at index `i` requires k signatures from the cosigners' keys at `i`. The script type 133273 and the derivation are provisional.
@@ -238,12 +240,15 @@ To pay to the threshold wallet and to spend from it:
 #    that is `wallet send`: librustzcash pays to a post-quantum address like to any address.
 zcash-devtool wallet -w "$wallet" send -i "$identity" --address "$threshold_address" \
   --value 100000000 -s "$server"
-# 7. A cosigner proposes a payment of the coins of that address to a legacy address. This
+# 7. A cosigner proposes a payment of the coins of that address to a legacy address or a
+#    Unified Address. A payment to the Orchard receiver of a Unified Address enters
+#    Ironwood, and `propose` creates the proof of the Ironwood part. `propose`
 #    needs no key. The command asks the server for the unspent coins of the address and
-#    spends all of them. The PCZT names the key of each cosigner for each input, by seed
-#    fingerprint and path.
+#    spends all of them. With --value, it pays that many zatoshis and returns the change
+#    to the same address; without it, it pays all coins minus the fee. The PCZT names the
+#    key of each cosigner for each input, by seed fingerprint and path.
 zcash-devtool wallet -w "$wallet" bonsai multisig propose treasury.policy --index 0 \
-  --address "$recipient" --out spend.pczt -s "$server"
+  --address "$recipient" --value 30000000 --out spend.pczt -s "$server"
 # 8. Each signing cosigner signs its own copy. The command signs only coins of this policy
 #    for which the PCZT names this wallet's key. It shows each payment and the fee first,
 #    and asks whether to sign. Without a yes, it writes nothing.
@@ -259,7 +264,9 @@ Without `--broadcast`, `finalize` only writes the transaction file. Read the fil
 
 `propose` does not take the coins from the wallet: the wallet crates of librustzcash do not yet track the coins of a threshold wallet ([zcash/librustzcash#3662](https://github.com/zcash/librustzcash/issues/3662)). It asks the lightwallet server for the unspent coins of the address. The server gives the outpoint and the value of each coin, and the wallet computes the commitment from the policy. A signature commits to the value of the coin that it spends, so a value that the server states wrongly gives a transaction that the network refuses.
 
-`propose` gives each input a key origin for the key of each cosigner: the seed fingerprint of the cosigner and the path of the key. `sign` signs an input only if all of these hold: the input has a key origin for this wallet's key of the policy, the coin is the address of the policy at the key index of that origin, and the wallet's seed derives that key. `sign` then shows each output and the fee. An output is change only if it pays to the address of a coin of this policy that the transaction spends. `sign` shows every other output as a payment, with its address and amount. An output to another address of the policy is also a payment. This is devtool's own conservative choice: ZIP 48 also lets a signer present an output to any address of the policy as change. `sign` then asks whether to sign, and the default answer is no. It signs and writes the signed file only after the answer `y` or `yes`. When its standard input is not a terminal, it refuses instead of waiting for an answer. `--yes` skips the question, for a script that checks the payments itself. `sign` refuses a PCZT with a Sapling, Orchard or Ironwood part, because it cannot show that part.
+`propose` gives each input a key origin for the key of each cosigner: the seed fingerprint of the cosigner and the path of the key. `sign` signs an input only if all of these hold: the input has a key origin for this wallet's key of the policy, the coin is the address of the policy at the key index of that origin, and the wallet's seed derives that key. `sign` then shows each output and the fee. An output is change only if it pays to the address of a coin of this policy that the transaction spends. `sign` shows every other output as a payment, with its address and amount. An output to another address of the policy is also a payment. This is devtool's own conservative choice: ZIP 48 also lets a signer present an output to any address of the policy as change. `sign` then asks whether to sign, and the default answer is no. It signs and writes the signed file only after the answer `y` or `yes`. When its standard input is not a terminal, it refuses instead of waiting for an answer. `--yes` skips the question, for a script that checks the payments itself. `sign` refuses a PCZT with a Sapling or Orchard part, because it cannot show that part. For an Ironwood part, `sign` checks each action before it shows the payments. Each action must spend a note of zero value. The value commitment of the action must match the stated values, and the note commitment of the output must match the stated recipient and value. `sign` shows each Ironwood output of non-zero value as a payment. It shows the address that the proposer recorded on the output, but only if that address is a Unified Address whose Orchard receiver is the recipient of the output. Otherwise `sign` refuses the PCZT.
+
+`propose` pays a Unified Address as `bonsai spend` does: to its Orchard receiver, through Ironwood. A Bonsai input cannot pay a Sapling receiver. If a Unified Address has Sapling and legacy transparent receivers but no Orchard receiver, `--allow-transparent-fallback` permits a payment to its legacy transparent receiver.
 
 The regtest test runs this whole flow with three wallets and a 2-of-3 policy, and checks that one signature is not sufficient. It passes `--yes` to `sign`, because it runs without a terminal. It needs the same Zebra and lightwalletd builds as the single-key test:
 
@@ -268,6 +275,55 @@ cargo build --locked --features regtest_support
 python3 tests/bonsai_multisig_regtest.py --devtool target/debug/zcash-devtool \
   --zebrad /path/to/zebrad --lightwalletd /path/to/lightwalletd
 ```
+
+#### A cosigner with a hardware signer
+
+A *hardware signer* is a separate device that holds the seed of a cosigner, for example a Keystone. The devtool wallet of that cosigner holds no seed: make it with `wallet init-fvk`, with the seed fingerprint of the device (`--seed-fingerprint`) and `--hd-account-index`. On regtest, also give `--activation-heights`, as for `wallet init`. The device needs firmware that supports Bonsai keys and the key request of the `pczt` crate.
+
+The hardware signer and the wallet exchange PCZTs as QR codes. `pczt to-qr` and `pczt from-qr` need a build with the `pczt-qr` feature. The [threshold wallet tutorial](doc/threshold-wallet-tutorial.md#a-member-with-a-hardware-signer) has these steps in full, with what the device shows.
+
+Three steps change for this cosigner. The other steps are the same.
+
+```sh
+# 1. In place of key-batch: the wallet issues the multisig account and asks the hardware
+#    signer for the keys. The hardware signer shows the request and returns its public keys.
+zcash-devtool wallet -w "$wallet" bonsai multisig hardware-key-request --name Alice --count 3 \
+  --out alice.key-request.pczt
+zcash-devtool pczt to-qr alice.key-request.pczt
+zcash-devtool pczt from-qr --output alice.key-answer.pczt
+#    hardware-key-batch prints the batch digest, as key-batch does.
+zcash-devtool wallet -w "$wallet" bonsai multisig hardware-key-batch alice.key-answer.pczt \
+  --out alice.batch
+# 3 and 4. check and accept take --hardware in place of the age identity. They compare the
+#    policy with the keys that hardware-key-batch recorded. The other options of accept
+#    are the same.
+zcash-devtool wallet -w "$wallet" bonsai multisig check --hardware treasury.policy
+zcash-devtool wallet -w "$wallet" bonsai multisig accept --hardware treasury.policy \
+  --policy-id "$policy_id" --threshold 2-of-3 --confirmed Bob --confirmed Carol
+# 8. In place of sign: the hardware signer shows the payment and the fee, and signs.
+zcash-devtool pczt to-qr spend.pczt
+zcash-devtool pczt from-qr --output spend.alice.pczt
+```
+
+Nothing in the answer of step 1 proves which party wrote the keys. Scan the answer straight from the screen of the hardware signer, and do not take it from another party. The wallet accepts only the answer to a request that it made, and it records the keys. If a later answer for the same multisig account holds another key, `hardware-key-batch` refuses it.
+
+The wallet of this cosigner holds no seed, so it cannot pay with `wallet send`. Any other wallet can pay to the address.
+
+If the wallet of this cosigner loses its database, it also loses the keys that the hardware signer returned, so `check --hardware` and `accept --hardware` refuse the policy. Make the wallet again with `wallet init-fvk`. Then give the policy file to `hardware-key-request`, in place of the name and the number of keys. The command issues no new multisig account: it asks the hardware signer for the keys of the multisig account that the policy holds for this cosigner. `check` and `accept` then compare the keys that the hardware signer returns with the policy.
+
+```sh
+zcash-devtool wallet -w "$wallet" bonsai multisig hardware-key-request --policy treasury.policy \
+  --out alice.key-request.pczt
+zcash-devtool pczt to-qr alice.key-request.pczt
+zcash-devtool pczt from-qr --output alice.key-answer.pczt
+zcash-devtool wallet -w "$wallet" bonsai multisig hardware-key-batch alice.key-answer.pczt \
+  --out alice.batch
+zcash-devtool wallet -w "$wallet" bonsai multisig check --hardware treasury.policy
+zcash-devtool wallet -w "$wallet" bonsai multisig accept --hardware treasury.policy \
+  --policy-id "$policy_id" --threshold 2-of-3 --confirmed Bob --confirmed Carol
+```
+
+With `--device-emulator`, the regtest test runs this flow for Alice: her wallet holds no seed, and the `pq_device` example of the Keystone firmware gives her keys and signs for her. The test then makes her wallet again without its database, and gets the threshold wallet back with `hardware-key-request --policy`.
 
 ### Video tutorial of Zcash Devtool
 Kris Nuttycombe (@nuttycom) presented this tool during ZconVI. The session is available
@@ -281,6 +337,9 @@ The code developed in this demo resulted in [this](https://github.com/zcash/zcas
 
 For a step-by-step guide for how to get started using these tools, see [this
 walkthrough](doc/walkthrough.md).
+
+For a step-by-step setup of a post-quantum threshold wallet with three members, see the
+[threshold wallet tutorial](doc/threshold-wallet-tutorial.md).
 
 ## License
 

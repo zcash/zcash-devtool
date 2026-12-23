@@ -41,8 +41,25 @@ pub(crate) struct Command {
     #[arg(long)]
     hd_account_index: Option<u32>,
 
+    /// For a regtest viewing key: a TOML file that gives the validator's activation height
+    /// of each network upgrade, as for `init -n regtest`. The wallet keeps these heights.
+    /// Without this option, a regtest wallet uses the built-in default heights, where NU8
+    /// is not active. Refused for a Mainnet or Testnet viewing key.
+    #[cfg(feature = "regtest_support")]
+    #[arg(long)]
+    activation_heights: Option<std::path::PathBuf>,
+
     #[command(flatten)]
     connection: ConnectionArgs,
+}
+
+/// A wrong option of `init-fvk`.
+#[cfg(feature = "regtest_support")]
+#[derive(Debug, thiserror::Error)]
+enum InitFvkError {
+    /// `--activation-heights` was given with a viewing key of Mainnet or Testnet.
+    #[error("--activation-heights is only valid with a regtest viewing key")]
+    ActivationHeightsNotRegtest,
 }
 
 impl Command {
@@ -65,11 +82,18 @@ impl Command {
                 },
             )?;
 
+        #[cfg(feature = "regtest_support")]
+        if network_type != NetworkType::Regtest && opts.activation_heights.is_some() {
+            return Err(InitFvkError::ActivationHeightsNotRegtest.into());
+        }
         let network = match network_type {
             NetworkType::Main => Network::Main,
             NetworkType::Test => Network::Test,
             #[cfg(feature = "regtest_support")]
-            NetworkType::Regtest => Network::default_regtest(),
+            NetworkType::Regtest => match &opts.activation_heights {
+                Some(path) => Network::Regtest(crate::data::load_activation_heights(path)?),
+                None => Network::default_regtest(),
+            },
             #[cfg(not(feature = "regtest_support"))]
             NetworkType::Regtest => {
                 return Err(anyhow!(

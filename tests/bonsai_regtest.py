@@ -297,16 +297,16 @@ def run_round_trip(args, directory, services):
     first_input = f"{coin_spec(first_source, first_coin)}:external:1"
     second_input = f"{coin_spec(second_source, second_coin)}:internal:0"
     duplicate = wallet(
-        *fund_args, "--amount", "200000", "--input", first_input, "--input", first_input, check=False,
+        *fund_args, "--value", "200000", "--input", first_input, "--input", first_input, check=False,
     )
     assert duplicate.returncode != 0 and "Duplicate input" in duplicate.stderr
     fund_inputs = ("--input", first_input, "--input", second_input)
     dust_change_payment = first_coin["valueZat"] + second_coin["valueZat"] - 3_001
-    dust_change = wallet(*fund_args, *fund_inputs, "--amount", str(dust_change_payment), check=False)
+    dust_change = wallet(*fund_args, *fund_inputs, "--value", str(dust_change_payment), check=False)
     assert dust_change.returncode != 0 and "output of 1 zatoshis is dust (minimum 54)" in dust_change.stderr
-    dust_payment = wallet(*fund_args, *fund_inputs, "--amount", "56", check=False)
+    dust_payment = wallet(*fund_args, *fund_inputs, "--value", "56", check=False)
     assert dust_payment.returncode != 0 and "output of 56 zatoshis is dust (minimum 57)" in dust_payment.stderr
-    raw_fund = wallet(*fund_args, *fund_inputs, "--amount", "200000").stdout.strip()
+    raw_fund = wallet(*fund_args, *fund_inputs, "--value", "200000").stdout.strip()
     explicit_fund_file = directory / "exact-fund.bin"
     explicit_fund_file.write_bytes(bytes.fromhex(raw_fund))
     fund = broadcast_transaction("exact fund", explicit_fund_file, tip_height)
@@ -360,7 +360,7 @@ def run_round_trip(args, directory, services):
 
     tip_height = rpc(rpc_port, "getblockcount")
     spend_args = (
-        "bonsai", "spend", *bob_key, "--input", coin_spec(fund, paid), "--amount", "50000",
+        "bonsai", "spend", *bob_key, "--input", coin_spec(fund, paid), "--value", "50000",
         "--address", mixed_ua, "--target-height", str(tip_height + 1),
     )
     denied = wallet(*spend_args, name="bob", check=False)
@@ -430,7 +430,7 @@ def run_round_trip(args, directory, services):
     tip_height = rpc(rpc_port, "getblockcount")
     ironwood_file = directory / "ironwood.bin"
     wallet(
-        "bonsai", "spend", *bob_key, "--input", coin_spec(spend, pq_change), "--amount", "20000",
+        "bonsai", "spend", *bob_key, "--input", coin_spec(spend, pq_change), "--value", "20000",
         "--address", alice_ua, "--target-height", str(tip_height + 1), "--output", ironwood_file,
         name="bob", timeout=300,
     )
