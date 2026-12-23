@@ -8,10 +8,12 @@ use zcash_address::ZcashAddress;
 use zcash_client_backend::{
     data_api::{
         Account as _,
+        error::Error as WalletError,
         wallet::{
             ConfirmationsPolicy,
             input_selection::{
-                GreedyInputSelector, NoteSelection, SpendPolicy, TransparentSpendPolicy,
+                GreedyInputSelector, GreedyInputSelectorError, NoteSelection, SpendPolicy,
+                TransparentSpendPolicy,
             },
             propose_transfer,
         },
@@ -265,7 +267,8 @@ pub(crate) fn split_policy(
     ))
 }
 
-/// Share receiver selection and transaction version handling between `propose`, `send` and `pay`.
+/// Proposes a payment with the change strategy and funding policy shared by `propose`, `send`
+/// and `pay`.
 pub(crate) fn propose_payment(
     db_data: &mut WalletDb<rusqlite::Connection, impl Parameters, impl Clock, impl rand::Rng>,
     account: AccountUuid,
@@ -286,7 +289,7 @@ pub(crate) fn propose_payment(
     let input_selector = GreedyInputSelector::new();
 
     let params = db_data.params().clone();
-    Ok(propose_transfer(
+    propose_transfer(
         db_data,
         &params,
         account,
@@ -299,7 +302,21 @@ pub(crate) fn propose_payment(
         None,
         tx_version,
     )
-    .map_err(error::Error::from)?)
+    .map_err(|e| {
+        let pq_only = matches!(
+            &e,
+            WalletError::NoteSelection(GreedyInputSelectorError::UnsupportedAddress(ua))
+                if ua.has_pq_p2sh()
+        );
+        let e = anyhow::Error::from(error::Error::from(e));
+        if pq_only {
+            e.context(
+                "This address can only be paid by a version 7 transaction, which is not valid until NU8 activates.",
+            )
+        } else {
+            e
+        }
+    })
 }
 
 #[cfg(test)]
@@ -313,7 +330,6 @@ mod tests {
         data_api::{
             WalletRead as _,
             testing::{TestBuilder, pool::dsl::TestDsl, sapling::SaplingPoolTester},
-            wallet::input_selection::GreedyInputSelectorError,
         },
         proposal::ProposalError,
         wallet::OvkPolicy,
@@ -365,6 +381,7 @@ mod tests {
         };
 
         let error = propose(state.wallet_mut(), None).unwrap_err();
+        assert!(error.to_string().contains("not valid until NU8 activates"));
         assert!(matches!(
             error.downcast_ref::<error::Error>(),
             Some(error::Error::Wallet(error::WalletErrorT::NoteSelection(

@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 
+use zcash_address::ZcashAddress;
 use zcash_client_backend::{
     encoding::AddressCodec,
     fees::TransactionBalance,
     proposal::{Proposal, ShieldedInputs, Step, StepOutput, StepOutputIndex},
     wallet::{Note, ReceivedNote, WalletTransparentOutput},
 };
+use zcash_keys::address::Address;
 use zcash_protocol::{
     PoolType,
     consensus::{BlockHeight, NetworkType, Parameters},
@@ -28,6 +30,9 @@ pub(crate) fn print_proposal<P: Parameters, FeeRuleT: Debug, NoteRef>(
         u32::from(proposal.min_target_height()),
     );
     println!("  Fee rule: {:?}", proposal.fee_rule());
+    if let Some(version) = proposal.proposed_version() {
+        println!("  Transaction version: {version:?}");
+    }
     let steps = proposal.steps();
     println!("  Steps ({}):", steps.len());
     let net = params.network_type();
@@ -59,10 +64,13 @@ fn print_payments(
     let payments = request.payments();
     println!("      Payments ({}):", payments.len());
     for (idx, payment) in payments {
-        let pool = payment_pools
-            .get(idx)
-            .map(|p| p.to_string())
-            .unwrap_or_else(|| "?".to_owned());
+        let pool = match payment_pools.get(idx) {
+            Some(PoolType::Transparent) if pays_pq_p2sh(payment.recipient_address(), net) => {
+                "Transparent (PQ P2SH)".to_owned()
+            }
+            Some(p) => p.to_string(),
+            None => "?".to_owned(),
+        };
         println!("        [{idx}] -> {}", payment.recipient_address());
         println!(
             "            Amount: {}",
@@ -85,6 +93,15 @@ fn print_payments(
             println!("            {k}: {v}");
         }
     }
+}
+
+/// A Unified Address has one transparent receiver, so a transparent payment to one
+/// that holds a PQ P2SH receiver pays that receiver.
+fn pays_pq_p2sh(address: &ZcashAddress, net: NetworkType) -> bool {
+    matches!(
+        address.clone().convert_if_network::<Address>(net),
+        Ok(Address::Unified(ua)) if ua.has_pq_p2sh()
+    )
 }
 
 fn print_transparent_inputs<P: Parameters, A>(
