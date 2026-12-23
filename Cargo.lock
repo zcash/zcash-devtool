@@ -9676,6 +9676,7 @@ dependencies = [
  "orchard",
  "pczt",
  "phf 0.11.3",
+ "proptest",
  "prost",
  "qrcode",
  "rand 0.10.3",

@@ -24,6 +24,7 @@ pub(crate) mod propose;
 pub(crate) mod reset;
 pub(crate) mod restore_mnemonic;
 pub(crate) mod send;
+pub(crate) mod send_manual;
 pub(crate) mod shield;
 pub(crate) mod sync;
 pub(crate) mod tree;
@@ -97,7 +98,12 @@ pub(crate) enum Command {
     /// List the transactions in the wallet
     ListTx(list_tx::Command),
 
-    /// List the unspent notes in the wallet
+    /// List the unspent notes and coins of an account, each as a `send-manual --input`
+    /// reference followed by its value
+    ///
+    /// The command omits each note and coin worth no more than the ZIP 317 marginal fee. It
+    /// also omits the transparent coins of unmined transactions, immature coinbase coins, and
+    /// PQ coins before NU8.
     ListUnspent(list_unspent::Command),
 
     /// Shield transparent funds received by the wallet
@@ -108,6 +114,10 @@ pub(crate) enum Command {
 
     /// Send funds to the given address
     Send(send::Command),
+
+    /// Build, sign and send a transaction from the given inputs and outputs, without the
+    /// wallet's input selection or change strategy
+    SendManual(send_manual::Command),
 
     /// Self-send a small payment with a high target note count, splitting
     /// change into many notes. Run repeatedly (mining/syncing between

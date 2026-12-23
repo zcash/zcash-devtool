@@ -50,7 +50,7 @@ zcash_client_backend = { version = "0.26", features = ["lightwalletd-tonic-tls-w
 zcash_client_sqlite = { version = "0.24", features = ["transparent-inputs", "pq-transparent", "unstable", "orchard", "serde", "test-dependencies"] }
 zcash_keys = { version = "0.18.1", features = ["orchard", "sapling", "unstable", "unstable-frost", "pq-transparent"] }
 zcash_pool_migration = { version = "0.3", features = ["wallet"] }
-zcash_primitives = "0.32.1"
+zcash_primitives = { version = "0.32.1", features = ["non-standard-fees"] }
 zcash_proofs = { version = "0.32", features = ["bundled-prover"] }
 zcash_protocol = { version = "0.12.1", features = ["local-consensus"] }
 zcash_script = "0.7"
@@ -124,3 +124,7 @@ tui = [
     "dep:tokio-util",
     "dep:tui-logger",
 ]
+
+[dev-dependencies]
+proptest = "1"
+sapling = { package = "sapling-crypto", version = "0.10", features = ["test-dependencies"] }
