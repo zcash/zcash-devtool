@@ -10,7 +10,7 @@ use uuid::Uuid;
 use zcash_address::unified::{Encoding, Ufvk};
 use zcash_client_backend::data_api::Account;
 use zcash_client_sqlite::{WalletDb, util::SystemClock};
-use zcash_protocol::consensus::NetworkType;
+use zcash_protocol::consensus::{NetworkConstants as _, NetworkType};
 
 use crate::{ShutdownListener, config::WalletConfig, data::get_db_paths};
 
@@ -70,9 +70,11 @@ pub(crate) struct ReadAccounts {
 
     /// Also print each viewing key in the encoding of this network
     ///
-    /// A hardware signer encodes a viewing key for one network, and the key bytes are the
-    /// same on every network. Use this to make a wallet on another network, for example a
-    /// local regtest network, for the same seed.
+    /// A hardware signer encodes a viewing key for the network that it is set to. The key
+    /// of an account depends on the coin type of that network, which is 133 on Mainnet and
+    /// 1 on Testnet and regtest. Use this option to make a wallet on regtest from the keys
+    /// of a device that is set to Testnet. The command refuses a network with another coin
+    /// type, because the device holds another key for the account on that network.
     #[arg(long, value_enum)]
     network: Option<KeyNetwork>,
 }
@@ -100,6 +102,17 @@ pub(crate) enum ReadAccountsError {
     NoAccount,
     #[error("a viewing key of the list is not a unified full viewing key: {0}")]
     ViewingKey(zcash_address::unified::ParseError),
+    /// The device encoded the viewing key for a network whose coin type differs from that
+    /// of the requested network, so the key is not the key of the account there.
+    #[error(
+        "the device gives the viewing key for {key_network:?}, whose coin type differs from that of {requested:?}, so it is not the key of the account on {requested:?}; set the device to a network with the coin type of {requested:?} and read the accounts again"
+    )]
+    CoinTypeMismatch {
+        /// The network that the device encoded the key for.
+        key_network: NetworkType,
+        /// The network of `--network`.
+        requested: NetworkType,
+    },
 }
 
 /// Decodes the account list of a `zcash-accounts` UR.
@@ -151,14 +164,27 @@ fn decode_accounts(bytes: &[u8]) -> Result<ZcashAccounts, ReadAccountsError> {
     })
 }
 
-/// Returns the network that `ufvk` is encoded for, and its encoding for `network`. The key
-/// bytes do not depend on the network.
+/// Returns the network that `ufvk` is encoded for, and its encoding for `network`.
+///
+/// The key of a ZIP 32 account depends on the coin type of its network, so a key is the
+/// key of the same account only on a network with the same coin type.
+///
+/// - Outputs: the network of `ufvk`, and the encoding of the same key bytes for `network`.
+///   The errors are [`ReadAccountsError::ViewingKey`] if `ufvk` is not a unified full
+///   viewing key, and [`ReadAccountsError::CoinTypeMismatch`] if the coin type of
+///   `network` differs from that of the network of `ufvk`.
 fn encode_for_network(
     ufvk: &str,
     network: NetworkType,
 ) -> Result<(NetworkType, String), ReadAccountsError> {
     let (encoded_for, _revision, key) =
         Ufvk::decode(ufvk).map_err(ReadAccountsError::ViewingKey)?;
+    if encoded_for.coin_type() != network.coin_type() {
+        return Err(ReadAccountsError::CoinTypeMismatch {
+            key_network: encoded_for,
+            requested: network,
+        });
+    }
     Ok((encoded_for, key.encode(&network)))
 }
 
@@ -341,20 +367,26 @@ impl<C> minicbor::Encode<C> for ZcashUnifiedFullViewingKey {
 mod tests {
     use zcash_address::unified::{Encoding, Ufvk};
     use zcash_keys::keys::UnifiedSpendingKey;
-    use zcash_protocol::consensus::{MAIN_NETWORK, NetworkType};
+    use zcash_protocol::consensus::{MAIN_NETWORK, NetworkType, Parameters, TEST_NETWORK};
 
     use super::{
         ReadAccountsError, ZcashAccounts, ZcashUnifiedFullViewingKey, decode_accounts,
         encode_for_network,
     };
 
-    /// A viewing key in the Mainnet encoding, as a hardware signer gives it.
-    fn mainnet_ufvk() -> String {
-        UnifiedSpendingKey::from_seed(&MAIN_NETWORK, &[7; 32], zip32::AccountId::ZERO)
+    /// The viewing key of account 0 of one seed on `network`, in the encoding of `network`,
+    /// as a hardware signer that is set to `network` gives it.
+    fn ufvk_on(network: &impl Parameters) -> String {
+        UnifiedSpendingKey::from_seed(network, &[7; 32], zip32::AccountId::ZERO)
             .unwrap()
             .to_unified_full_viewing_key()
-            .encode(&MAIN_NETWORK)
+            .encode(network)
             .unwrap()
+    }
+
+    /// A viewing key in the Mainnet encoding, as a hardware signer gives it.
+    fn mainnet_ufvk() -> String {
+        ufvk_on(&MAIN_NETWORK)
     }
 
     fn encoded(list: &ZcashAccounts) -> Vec<u8> {
@@ -413,10 +445,10 @@ mod tests {
     }
 
     #[test]
-    fn a_viewing_key_keeps_its_items_in_the_encoding_of_another_network() {
-        let ufvk = mainnet_ufvk();
+    fn a_testnet_viewing_key_keeps_its_items_in_the_regtest_encoding() {
+        let ufvk = ufvk_on(&TEST_NETWORK);
         let (encoded_for, regtest) = encode_for_network(&ufvk, NetworkType::Regtest).unwrap();
-        assert_eq!(encoded_for, NetworkType::Main);
+        assert_eq!(encoded_for, NetworkType::Test);
         assert_ne!(regtest, ufvk);
         let (network, _, key) = Ufvk::decode(&regtest).unwrap();
         assert_eq!(network, NetworkType::Regtest);
@@ -426,5 +458,29 @@ mod tests {
             encode_for_network("not a key", NetworkType::Regtest),
             Err(ReadAccountsError::ViewingKey(_))
         ));
+    }
+
+    #[test]
+    fn a_mainnet_viewing_key_is_not_the_key_of_the_account_on_regtest() {
+        // The same seed and account give other key bytes under the coin type of Testnet
+        // and regtest.
+        let (_, _, mainnet_key) = Ufvk::decode(&mainnet_ufvk()).unwrap();
+        let (_, _, testnet_key) = Ufvk::decode(&ufvk_on(&TEST_NETWORK)).unwrap();
+        assert_ne!(mainnet_key, testnet_key);
+
+        for network in [NetworkType::Test, NetworkType::Regtest] {
+            assert!(matches!(
+                encode_for_network(&mainnet_ufvk(), network),
+                Err(ReadAccountsError::CoinTypeMismatch {
+                    key_network: NetworkType::Main,
+                    requested,
+                }) if requested == network
+            ));
+        }
+        assert!(matches!(
+            encode_for_network(&ufvk_on(&TEST_NETWORK), NetworkType::Main),
+            Err(ReadAccountsError::CoinTypeMismatch { .. })
+        ));
+        assert!(encode_for_network(&mainnet_ufvk(), NetworkType::Main).is_ok());
     }
 }

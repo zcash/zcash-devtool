@@ -477,9 +477,12 @@ crate.
 In this section, Alice uses a hardware signer. Four steps change for her. Bob and Carol
 run the tutorial as before, and so does every step that is not listed here.
 
-**Step 1 for Alice: a wallet without a mnemonic phrase.** On the device, open the screen
-that connects a software wallet, and choose the Zcash wallet. The device shows its
-accounts as an animated QR code. Read it:
+**Step 1 for Alice: a wallet without a mnemonic phrase.** Set the device to Testnet. The
+key of an account depends on the coin type of the network, and regtest has the coin type
+of Testnet, so the Testnet keys of the device are its regtest keys. `read-accounts`
+refuses a key that the device gives for Mainnet. On the device, open the screen that
+connects a software wallet, and choose the Zcash wallet. The device shows its accounts as
+an animated QR code. Read it:
 
 ```sh
 "$Z" keystone read-accounts --network regtest
