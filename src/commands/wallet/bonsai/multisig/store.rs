@@ -249,17 +249,24 @@ impl<'a> SqliteThresholdStore<'a> {
 /// The name of the table that records the issued multisig accounts.
 const ACCOUNTS_TABLE: &str = "devtool_bonsai_multisig_accounts";
 
+/// The name of the table that records the accepted policies.
+const POLICIES_TABLE: &str = "devtool_bonsai_multisig_policies";
+
+/// Returns whether the wallet database has the table `table`.
+fn has_table(connection: &rusqlite::Connection, table: &str) -> Result<bool, StoreError> {
+    Ok(connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |row| row.get(0),
+    )?)
+}
+
 /// Returns the number of multisig accounts that the wallet database records.
 ///
 /// This function does not create the tables: a wallet that never used the multisig
 /// commands has no table, and the count is then 0.
 pub(crate) fn recorded_account_count(connection: &rusqlite::Connection) -> Result<u64, StoreError> {
-    let has_table: bool = connection.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-        [ACCOUNTS_TABLE],
-        |row| row.get(0),
-    )?;
-    if !has_table {
+    if !has_table(connection, ACCOUNTS_TABLE)? {
         return Ok(0);
     }
     let count: i64 = connection.query_row(
@@ -268,6 +275,52 @@ pub(crate) fn recorded_account_count(connection: &rusqlite::Connection) -> Resul
         |row| row.get(0),
     )?;
     u64::try_from(count).map_err(|_| StoreError::CorruptInteger)
+}
+
+/// Returns the policies that the wallet database records as accepted, oldest first.
+///
+/// This function does not create the tables, so a command that is no multisig command can
+/// call it: a wallet that never used the multisig commands has no table, and the list is
+/// then empty.
+pub(crate) fn accepted_policies(
+    connection: &rusqlite::Connection,
+) -> Result<Vec<StoredPolicy>, StoreError> {
+    if !has_table(connection, POLICIES_TABLE)? {
+        return Ok(Vec::new());
+    }
+    read_policies(connection)
+}
+
+/// Reads the accepted policies, oldest first.
+///
+/// - Preconditions: the table of the policies exists.
+fn read_policies(connection: &rusqlite::Connection) -> Result<Vec<StoredPolicy>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT seed_fingerprint, account, policy FROM devtool_bonsai_multisig_policies
+         ORDER BY accepted_at, rowid",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, Vec<u8>>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, Vec<u8>>(2)?,
+        ))
+    })?;
+    let mut policies = Vec::new();
+    for row in rows {
+        let (seed_fingerprint, account, policy) = row?;
+        let seed_fingerprint: [u8; 32] = seed_fingerprint
+            .try_into()
+            .map_err(|_| StoreError::CorruptInteger)?;
+        policies.push(StoredPolicy {
+            own: CosignerId::new(
+                SeedFingerprint::from_bytes(seed_fingerprint),
+                account_from_row(account)?,
+            ),
+            policy: Policy::decode(&policy)?,
+        });
+    }
+    Ok(policies)
 }
 
 fn account_from_row(value: i64) -> Result<AccountId, StoreError> {
@@ -388,32 +441,7 @@ impl ThresholdStore for SqliteThresholdStore<'_> {
     }
 
     fn policies(&self) -> Result<Vec<StoredPolicy>, StoreError> {
-        let mut statement = self.transaction.prepare(
-            "SELECT seed_fingerprint, account, policy FROM devtool_bonsai_multisig_policies
-             ORDER BY accepted_at, rowid",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, Vec<u8>>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-            ))
-        })?;
-        let mut policies = Vec::new();
-        for row in rows {
-            let (seed_fingerprint, account, policy) = row?;
-            let seed_fingerprint: [u8; 32] = seed_fingerprint
-                .try_into()
-                .map_err(|_| StoreError::CorruptInteger)?;
-            policies.push(StoredPolicy {
-                own: CosignerId::new(
-                    SeedFingerprint::from_bytes(seed_fingerprint),
-                    account_from_row(account)?,
-                ),
-                policy: Policy::decode(&policy)?,
-            });
-        }
-        Ok(policies)
+        read_policies(self.transaction)
     }
 
     fn record_address(
@@ -584,6 +612,31 @@ mod tests {
             transaction.commit().unwrap();
         }
         assert_eq!(recorded_account_count(&connection).unwrap(), 1);
+    }
+
+    #[test]
+    fn the_accepted_policies_need_no_table() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        // A wallet that never used the multisig commands has no table, and gets none.
+        assert_eq!(accepted_policies(&connection).unwrap(), []);
+        assert!(!has_table(&connection, POLICIES_TABLE).unwrap());
+
+        let policy = vector_policy();
+        let own = *policy.cosigners()[0].id();
+        {
+            let transaction = connection.transaction().unwrap();
+            let store = SqliteThresholdStore::open(&transaction).unwrap();
+            let now = OffsetDateTime::UNIX_EPOCH;
+            store
+                .record_account(&own, policy.cosigners()[0].name(), 2, now)
+                .unwrap();
+            store.record_policy(&own, &policy, now).unwrap();
+            transaction.commit().unwrap();
+        }
+        let accepted = accepted_policies(&connection).unwrap();
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].policy(), &policy);
+        assert_eq!(accepted[0].own(), &own);
     }
 
     #[test]

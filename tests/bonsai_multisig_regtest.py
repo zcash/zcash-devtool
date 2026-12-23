@@ -4,6 +4,9 @@ Three wallets set up the threshold wallet, each confirming the batch digests of 
 two, one of them pays to its first address, and two of the three sign a payment out of it. The test also checks that one signature is not
 sufficient.
 
+The test also checks that `wallet sync` and `wallet balance` of each cosigner show the
+coins of the threshold wallet: after the payments, and after the spend.
+
 With `--device-emulator`, Alice uses a hardware signer. Her wallet holds no seed: it gets
 her keys from the device code with a key request, and the device code signs for her.
 """
@@ -38,6 +41,9 @@ HARDWARE_COSIGNER = "Alice"
 DEVICE_WALLET = "AliceDevice"
 # The seconds that one wallet command can take. A debug build signs slowly.
 COMMAND_TIMEOUT = 300
+# How a command starts the line that it prints when it makes the wallet account of a
+# threshold wallet.
+REGISTERED = "Registered the threshold wallet Treasury (2 of 3 signatures) as wallet account "
 
 
 def run(args, directory, services):
@@ -251,10 +257,13 @@ ephemeral = true
     assert other_threshold.returncode != 0, other_threshold.stdout
     assert "the cosigners agreed on 1-of-3" in other_threshold.stderr, other_threshold.stderr
     for name in COSIGNERS:
-        multisig(
+        # `accept` contacts no server. The first `wallet sync` of the cosigner makes the
+        # wallet account of the threshold wallet.
+        accepted = multisig(
             name, "accept", *own_keys(name), policy, "--policy-id", policy_id,
             "--threshold", threshold, *confirmations(name),
         )
+        assert "The next `wallet sync` makes the wallet account" in accepted.stderr, accepted.stderr
     addresses = {
         multisig(
             name, "address", policy, "--index", "0", "--policy-backed-up",
@@ -315,6 +324,44 @@ ephemeral = true
 
         wait_until_ready(lightwalletd, scanned_tip)
 
+    def threshold_balance(name, enhance=False):
+        """Syncs the wallet, and returns what `wallet balance` shows for the threshold wallet.
+
+        The result is the value in zatoshis. The function also checks that the wallet has
+        one account for the threshold wallet, that `wallet sync` makes it only once, and
+        that the wallet counts none of its coins as spendable by this wallet alone.
+
+        `wallet sync` asks the server for the unspent coins, so it finds a new coin. With
+        `enhance`, the function also runs `wallet enhance`, which fetches the transactions
+        of each address. The wallet learns from them that a coin is spent.
+        """
+        sync(name)
+        if enhance:
+            wallet(name, "enhance", "-s", server)
+        # Every accepted policy has its wallet account now, so one more sync makes none.
+        assert REGISTERED not in wallet(name, "sync", "-s", server).stderr
+        # Without an account, `balance` shows the account of this wallet and each
+        # threshold wallet.
+        own = json.loads(wallet(name, "balance", "--json").stdout)
+        shown, = own["threshold_wallets"]
+        assert shown["name"] == "Treasury", shown
+        assert (shown["required"], shown["cosigners"]) == (REQUIRED, len(COSIGNERS)), shown
+        assert own["pq_spendable"] == 0, own
+        # With the account of the threshold wallet, `balance` shows that account.
+        account = json.loads(wallet(name, "balance", shown["account"], "--json").stdout)
+        assert account["total"] == shown["value"], (account, shown)
+        assert account["pq_spendable"] == 0, account
+        assert account["threshold_wallets"] == [shown], account
+        line, = (
+            line for line in wallet(name, "balance").stdout.splitlines()
+            if line.startswith("Threshold wallet ")
+        )
+        zec, zatoshis = divmod(shown["value"], 100_000_000)
+        assert line.startswith(f"Threshold wallet Treasury (account {shown['account']}): "), line
+        assert f"{zec}.{zatoshis:08} REG" in line, line
+        assert line.endswith(f"(needs {REQUIRED} of {len(COSIGNERS)} signatures)"), line
+        return shown["value"]
+
     def pay(value):
         """The payer pays `value` zatoshis to the threshold address with the normal `send`."""
         sync(payer)
@@ -334,6 +381,9 @@ ephemeral = true
 
     # No command of the threshold wallet pays to it. The payer shields its coin, then pays to
     # the threshold address twice with `wallet send`, as to any address.
+    # The first sync of the payer after `accept` makes the wallet account of the threshold
+    # wallet. The account of the payer stays the account that `shield` and `send` use.
+    assert REGISTERED in wallet(payer, "sync", "-s", server).stderr
     sync(payer)
     wallet(payer, "shield", "-i", identity(payer), "-s", server)
     # A shielded note is spendable after 10 confirmations.
@@ -344,6 +394,17 @@ ephemeral = true
         coins.add(pay(value))
         # The change of a payment is spendable after 3 confirmations.
         rpc(rpc_port, "generate", 3)
+
+    # `wallet sync` finds the coins of the threshold wallet for each cosigner, and
+    # `wallet balance` shows them: the payer, whose wallet account exists since before
+    # the payments, and the two cosigners whose first sync is after the payments.
+    for name in COSIGNERS:
+        funded = threshold_balance(name)
+        assert funded == sum(payments), (name, funded)
+    print(
+        f"wallet balance of each cosigner shows {sum(payments)} zatoshis in the threshold wallet.",
+        flush=True,
+    )
 
     # Bob proposes a payment out of the threshold wallet. A proposal needs no key: the
     # wallet asks the server for the coins of the address, and spends both.
@@ -430,6 +491,66 @@ ephemeral = true
     )
     # ZIP 317 Revision 3: a 2-of-3 threshold input counts as 20 logical actions.
     assert fee == 40_000, fee
+
+    # The spend took every coin of the threshold wallet. `wallet sync` alone does not
+    # show that a coin is spent, so each cosigner still sees the coins. After
+    # `wallet enhance`, each cosigner sees none.
+    for name in COSIGNERS:
+        stale = threshold_balance(name)
+        assert stale == sum(payments), (name, stale)
+        remaining = threshold_balance(name, enhance=True)
+        assert remaining == 0, (name, remaining)
+    print("wallet balance of each cosigner shows no coin after the spend.", flush=True)
+
+    # A wallet that already scanned the chain and holds notes accepts a second policy.
+    # Its next `wallet sync` makes the wallet account of that policy, and the wallet
+    # keeps the balance of its own account and of the first threshold wallet.
+    members = (payer, COSIGNERS[-1])
+    reserve = directory / "reserve.policy"
+    for name in members:
+        multisig(
+            name, "key-batch", "-i", identity(name), "--name", name, "--count", "1",
+            "--out", directory / f"{name}.reserve.batch",
+        )
+    devtool(
+        "wallet", "bonsai", "multisig", "create", "--name", "Reserve",
+        "--required", str(len(members)),
+        *[directory / f"{name}.reserve.batch" for name in members], "--out", reserve,
+    )
+    reserve_id = next(
+        line.split(": ", 1)[1]
+        for line in multisig(payer, "check", "-i", identity(payer), reserve).stdout.splitlines()
+        if line.startswith("Policy ID: ")
+    )
+    before = json.loads(wallet(payer, "balance", "--json").stdout)
+    assert before["total"] > 0, before
+    for name in members:
+        other, = (member for member in members if member != name)
+        multisig(
+            name, "accept", "-i", identity(name), reserve, "--policy-id", reserve_id,
+            "--threshold", f"{len(members)}-of-{len(members)}", "--confirmed", other,
+        )
+    second = wallet(payer, "sync", "-s", server)
+    assert (
+        f"Registered the threshold wallet Reserve ({len(members)} of {len(members)} signatures) "
+        "as wallet account " in second.stderr
+    ), second.stderr
+    sync(payer)
+    wallet(payer, "enhance", "-s", server)
+    after = json.loads(wallet(payer, "balance", "--json").stdout)
+    assert {
+        (shown["name"], shown["required"], shown["cosigners"], shown["value"])
+        for shown in after.pop("threshold_wallets")
+    } == {
+        ("Treasury", REQUIRED, len(COSIGNERS), 0),
+        ("Reserve", len(members), len(members), 0),
+    }, after
+    del before["threshold_wallets"]
+    assert after == before, (before, after)
+    print(
+        f"{payer} accepted a second policy, and the wallet of {payer} kept its balance.",
+        flush=True,
+    )
 
     if hardware:
         # The hardware cosigner lost the wallet database. A new wallet without a seed holds

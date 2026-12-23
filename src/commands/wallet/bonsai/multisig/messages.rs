@@ -36,12 +36,16 @@
 use std::fmt;
 use std::io::{self, Cursor, Read, Write};
 
+use nonempty::NonEmpty;
 use transparent::bundle::pq::{
     bonsai::{KeyMode, PUBLIC_KEY_BYTES, PublicKey},
     threshold::{MAX_KEYS, MIN_KEYS},
 };
 use zcash_encoding::CompactSize;
-use zcash_keys::keys::transparent::pq::PqKeyIndex;
+use zcash_keys::keys::transparent::pq::{
+    PqKeyIndex,
+    zip48::{self, PqWalletPolicy},
+};
 use zcash_protocol::consensus::NetworkType;
 use zip32::{AccountId, fingerprint::SeedFingerprint};
 
@@ -829,6 +833,66 @@ impl Policy {
     }
 }
 
+/// A failure to express a [`Policy`] as a [`PqWalletPolicy`] of librustzcash.
+///
+/// [`Policy::checked`] makes the checks of [`PqWalletPolicy`], so a policy of this module
+/// gives none of these errors today.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub(crate) enum WalletPolicyError {
+    /// librustzcash refuses the threshold, the cosigners or a key of the policy.
+    #[error("librustzcash refuses the policy: {0}")]
+    Policy(#[from] zip48::PolicyError),
+    /// librustzcash refuses the key list of a cosigner.
+    #[error("librustzcash refuses a key list of the policy: {0}")]
+    KeyList(#[from] zip48::KeyBatchError),
+}
+
+/// The policy as the wallet crates of librustzcash store it.
+///
+/// This is the only conversion from the policy of devtool to the policy of librustzcash.
+/// Only the code that gives a policy a wallet account uses it. The setup messages, the
+/// policy ID and the records of devtool keep the types of this module.
+///
+/// The [`PqWalletPolicy`] holds:
+/// - the network of the policy. librustzcash represents regtest by Testnet, because the
+///   two networks have the same key paths;
+/// - the threshold;
+/// - the cosigners in the order of the policy, each with its seed fingerprint and its
+///   multisig account. The key mode is the regular mode, because devtool reads no other
+///   mode;
+/// - the key of each cosigner at each key index, from key index 0.
+///
+/// The [`PqWalletPolicy`] does not hold the name of the policy or the names of the
+/// cosigners.
+impl TryFrom<&Policy> for PqWalletPolicy {
+    type Error = WalletPolicyError;
+
+    fn try_from(policy: &Policy) -> Result<Self, Self::Error> {
+        let ids: Vec<zip48::CosignerId> = policy
+            .cosigners
+            .iter()
+            .map(|cosigner| {
+                zip48::CosignerId::new(
+                    *cosigner.id.seed_fingerprint(),
+                    cosigner.id.account(),
+                    KeyMode::Regular,
+                )
+            })
+            .collect();
+        let mut batches = Vec::with_capacity(ids.len());
+        for (cosigner, id) in policy.cosigners.iter().zip(&ids) {
+            // A cosigner without a key has no key batch. The policy then defines no
+            // address, and librustzcash refuses to store it.
+            if let Some(keys) = NonEmpty::from_slice(&cosigner.keys) {
+                batches.push(zip48::KeyBatch::new(*id, PqKeyIndex::ZERO, keys)?);
+            }
+        }
+        let without_keys = PqWalletPolicy::new(policy.network, policy.required, &ids)?;
+        Ok(without_keys.extend(&batches)?)
+    }
+}
+
 /// The text form of a message: Base64 between `BEGIN` and `END` lines.
 pub(crate) mod armor {
     use base64::{Engine, engine::general_purpose::STANDARD};
@@ -901,6 +965,7 @@ pub(crate) mod armor {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::commands::wallet::bonsai::multisig::keys::address_commitment;
 
     /// The keys of the test vector, computed with the ZIP 48 Revision 1 derivation of
     /// librustzcash (`zcash_keys::keys::transparent::pq::threshold`): Testnet, regular mode.
@@ -965,6 +1030,161 @@ pub(crate) mod tests {
 
     pub(crate) fn vector_policy() -> Policy {
         Policy::from_batches(Name::new("Treasury".into()).unwrap(), 2, vector_batches()).unwrap()
+    }
+
+    /// The 2-of-3 policy "Treasury" of [`VECTOR`] on `network`, in which cosigner `i` has
+    /// its first `key_counts[i]` keys of [`VECTOR`].
+    pub(crate) fn vector_policy_with(network: NetworkType, key_counts: [usize; 3]) -> Policy {
+        let batches = VECTOR
+            .iter()
+            .zip(key_counts)
+            .map(|((seed, account, keys, name), count)| {
+                KeyBatch::new(
+                    network,
+                    Name::new((*name).to_owned()).unwrap(),
+                    CosignerId::new(
+                        SeedFingerprint::from_seed(&[*seed; 32]).unwrap(),
+                        AccountId::try_from(*account).unwrap(),
+                    ),
+                    PqKeyIndex::ZERO,
+                    keys[..count].iter().map(|hex_key| key(hex_key)).collect(),
+                )
+                .unwrap()
+            })
+            .collect();
+        Policy::from_batches(Name::new("Treasury".into()).unwrap(), 2, batches).unwrap()
+    }
+
+    /// Reads the cosigners of `policy` back: the seed fingerprint, the account and the
+    /// keys of each cosigner, in the order of the policy. The keys of a cosigner are in
+    /// the order of their key indices, which must be 0, 1, 2 and so on.
+    fn cosigners_of(policy: &PqWalletPolicy) -> Vec<(SeedFingerprint, AccountId, Vec<PublicKey>)> {
+        policy
+            .cosigners()
+            .iter()
+            .map(|cosigner| {
+                assert_eq!(cosigner.id().mode(), KeyMode::Regular);
+                let keys = cosigner
+                    .keys()
+                    .zip(0u32..)
+                    .map(|((index, key), expected)| {
+                        assert_eq!(index.to_u32(), expected);
+                        *key
+                    })
+                    .collect();
+                (
+                    *cosigner.id().seed_fingerprint(),
+                    cosigner.id().account(),
+                    keys,
+                )
+            })
+            .collect()
+    }
+
+    /// The same data as [`cosigners_of`], read from the policy of devtool.
+    fn cosigners_in(policy: &Policy) -> Vec<(SeedFingerprint, AccountId, Vec<PublicKey>)> {
+        policy
+            .cosigners()
+            .iter()
+            .map(|cosigner| {
+                (
+                    *cosigner.id().seed_fingerprint(),
+                    cosigner.id().account(),
+                    cosigner.keys().to_vec(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_wallet_policy_holds_the_whole_policy() {
+        let policy = vector_policy();
+        let wallet_policy = PqWalletPolicy::try_from(&policy).unwrap();
+
+        assert_eq!(wallet_policy.network(), NetworkType::Test);
+        assert_eq!(wallet_policy.required(), policy.required());
+        // The cosigners, their order and each of their keys come back.
+        assert_eq!(cosigners_of(&wallet_policy), cosigners_in(&policy));
+        // The two policies define the same addresses.
+        assert_eq!(
+            wallet_policy.address_indices().collect::<Vec<_>>(),
+            [PqKeyIndex::ZERO, PqKeyIndex::from_u32(1).unwrap()]
+        );
+        for index in 0..3 {
+            let index = PqKeyIndex::from_u32(index).unwrap();
+            assert_eq!(
+                wallet_policy.commitment(index),
+                address_commitment(&policy, index)
+            );
+        }
+        // The conversion is a function of the policy.
+        assert_eq!(PqWalletPolicy::try_from(&policy).unwrap(), wallet_policy);
+    }
+
+    #[test]
+    fn the_wallet_policy_keeps_the_keys_past_the_last_address() {
+        // Bob has one key, and the others have two: the policy defines only the address
+        // at index 0, and the keys at index 1 wait for the key of Bob.
+        let policy = vector_policy_with(NetworkType::Test, [2, 1, 2]);
+        let wallet_policy = PqWalletPolicy::try_from(&policy).unwrap();
+
+        assert_eq!(cosigners_of(&wallet_policy), cosigners_in(&policy));
+        assert_eq!(
+            wallet_policy.address_indices().collect::<Vec<_>>(),
+            [PqKeyIndex::ZERO]
+        );
+        let second = PqKeyIndex::from_u32(1).unwrap();
+        assert_eq!(wallet_policy.commitment(second), None);
+        assert_eq!(address_commitment(&policy, second), None);
+        assert_eq!(
+            wallet_policy.commitment(PqKeyIndex::ZERO),
+            address_commitment(&policy, PqKeyIndex::ZERO)
+        );
+
+        // The policy with every key extends it, and has the same ZIP 48 identifier,
+        // which does not cover the keys.
+        let complete = PqWalletPolicy::try_from(&vector_policy()).unwrap();
+        assert!(complete.extends(&wallet_policy));
+        assert!(!wallet_policy.extends(&complete));
+        assert_eq!(complete.identifier(), wallet_policy.identifier());
+    }
+
+    #[test]
+    fn the_wallet_policy_has_the_threshold_and_the_network() {
+        // librustzcash represents regtest by Testnet.
+        for (network, expected) in [
+            (NetworkType::Main, NetworkType::Main),
+            (NetworkType::Test, NetworkType::Test),
+            (NetworkType::Regtest, NetworkType::Test),
+        ] {
+            let policy = vector_policy_with(network, [2, 2, 2]);
+            let wallet_policy = PqWalletPolicy::try_from(&policy).unwrap();
+            assert_eq!(wallet_policy.network(), expected);
+            assert_eq!(cosigners_of(&wallet_policy), cosigners_in(&policy));
+        }
+
+        // Each threshold from 1 to the number of cosigners gives another policy.
+        let mut identifiers = std::collections::HashSet::new();
+        for required in 1..=3 {
+            let policy = Policy::from_batches(
+                Name::new("Treasury".into()).unwrap(),
+                required,
+                vector_batches(),
+            )
+            .unwrap();
+            let wallet_policy = PqWalletPolicy::try_from(&policy).unwrap();
+            assert_eq!(wallet_policy.required(), required);
+            assert!(identifiers.insert(*wallet_policy.identifier().as_bytes()));
+        }
+
+        // The order of the cosigners is part of the policy.
+        let mut batches = vector_batches();
+        batches.swap(0, 2);
+        let swapped =
+            Policy::from_batches(Name::new("Treasury".into()).unwrap(), 2, batches).unwrap();
+        let wallet_policy = PqWalletPolicy::try_from(&swapped).unwrap();
+        assert_eq!(cosigners_of(&wallet_policy), cosigners_in(&swapped));
+        assert!(identifiers.insert(*wallet_policy.identifier().as_bytes()));
     }
 
     /// `count` Testnet key batches of one key each. Batch `i` has the name `C<i>`, the

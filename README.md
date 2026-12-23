@@ -153,7 +153,7 @@ The commands also pay to an address of the threshold wallet and spend from it: o
 
 The [threshold wallet tutorial](doc/threshold-wallet-tutorial.md) runs the whole flow on a local chain, step by step, with every file that the cosigners send to each other.
 
-Terms: a *cosigner* is one of the n parties. The *coordinator* is the cosigner who collects the key batches and makes the policy. A *multisig account* is the account number in the key path below; it is not the devtool wallet account.
+Terms: a *cosigner* is one of the n parties. The *coordinator* is the cosigner who collects the key batches and makes the policy. A *multisig account* is the account number in the key path below; it is not the devtool wallet account. A *policy account* is the devtool wallet account that stores one accepted policy and watches the addresses of that policy. It holds no spending key.
 
 Each cosigner uses a new multisig account for each threshold wallet. The wallet database records the multisig accounts, so no multisig account serves two threshold wallets. This holds only while the wallet database is kept. A restore from the seed alone loses the record, and `key-batch` then issues multisig account 0 again. `wallet reset` also deletes the wallet database, so it refuses to run while the wallet records a multisig account, unless you pass `--erase-multisig-records`. The key at index `i` of a multisig account is at `m_pq / 48' / coin_type' / account' / 133273' / 0' / (i', [01, 00])`, where 01 is the Bonsai scheme and 00 is the regular key mode. The address at index `i` requires k signatures from the cosigners' keys at `i`. The script type 133273 and the derivation are provisional.
 
@@ -215,6 +215,22 @@ ZIP 48 also requires each wallet to establish the authenticity of every other co
 
 The byte encoding of a key batch and of a policy, the batch digest and the policy ID are provisional. ZIP 48 does not specify them yet ([zcash/zips#1578](https://github.com/zcash/zips/issues/1578)), so the `ZPQM` message format, the batch digest and the policy ID are devtool's own, and other wallets cannot read them. They will change when ZIP 48 specifies an encoding and librustzcash has the policy and key batch types ([zcash/librustzcash#3657](https://github.com/zcash/librustzcash/issues/3657)). The batch digest is the BLAKE2b hash of the encoded key batch, with a 16-byte output and the personalization `ZcashPQMultisigB`, written as eight groups of four hexadecimal digits.
 
+`wallet sync` and `wallet balance` show the coins of the threshold wallet. They read the wallet database of librustzcash, which finds coins only at the addresses of its accounts, so each accepted policy needs a policy account there. `wallet sync` makes the policy account of each accepted policy that has none, before it scans, and prints one line that starts with "Registered the threshold wallet". This also happens in a wallet that accepted its policy with an older devtool. If `wallet sync` cannot register a policy, it prints one line that starts with "Warning: cannot register", and it scans the other accounts anyway. `accept` contacts no server, so it makes no policy account.
+
+A command that takes an optional account UUID uses the wallet's own account when you give none, and it passes over the policy accounts. `wallet delete-account` is the exception: it requires the UUID whenever the wallet has more than one account.
+
+The birthday of a new policy account is the birthday of the wallet, because the threshold wallet can hold coins that are older than the day on which this wallet accepted the policy. `wallet sync` asks the lightwallet server for the state of the chain at that height, as `wallet init` does. librustzcash then scans the blocks from that height again, for all accounts, so the first `wallet sync` after a new policy account takes as long as the first sync of the wallet.
+
+`wallet balance` then prints one line for each threshold wallet, for example:
+
+```
+Threshold wallet Treasury (account <UUID>):   1.00000000 TAZ (needs 2 of 3 signatures)
+```
+
+The wallet never counts this value as spendable, because this wallet alone cannot spend it: "Post-quantum Spendable" and the other "Spendable" lines hold only the coins of this wallet's own account. `wallet balance <UUID>` with the UUID of the policy account shows that account, and its "Balance" line holds the same value. `wallet balance --json` gives the same data in the list `threshold_wallets`. `wallet sync` asks the server for unspent coins, so it finds a new coin of the threshold wallet, but it does not learn that a coin was spent. Run `wallet enhance`, or `wallet sync --enhance`, after a payment out of the threshold wallet: the wallet then fetches the transactions of each address and removes the spent coins from the balance.
+
+A command that takes an optional account UUID, such as `wallet send` or `wallet balance`, still uses the account of this wallet when you give no UUID. A policy account is never the default account.
+
 To pay to the threshold wallet and to spend from it:
 
 ```sh
@@ -244,13 +260,13 @@ zcash-devtool wallet -w "$wallet" bonsai multisig finalize spend.alice.pczt spen
 
 Without `--broadcast`, `finalize` only writes the transaction file. Read the file, then submit it with `zcash-devtool wallet -w "$wallet" bonsai broadcast --transaction spend.bin -s "$server"`. `finalize` also accepts one file that already holds enough signatures, for example the output of `pczt combine`.
 
-`propose` does not take the coins from the wallet: the wallet crates of librustzcash do not yet track the coins of a threshold wallet ([zcash/librustzcash#3662](https://github.com/zcash/librustzcash/issues/3662)). It asks the lightwallet server for the unspent coins of the address. The server gives the outpoint and the value of each coin, and the wallet computes the commitment from the policy. A signature commits to the value of the coin that it spends, so a value that the server states wrongly gives a transaction that the network refuses.
+`propose` does not take the coins from the wallet: the wallet crates of librustzcash watch the coins of a threshold wallet in a policy account, but they do not yet select them for a payment. It asks the lightwallet server for the unspent coins of the address. The server gives the outpoint and the value of each coin, and the wallet computes the commitment from the policy. A signature commits to the value of the coin that it spends, so a value that the server states wrongly gives a transaction that the network refuses.
 
 `propose` gives each input a key origin for the key of each cosigner: the seed fingerprint of the cosigner and the path of the key. `sign` signs an input only if all of these hold: the input has a key origin for this wallet's key of the policy, the coin is the address of the policy at the key index of that origin, and the wallet's seed derives that key. `sign` then shows each output and the fee. An output is change only if it pays to the address of a coin of this policy that the transaction spends. `sign` shows every other output as a payment, with its address and amount. An output to another address of the policy is also a payment. This is devtool's own conservative choice: ZIP 48 also lets a signer present an output to any address of the policy as change. `sign` then asks whether to sign, and the default answer is no. It signs and writes the signed file only after the answer `y` or `yes`. When its standard input is not a terminal, it refuses instead of waiting for an answer. `--yes` skips the question, for a script that checks the payments itself. `sign` refuses a PCZT with a Sapling or Orchard part, because it cannot show that part. For an Ironwood part, `sign` checks each action before it shows the payments. Each action must spend a note of zero value. The value commitment of the action must match the stated values, and the note commitment of the output must match the stated recipient and value. `sign` shows each Ironwood output of non-zero value as a payment. It shows the address that the proposer recorded on the output, but only if that address is a Unified Address whose Orchard receiver is the recipient of the output. Otherwise `sign` refuses the PCZT.
 
 `propose` pays a Unified Address as `bonsai spend` does: to its Orchard receiver, through Ironwood. A Bonsai input cannot pay a Sapling receiver. If a Unified Address has Sapling and legacy transparent receivers but no Orchard receiver, `--allow-transparent-fallback` permits a payment to its legacy transparent receiver.
 
-The regtest test runs this whole flow with three wallets and a 2-of-3 policy, and checks that one signature is not sufficient. It passes `--yes` to `sign`, because it runs without a terminal. It needs the same Zebra and lightwalletd builds as the single-key test:
+The regtest test runs this whole flow with three wallets and a 2-of-3 policy, and checks that one signature is not sufficient. It also checks that `wallet sync` and `wallet balance` of each cosigner show the coins of the threshold wallet. It passes `--yes` to `sign`, because it runs without a terminal. It needs the same Zebra and lightwalletd builds as the single-key test:
 
 ```sh
 cargo build --locked --features regtest_support

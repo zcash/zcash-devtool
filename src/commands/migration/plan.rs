@@ -113,7 +113,7 @@ impl Command {
         for (i, s) in plan.schedule().iter().enumerate() {
             println!(
                 "  [{i}] broadcast at {}, expiry {}",
-                s.broadcast_height(),
+                u32::from(s.scheduled_height()),
                 s.expiry_height()
             );
         }

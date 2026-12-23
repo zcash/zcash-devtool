@@ -2291,8 +2291,7 @@ dependencies = [
 [[package]]
 name = "equihash"
 version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49eac9289a160ac92d99537b3434a1a3696df0177fe2c66818bdb9a33b6d5770"
+source = "git+https://github.com/zcash/librustzcash?rev=50e1f613695b1b536ad81a09937ffef711027c95#50e1f613695b1b536ad81a09937ffef711027c95"
 dependencies = [
  "blake2b_simd",
  "corez",
@@ -2365,8 +2364,7 @@ dependencies = [
 [[package]]
 name = "f4jumble"
 version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cae5503f6dc8629246d7e9b3450d3712e5be20f2ed7f9fb6b67212a4f315adc"
+source = "git+https://github.com/zcash/librustzcash?rev=50e1f613695b1b536ad81a09937ffef711027c95#50e1f613695b1b536ad81a09937ffef711027c95"
 dependencies = [
  "blake2b_simd",
 ]
@@ -4927,8 +4925,7 @@ dependencies = [
 [[package]]
 name = "pczt"
 version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3ac2079994e757146732b5add3c5795ec15a9de4d8996e88ab34e576eca24c5"
+source = "git+https://github.com/zcash/librustzcash?rev=50e1f613695b1b536ad81a09937ffef711027c95#50e1f613695b1b536ad81a09937ffef711027c95"
 dependencies = [
  "blake2b_simd",
  "bls12_381",
@@ -9731,8 +9728,7 @@ dependencies = [
 [[package]]
 name = "zcash_address"
 version = "0.15.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5946cda23d6c1117816f63e2f72db219ff9df1acb27d079983e0666b856b455e"
+source = "git+https://github.com/zcash/librustzcash?rev=50e1f613695b1b536ad81a09937ffef711027c95#50e1f613695b1b536ad81a09937ffef711027c95"
 dependencies = [
  "bech32",
  "bs58",
@@ -9745,8 +9741,7 @@ dependencies = [
 [[package]]
 name = "zcash_client_backend"
 version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59f1d79b7a3e785ee21bef7bfb5f35ff945ce281ecaf11297a5974e0e0773050"
+source = "git+https://github.com/zcash/librustzcash?rev=50e1f613695b1b536ad81a09937ffef711027c95#50e1f613695b1b536ad81a09937ffef711027c95"
 dependencies = [
  "ambassador",
  "arti-client",
@@ -9819,8 +9814,7 @@ dependencies = [
 [[package]]
 name = "zcash_client_sqlite"
 version = "0.24.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb5b0d1c930b1f5ef65f6a76a479fe2645a7eaef1f22156a09a9e2976acda894"
+source = "git+https://github.com/zcash/librustzcash?rev=50e1f613695b1b536ad81a09937ffef711027c95#50e1f613695b1b536ad81a09937ffef711027c95"
 dependencies = [
  "ambassador",
  "bip32",
@@ -9872,8 +9866,7 @@ dependencies = [
 [[package]]
 name = "zcash_encoding"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "794f61a459ad5cd3dd60ab5b2e9a1756fe0de2bedbf8c256d510886c7b507d81"
+source = "git+https://github.com/zcash/librustzcash?rev=50e1f613695b1b536ad81a09937ffef711027c95#50e1f613695b1b536ad81a09937ffef711027c95"
 dependencies = [
  "corez",
  "hex",
@@ -9883,8 +9876,7 @@ dependencies = [
 [[package]]
 name = "zcash_keys"
 version = "0.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8533b32e75145a5325b08f1ea48e7dc1196fa1ba552d6583e43ba448189ba95f"
+source = "git+https://github.com/zcash/librustzcash?rev=50e1f613695b1b536ad81a09937ffef711027c95#50e1f613695b1b536ad81a09937ffef711027c95"
 dependencies = [
  "bech32",
  "bip32",
@@ -9930,8 +9922,7 @@ dependencies = [
 [[package]]
 name = "zcash_pool_migration"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "44fc9090b1a232ff3d8e435ac3e6bfc95b6306f2bbcdc0cd49c9f0e91eb33bd4"
+source = "git+https://github.com/zcash/librustzcash?rev=50e1f613695b1b536ad81a09937ffef711027c95#50e1f613695b1b536ad81a09937ffef711027c95"
 dependencies = [
  "blake2b_simd",
  "corez",
@@ -9952,8 +9943,7 @@ dependencies = [
 [[package]]
 name = "zcash_primitives"
 version = "0.32.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "672b83aae12c81f6cba6fde80a858d5f307894ab627905ada71a1277c3a13cb7"
+source = "git+https://github.com/zcash/librustzcash?rev=50e1f613695b1b536ad81a09937ffef711027c95#50e1f613695b1b536ad81a09937ffef711027c95"
 dependencies = [
  "blake2b_simd",
  "corez",
@@ -9982,8 +9972,7 @@ dependencies = [
 [[package]]
 name = "zcash_proofs"
 version = "0.32.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aae477369aecb955e13f21ea080dbfef74e6bee02aded95ad7c578e02df018b8"
+source = "git+https://github.com/zcash/librustzcash?rev=50e1f613695b1b536ad81a09937ffef711027c95#50e1f613695b1b536ad81a09937ffef711027c95"
 dependencies = [
  "bellman",
  "blake2b_simd",
@@ -10005,8 +9994,7 @@ dependencies = [
 [[package]]
 name = "zcash_protocol"
 version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ac8b7e3a46e90f13bb984e2ab5c450cd3943b4d3d7c280b0e766b69e721b77b"
+source = "git+https://github.com/zcash/librustzcash?rev=50e1f613695b1b536ad81a09937ffef711027c95#50e1f613695b1b536ad81a09937ffef711027c95"
 dependencies = [
  "corez",
  "document-features",
@@ -10048,8 +10036,7 @@ dependencies = [
 [[package]]
 name = "zcash_transparent"
 version = "0.13.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0acaf64f84f9fcfaa8c62ad5aa9176091d1ee45859a13cdb6d2a2cac23482460"
+source = "git+https://github.com/zcash/librustzcash?rev=50e1f613695b1b536ad81a09937ffef711027c95#50e1f613695b1b536ad81a09937ffef711027c95"
 dependencies = [
  "bip32",
  "corez",
@@ -10177,8 +10164,7 @@ dependencies = [
 [[package]]
 name = "zip321"
 version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e59a6c6294138d4730a3e8ac5b1fc37260f38b2e3925a54690fa02a4aafbf5a4"
+source = "git+https://github.com/zcash/librustzcash?rev=50e1f613695b1b536ad81a09937ffef711027c95#50e1f613695b1b536ad81a09937ffef711027c95"
 dependencies = [
  "base64 0.22.1",
  "nom 7.1.3",
