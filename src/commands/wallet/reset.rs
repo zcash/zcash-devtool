@@ -293,6 +293,10 @@ mod tests {
     use zcash_primitives::block::BlockHash;
     use zcash_protocol::local_consensus::LocalNetwork;
 
+    use crate::commands::wallet::bonsai::multisig::testing::{
+        register, vector_policy, wallet_with_one_account,
+    };
+
     type WalletAccount = zcash_client_sqlite::wallet::Account;
 
     const SEED_BIRTHDAY: u32 = 600_000;
@@ -302,6 +306,23 @@ mod tests {
         st: TestState<(), TestDb, LocalNetwork>,
         dir: tempfile::TempDir,
         identity: pq::Identity,
+    }
+
+    /// The accounts of a wallet database, each with its birthday.
+    fn accounts<DbT>(db: &DbT) -> Vec<(WalletAccount, BlockHeight)>
+    where
+        DbT: WalletRead<Account = WalletAccount>,
+    {
+        db.get_account_ids()
+            .unwrap()
+            .into_iter()
+            .map(|id| {
+                (
+                    db.get_account(id).unwrap().unwrap(),
+                    db.get_account_birthday(id).unwrap(),
+                )
+            })
+            .collect()
     }
 
     fn key(seed: u8) -> ExtendedSpendingKey {
@@ -383,22 +404,10 @@ mod tests {
         }
 
         fn plan_with(&self, identity: &pq::Identity) -> anyhow::Result<ResetPlan> {
-            let db = self.st.wallet();
-            let accounts: Vec<(WalletAccount, BlockHeight)> = db
-                .get_account_ids()
-                .unwrap()
-                .into_iter()
-                .map(|id| {
-                    (
-                        db.get_account(id).unwrap().unwrap(),
-                        db.get_account_birthday(id).unwrap(),
-                    )
-                })
-                .collect();
             plan_reset(
                 &mut WalletConfig::read(Some(self.dir.path())).unwrap(),
                 &[Box::new(identity.clone())],
-                &accounts,
+                &accounts(self.st.wallet()),
             )
         }
 
@@ -455,6 +464,28 @@ mod tests {
         let plan = w.plan().unwrap();
         assert_eq!(plan.seed.unwrap().name, "main");
         assert_eq!(described(&plan.keys), [(&key(1), "paper", 500_000)]);
+    }
+
+    #[test]
+    fn the_seed_account_keeps_its_details_when_a_policy_account_is_the_first_account() {
+        let (mnemonic, seed) = mnemonic();
+        let w = Wallet::new(Some(&mnemonic));
+        let (mut db, other_account, birthday) = wallet_with_one_account();
+        register(&mut db, &vector_policy(), &birthday).unwrap();
+        db.delete_account(other_account).unwrap();
+        db.create_account("main", &seed, &birthday, Some("source"))
+            .unwrap();
+
+        let plan = plan_reset(
+            &mut WalletConfig::read(Some(w.dir.path())).unwrap(),
+            &[Box::new(w.identity.clone())],
+            &accounts(&db),
+        )
+        .unwrap();
+        let restored = plan.seed.unwrap();
+        assert_eq!(restored.name, "main");
+        assert_eq!(restored.key_source.as_deref(), Some("source"));
+        assert!(plan.keys.is_empty());
     }
 
     #[test]
