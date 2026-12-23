@@ -4,6 +4,8 @@ The chain stands for the network in the threshold wallet tutorial
 (doc/threshold-wallet-tutorial.md). It has four commands:
 
 - `start` runs Zebra and lightwalletd on a fresh chain until it is stopped with Ctrl-C.
+  It removes the log and the block cache of lightwalletd that an earlier `start` left in
+  the directory, because they describe the earlier chain.
   It mines a block each time a transaction waits in the mempool, and then prints "Block N
   confirms", so a transaction that a wallet submits is confirmed without another command.
   It mines no other block: the chain height stays the same while users prepare and sign a
@@ -22,6 +24,7 @@ import argparse
 from contextlib import ExitStack
 import json
 from pathlib import Path
+import shutil
 import socket
 import time
 from urllib.error import URLError
@@ -43,6 +46,8 @@ COINBASE_MATURITY = 100
 MEMPOOL_POLL_SECONDS = 1
 # The log file of lightwalletd in the chain directory.
 SERVER_LOG = "lightwalletd.log"
+# The data directory of lightwalletd, which holds its block cache, in the chain directory.
+SERVER_DATA = "lightwalletd"
 # How long `coin` and `mine` wait for lightwalletd to read the new blocks, in seconds.
 SERVER_WAIT_SECONDS = 60
 
@@ -78,6 +83,12 @@ ephemeral = true
 """)
     heights = directory / "activation-heights.toml"
     heights.write_text("".join(f"{wallet} = {height}\n" for _, wallet, height in ACTIVATIONS))
+    # Each `start` begins a new chain, because Zebra keeps no state. The log and the block
+    # cache of an earlier lightwalletd describe the earlier chain: `wait_for_server` would
+    # find its heights in the log, and lightwalletd would serve its cached blocks.
+    (directory / SERVER_LOG).unlink(missing_ok=True)
+    if (directory / SERVER_DATA).exists():
+        shutil.rmtree(directory / SERVER_DATA)
 
     with ExitStack() as services:
         node = services.enter_context(
@@ -103,7 +114,7 @@ ephemeral = true
                     "--grpc-bind-addr", server,
                     "--http-bind-addr", f"127.0.0.1:{http_port}",
                     "--no-tls-very-insecure",
-                    "--data-dir", directory / "lightwalletd",
+                    "--data-dir", directory / SERVER_DATA,
                     "--log-file", directory / SERVER_LOG,
                 ],
                 directory / "lightwalletd-stdout.log",
