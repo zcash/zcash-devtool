@@ -43,6 +43,13 @@ pub(crate) fn detect(s: &str) -> Option<ForeignAddress> {
         return Some(ForeignAddress { token_class });
     }
 
+    // Try decoding as a Nano address.
+    if is_nano_address(s) {
+        return Some(ForeignAddress {
+            token_class: TokenClass::Nano,
+        });
+    }
+
     // Try decoding as an Ethereum address.
     if Regex::new(r"^0x[0-9a-fA-F]{40}$")
         .expect("valid")
@@ -73,6 +80,51 @@ pub(crate) fn detect(s: &str) -> Option<ForeignAddress> {
 
     // If we reach here, we didn't detect anything.
     None
+}
+
+/// Returns `true` if `s` is a valid Nano address: `nano_` (or the legacy `xrb_`)
+/// followed by 60 characters of Nano's base32 alphabet. These encode 4 zero bits, the
+/// 256-bit Ed25519 public key, and a 40-bit checksum (the 5-byte BLAKE2b hash of the
+/// public key, in reverse byte order).
+///
+/// - https://docs.nano.org/integration-guides/the-basics/#account-public-address
+fn is_nano_address(s: &str) -> bool {
+    const ALPHABET: &[u8; 32] = b"13456789abcdefghijkmnopqrstuwxyz";
+
+    let Some(encoded) = s.strip_prefix("nano_").or_else(|| s.strip_prefix("xrb_")) else {
+        return false;
+    };
+    if encoded.len() != 60 {
+        return false;
+    }
+
+    // 4 implicit zero bits pad the 300 encoded bits to 38 bytes, so the key and the
+    // checksum land on byte boundaries.
+    let mut decoded = [0u8; 38];
+    let mut acc: u32 = 0;
+    let mut bits = 4;
+    let mut pos = 0;
+    for c in encoded.bytes() {
+        let Some(value) = ALPHABET.iter().position(|&a| a == c) else {
+            return false;
+        };
+        acc = (acc << 5) | value as u32;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            decoded[pos] = (acc >> bits) as u8;
+            acc &= (1 << bits) - 1;
+            pos += 1;
+        }
+    }
+
+    // The first 4 encoded bits must be zero.
+    if decoded[0] != 0 {
+        return false;
+    }
+    let (public_key, checksum) = decoded[1..].split_at(32);
+    let hash = blake2b_simd::Params::new().hash_length(5).hash(public_key);
+    hash.as_bytes().iter().rev().eq(checksum.iter())
 }
 
 pub(crate) fn inspect(addr: ForeignAddress) {
@@ -113,6 +165,9 @@ enum TokenClass {
 
     /// Tokens on the XRP Ledger.
     XrpLedger,
+
+    /// Nano (XNO).
+    Nano,
 }
 
 /// A map from one-byte Base58Check prefixes decoded using the Bitcoin alphabet, to the
@@ -157,3 +212,31 @@ static BECH32M_HRP: phf::Map<&'static str, TokenClass> = phf_map! {
     "bcrt" => TokenClass::RegtestBitcoin,
     "tb" => TokenClass::TestnetBitcoin,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::{TokenClass, detect};
+
+    #[test]
+    fn nano_addresses() {
+        // From https://docs.nano.org/integration-guides/the-basics/
+        let addr = "nano_3wm37qz19zhei7nzscjcopbrbnnachs4p1gnwo5oroi3qonw6inwgoeuufdp";
+        assert!(matches!(
+            detect(addr).map(|a| a.token_class),
+            Some(TokenClass::Nano)
+        ));
+        // The legacy `xrb_` prefix encodes the same account.
+        let legacy = addr.replacen("nano_", "xrb_", 1);
+        assert!(matches!(
+            detect(&legacy).map(|a| a.token_class),
+            Some(TokenClass::Nano)
+        ));
+
+        // A changed checksum character is rejected.
+        let bad_checksum = format!("{}q", &addr[..addr.len() - 1]);
+        assert!(detect(&bad_checksum).is_none());
+        // So is a character outside the alphabet, and a truncated address.
+        assert!(detect(&addr.replacen('3', "2", 1)).is_none());
+        assert!(detect(&addr[..addr.len() - 1]).is_none());
+    }
+}
