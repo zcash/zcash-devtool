@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from bonsai_regtest import NU8_BRANCH, NU8_HEIGHT, rpc, start_services, wait_until_ready
+from bonsai_regtest import NU8_BRANCH, NU8_HEIGHT, rpc, start_chain, wait_until_ready
 
 
 BOB_PAYMENT = 100_000
@@ -28,7 +28,7 @@ def parse_unspent(listing):
 
 
 def run_round_trip(args, directory, services):
-    rpc_port, server, lightwalletd, wallet_config = start_services(args, directory, services)
+    _, zinder, rpc_port, server, _, wallet_config = start_chain(args, directory, services, 2)
 
     def devtool(*command, timeout=30, check=True):
         return subprocess.run(
@@ -91,15 +91,14 @@ def run_round_trip(args, directory, services):
         return tx, coin
 
     def sync(name="alice"):
-        # lightwalletd can report the node's tip before it serves the tip's compact block, so
-        # the wallet syncs until it has scanned the node's tip.
+        # Wait for the wallet to scan the tip of the node.
         tip_height = rpc(rpc_port, "getblockcount")
 
         def synced():
             wallet("sync", "-s", server, name=name, timeout=120)
             return balance(name)["chain_tip_height"] == tip_height
 
-        wait_until_ready(lightwalletd, synced)
+        wait_until_ready(zinder, synced)
 
     def mine_transaction(label, txid, version):
         block, = rpc(rpc_port, "generate", 1)
@@ -273,10 +272,10 @@ def run_round_trip(args, directory, services):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for binary in ("devtool", "zebrad", "lightwalletd"):
+    for binary in ("devtool", "zebrad", "zinder"):
         parser.add_argument(f"--{binary}", type=Path, required=True)
     args = parser.parse_args()
-    for binary in ("devtool", "zebrad", "lightwalletd"):
+    for binary in ("devtool", "zebrad", "zinder"):
         setattr(args, binary, getattr(args, binary).resolve(strict=True))
 
     with tempfile.TemporaryDirectory(prefix="devtool-send-manual-regtest-") as temporary:
@@ -287,7 +286,7 @@ def main():
         except Exception as failure:
             if isinstance(failure, subprocess.CalledProcessError):
                 print(failure.cmd, failure.stdout, failure.stderr)
-            for name in ("zebrad", "lightwalletd", "lightwalletd-stdout"):
+            for name in ("zebrad", "zinder"):
                 log = directory / f"{name}.log"
                 if log.exists():
                     print(f"=== {name} ===\n" + "\n".join(log.read_text().splitlines()[-20:]))

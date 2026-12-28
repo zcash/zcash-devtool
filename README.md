@@ -29,7 +29,7 @@ nix flake check               # Build with default features and test with regtes
 ```
 
 The test check runs the Cargo suite. To run the Python regtest scripts in
-`tests/` separately, provide the `zebrad` and `lightwalletd` binaries.
+`tests/` separately, provide the `zebrad` and `zinder` binaries.
 
 ## Usage
 
@@ -153,12 +153,12 @@ V3 and V4 transactions do not encode their consensus branch ID. For signature ch
 
 #### Run the NU8 regtest round trip
 
-Use Zebra at [`55fd7f75`](https://github.com/ZcashFoundation/zebra/commit/55fd7f753), the commit that releases v8.0.0, or a later version, and the [NU8 lightwalletd build at `8e77e25`](https://github.com/zcashlabs/lightwalletd/commit/8e77e2518aa668c4c0e65ca37405a267ea8bef69). The test starts both services on loopback with a fresh chain and two wallets. It uses Zebra's default regtest relaxation to fund directly from mature coinbase outputs; public Testnet does not have this relaxation. The test covers binary-file sweeps, exact-amount funding from two P2PKH coins, and exact-amount Bonsai spends to transparent and Ironwood destinations. It checks the mined transactions, their outpoints, values, fees and change, and exercises `inspect` with both local lookup and offline verification. The wallet pays the fee of ZIP 317 Revision 3, which counts one logical action for each 800 bytes of a post-quantum input. Zebra v8.0.0-rc.0 does not count the bytes this way, and it refuses these transactions.
+Use Zebra at [`55fd7f75`](https://github.com/ZcashFoundation/zebra/commit/55fd7f753), the commit that releases v8.0.0, or a later version, and [Zinder v0.43.0](https://github.com/ZcashFoundation/zinder/releases/tag/v0.43.0). The test starts both services on loopback with a fresh chain and two wallets. It uses Zebra's default regtest relaxation to fund directly from mature coinbase outputs; public Testnet does not have this relaxation. The test covers binary-file sweeps, exact-amount funding from two P2PKH coins, and exact-amount Bonsai spends to transparent and Ironwood destinations. It checks the mined transactions, their outpoints, values, fees and change, and exercises `inspect` with both local lookup and offline verification. The wallet pays the fee of ZIP 317 Revision 3, which counts one logical action for each 800 bytes of a post-quantum input. Zebra v8.0.0-rc.0 does not count the bytes this way, and it refuses these transactions.
 
 ```sh
 cargo build --locked --features regtest_support
 python3 tests/bonsai_regtest.py --devtool target/debug/zcash-devtool \
-  --zebrad /path/to/zebrad --lightwalletd /path/to/lightwalletd
+  --zebrad /path/to/zebrad --zinder /path/to/zinder
 ```
 
 `tests/send_manual_regtest.py` tests `wallet send-manual` with the same toolchain and the same arguments as `tests/bonsai_regtest.py`. The script shields two coinbase coins to one Ironwood note. After one confirmation, the script spends that note to a P2PKH receiver and a post-quantum receiver. The script then spends the post-quantum coin and the Ironwood change note in one version 7 transaction, which removes 1000 zatoshis from circulation under ZIP 233.
@@ -268,12 +268,12 @@ Without `--broadcast`, `finalize` only writes the transaction file. Read the fil
 
 `propose` pays a Unified Address as `bonsai spend` does: to its Orchard receiver, through Ironwood. A Bonsai input cannot pay a Sapling receiver. If a Unified Address has Sapling and legacy transparent receivers but no Orchard receiver, `--allow-transparent-fallback` permits a payment to its legacy transparent receiver.
 
-The regtest test runs this whole flow with three wallets and a 2-of-3 policy, and checks that one signature is not sufficient. It passes `--yes` to `sign`, because it runs without a terminal. It needs the same Zebra and lightwalletd builds as the single-key test:
+The regtest test runs this whole flow with three wallets and a 2-of-3 policy, and checks that one signature is not sufficient. It passes `--yes` to `sign`, because it runs without a terminal. It needs the same Zebra and Zinder builds as the single-key test:
 
 ```sh
 cargo build --locked --features regtest_support
 python3 tests/bonsai_multisig_regtest.py --devtool target/debug/zcash-devtool \
-  --zebrad /path/to/zebrad --lightwalletd /path/to/lightwalletd
+  --zebrad /path/to/zebrad --zinder /path/to/zinder
 ```
 
 #### A cosigner with a hardware signer

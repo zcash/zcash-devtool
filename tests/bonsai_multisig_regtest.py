@@ -13,18 +13,13 @@ import hashlib
 from contextlib import ExitStack
 import json
 from pathlib import Path
-import socket
 import subprocess
 import tempfile
-from urllib.error import URLError
 
 from bonsai_regtest import (
-    ACTIVATIONS,
-    MINER_ADDRESS,
     NU8_BRANCH,
     NU8_HEIGHT,
-    daemon,
-    local_ports,
+    start_chain,
     rpc,
     wait_until_ready,
 )
@@ -41,65 +36,7 @@ COMMAND_TIMEOUT = 300
 
 
 def run(args, directory, services):
-    p2p_port, rpc_port, grpc_port, http_port = local_ports(4)
-    server = f"127.0.0.1:{grpc_port}"
-    node_config = directory / "zebrad.toml"
-    node_activations = "\n".join(f'"{node}" = {height}' for node, _, height in ACTIVATIONS)
-    node_config.write_text(f"""
-[network]
-network = "Regtest"
-listen_addr = "127.0.0.1:{p2p_port}"
-initial_testnet_peers = []
-
-[network.testnet_parameters.activation_heights]
-{node_activations}
-
-[consensus]
-checkpoint_sync = false
-
-[mining]
-miner_address = "{MINER_ADDRESS}"
-
-[rpc]
-listen_addr = "127.0.0.1:{rpc_port}"
-enable_cookie_auth = false
-
-[state]
-ephemeral = true
-""")
-    wallet_config = directory / "activation-heights.toml"
-    wallet_config.write_text(
-        "".join(f"{wallet} = {height}\n" for _, wallet, height in ACTIVATIONS)
-    )
-    node = services.enter_context(
-        daemon([args.zebrad, "-c", node_config, "start"], directory / "zebrad.log")
-    )
-
-    def node_ready():
-        try:
-            return rpc(rpc_port, "getblockcount") >= 0
-        except (URLError, RuntimeError):
-            return False
-
-    wait_until_ready(node, node_ready)
-    rpc(rpc_port, "generate", 1)
-    lightwalletd = services.enter_context(
-        daemon(
-            [
-                args.lightwalletd,
-                "--rpchost", "127.0.0.1",
-                "--rpcport", str(rpc_port),
-                "--rpcuser", "regtest",
-                "--rpcpassword", "regtest",
-                "--grpc-bind-addr", server,
-                "--http-bind-addr", f"127.0.0.1:{http_port}",
-                "--no-tls-very-insecure",
-                "--data-dir", directory / "lightwalletd",
-                "--log-file", directory / "lightwalletd.log",
-            ],
-            directory / "lightwalletd-stdout.log",
-        )
-    )
+    _, zinder, rpc_port, server, _, wallet_config = start_chain(args, directory, services, 1)
 
     def devtool(*command, check=True):
         return subprocess.run(
@@ -117,14 +54,6 @@ ephemeral = true
     def identity(name):
         return directory / f"{name}.identity"
 
-    def lightwalletd_ready():
-        try:
-            with socket.create_connection(("127.0.0.1", grpc_port), timeout=0.25):
-                return True
-        except OSError:
-            return False
-
-    wait_until_ready(lightwalletd, lightwalletd_ready)
     hardware = HARDWARE_COSIGNER if args.device_emulator else None
     # The wallet that pays to the threshold wallet and submits the transactions. It needs
     # a seed, so it is not the wallet of the hardware cosigner.
@@ -279,9 +208,8 @@ ephemeral = true
 
     def server_at_tip():
         tip_height = rpc(rpc_port, "getblockcount")
-        # GetLightdInfo is cached by lightwalletd, including its branch ID.
         wait_until_ready(
-            lightwalletd,
+            zinder,
             lambda: json.loads(wallet(payer, "get-info", "-s", server).stdout)["chain_tip_height"]
             == tip_height,
         )
@@ -310,10 +238,9 @@ ephemeral = true
 
         def scanned_tip():
             done = wallet(name, "sync", "-s", server)
-            # The block cache of lightwalletd can be behind the node for a moment.
             return f"Latest block height is {tip_height}" in done.stdout + done.stderr
 
-        wait_until_ready(lightwalletd, scanned_tip)
+        wait_until_ready(zinder, scanned_tip)
 
     def pay(value):
         """The payer pays `value` zatoshis to the threshold address with the normal `send`."""
@@ -474,7 +401,7 @@ ephemeral = true
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for binary in ("devtool", "zebrad", "lightwalletd"):
+    for binary in ("devtool", "zebrad", "zinder"):
         parser.add_argument(f"--{binary}", type=Path, required=True)
     parser.add_argument(
         "--device-emulator", type=Path,
@@ -482,7 +409,7 @@ def main():
              "Alice holds no seed: the device code gives her keys and signs for her.",
     )
     args = parser.parse_args()
-    for binary in ("devtool", "zebrad", "lightwalletd"):
+    for binary in ("devtool", "zebrad", "zinder"):
         setattr(args, binary, getattr(args, binary).resolve(strict=True))
 
     with tempfile.TemporaryDirectory(prefix="devtool-bonsai-multisig-") as temporary:
@@ -493,7 +420,7 @@ def main():
         except Exception as failure:
             if isinstance(failure, subprocess.CalledProcessError):
                 print(failure.cmd, failure.stdout, failure.stderr)
-            for name in ("zebrad", "lightwalletd", "lightwalletd-stdout"):
+            for name in ("zebrad", "zinder"):
                 log = directory / f"{name}.log"
                 if log.exists():
                     print(f"=== {name} ===\n" + "\n".join(log.read_text().splitlines()[-20:]))

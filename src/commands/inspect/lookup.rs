@@ -4,7 +4,7 @@ use anyhow::{Context, anyhow, ensure};
 use tonic::{Code, transport::Channel};
 use zcash_client_backend::proto::{
     compact_formats::CompactBlock,
-    service::{BlockId, Empty, TxFilter, compact_tx_streamer_client::CompactTxStreamerClient},
+    service::{BlockId, TxFilter, compact_tx_streamer_client::CompactTxStreamerClient},
 };
 use zcash_primitives::transaction::{Transaction, TxId};
 use zcash_protocol::consensus::{BlockHeight, BranchId};
@@ -28,7 +28,7 @@ impl Lightwalletd {
         let mut inner = connection
             .connect(expected.unwrap_or(Network::Main), None::<&Path>)
             .await?;
-        let info = inner.get_lightd_info(Empty {}).await?.into_inner();
+        let info = crate::remote::server_info(&mut inner).await?;
         let reported = Network::parse(&info.chain_name).map_err(|error| anyhow!(error))?;
         if let Some(expected) = expected {
             ensure!(

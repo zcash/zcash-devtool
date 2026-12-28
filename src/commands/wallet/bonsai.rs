@@ -865,10 +865,7 @@ async fn broadcast_transaction(
         "Expected a Bonsai v7 transaction on the NU8 branch"
     );
     let mut client = connection.connect(network, wallet_dir).await?;
-    let info = client
-        .get_lightd_info(service::Empty {})
-        .await?
-        .into_inner();
+    let info = crate::remote::server_info(&mut client).await?;
     check_broadcast_target(network, &info, tx.expiry_height())?;
     let mut data = Vec::new();
     tx.write(&mut data)?;

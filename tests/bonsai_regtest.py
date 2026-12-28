@@ -3,6 +3,7 @@
 import argparse
 from contextlib import ExitStack, contextmanager
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -54,9 +55,9 @@ def local_ports(count):
 
 
 @contextmanager
-def daemon(command, log):
+def daemon(command, log, *, env=None):
     with log.open("w") as output:
-        process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
+        process = subprocess.Popen(command, env=env, stdout=output, stderr=subprocess.STDOUT)
         try:
             yield process
         finally:
@@ -79,14 +80,17 @@ def wait_until_ready(process, probe):
     raise RuntimeError("Server did not become ready")
 
 
-def start_services(args, directory, services):
-    """Start a fresh NU8 regtest node and a light wallet server on loopback.
+def indexed(ops_port, height):
+    try:
+        with urlopen(f"http://127.0.0.1:{ops_port}/readyz", timeout=2) as response:
+            status = json.load(response)
+        return status["status"] == "ready" and status["current_height"] >= height
+    except (URLError, OSError):
+        return False
 
-    Returns the node's RPC port, the light wallet server's address, its process,
-    and the activation-heights file for `wallet init`. Both processes stop when
-    the caller closes `services`.
-    """
-    p2p_port, rpc_port, grpc_port, http_port = local_ports(4)
+
+def start_chain(args, directory, services, initial_blocks):
+    p2p_port, rpc_port, grpc_port, ops_port, control_port, query_port = local_ports(6)
     server = f"127.0.0.1:{grpc_port}"
     node_config = directory / "zebrad.toml"
     node_activations = "\n".join(f'"{node}" = {height}' for node, _, height in ACTIVATIONS)
@@ -127,40 +131,33 @@ ephemeral = true
             return False
 
     wait_until_ready(node, node_ready)
-    # The wallet sync that precedes address generation needs a non-genesis
-    # anchor block: lightwalletd's GetTreeState rejects height zero.
-    rpc(rpc_port, "generate", 2)
-    lightwalletd = services.enter_context(
+    rpc(rpc_port, "generate", initial_blocks)
+    # Zebra starts with an empty chain. Give Zinder a fresh index on every run.
+    data = services.enter_context(tempfile.TemporaryDirectory(dir=directory))
+    control = f"127.0.0.1:{control_port}"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("ZINDER_")}
+    env.update(
+        ZINDER_NETWORK__NAME="zcash-regtest",
+        ZINDER_NODE__JSON_RPC_ADDR=f"http://127.0.0.1:{rpc_port}",
+        ZINDER_NODE__AUTH__METHOD="none",
+        ZINDER_QUERY__LISTEN_ADDR=f"127.0.0.1:{query_port}",
+        ZINDER_COMPAT__LISTEN_ADDR=server,
+        ZINDER_OPS__LISTEN_ADDR=f"127.0.0.1:{ops_port}",
+        ZINDER_INGEST_CONTROL__LISTEN_ADDR=control,
+        ZINDER_INGEST_CONTROL__ADDR=f"http://{control}",
+    )
+    zinder = services.enter_context(
         daemon(
-            [
-                args.lightwalletd,
-                "--rpchost", "127.0.0.1",
-                "--rpcport", str(rpc_port),
-                "--rpcuser", "regtest",
-                "--rpcpassword", "regtest",
-                "--grpc-bind-addr", server,
-                "--http-bind-addr", f"127.0.0.1:{http_port}",
-                "--no-tls-very-insecure",
-                "--data-dir", directory / "lightwalletd",
-                "--log-file", directory / "lightwalletd.log",
-            ],
-            directory / "lightwalletd-stdout.log",
+            [args.zinder, "serve", "--preset", "wallet", "--data-dir", data],
+            directory / "zinder.log", env=env,
         )
     )
-
-    def lightwalletd_ready():
-        try:
-            with socket.create_connection(("127.0.0.1", grpc_port), timeout=0.25):
-                return True
-        except OSError:
-            return False
-
-    wait_until_ready(lightwalletd, lightwalletd_ready)
-    return rpc_port, server, lightwalletd, wallet_config
+    wait_until_ready(zinder, lambda: indexed(ops_port, initial_blocks))
+    return node, zinder, rpc_port, server, ops_port, wallet_config
 
 
 def run_round_trip(args, directory, services):
-    rpc_port, server, lightwalletd, wallet_config = start_services(args, directory, services)
+    _, zinder, rpc_port, server, _, wallet_config = start_chain(args, directory, services, 2)
 
     def devtool(*command, timeout=30, check=True):
         return subprocess.run(
@@ -173,6 +170,7 @@ def run_round_trip(args, directory, services):
 
     identity = directory / "alice-identity"
     bob_identity = directory / "bob-identity"
+
     wallet(
         "init", "--name", "Alice", "-i", identity, "-n", "regtest", "--birthday", "2",
         "--activation-heights", wallet_config, "-s", server,
@@ -225,9 +223,8 @@ def run_round_trip(args, directory, services):
     assert tip["consensus"]["chaintip"] == NU8_BRANCH
 
     def wait_for_tip(tip_height):
-        # GetLightdInfo is cached by lightwalletd, including its branch ID.
         wait_until_ready(
-            lightwalletd,
+            zinder,
             lambda: json.loads(wallet("get-info", "-s", server).stdout)["chain_tip_height"]
             == tip_height,
         )
@@ -237,6 +234,7 @@ def run_round_trip(args, directory, services):
         assert txid in rpc(rpc_port, "getblock", block)["tx"], (label, txid, block)
         tx = rpc(rpc_port, "getrawtransaction", txid, 1)
         assert tx["confirmations"] >= 1
+        wait_for_tip(tx["height"])
         assert tx["version"] == 7
         if expected_bytes is not None:
             assert bytes.fromhex(tx["hex"]) == expected_bytes
@@ -338,7 +336,7 @@ def run_round_trip(args, directory, services):
     # same server for both the transaction and its previous outputs.
     for data in (fund["hex"], fund["txid"]):
         looked_up = inspect_lookup(data)
-        assert f"ID: {fund['txid']}" in looked_up and "Explicit fee: 3000 zatoshis" in looked_up
+        assert f"ID: {fund['txid']}" in looked_up and "Explicit fee: 3000 zatoshis" in looked_up, looked_up
         assert "output 1: 200000 zatoshis" in looked_up
         resolved = [
             json.loads(line.split("Previous output: ", 1)[1])
@@ -396,7 +394,7 @@ def run_round_trip(args, directory, services):
 
     for data in (spend["hex"], spend["txid"]):
         looked_up = inspect_lookup(data, "--network", "regtest")
-        assert f"ID: {spend['txid']}" in looked_up and "Explicit fee: 10000 zatoshis" in looked_up
+        assert f"ID: {spend['txid']}" in looked_up and "Explicit fee: 10000 zatoshis" in looked_up, looked_up
         assert f"prevout: txid {fund['txid']}, index 1" in looked_up
         assert "output 1: 140000 zatoshis" in looked_up
         assert "PQ spend 0 verified" in looked_up
@@ -448,10 +446,10 @@ def run_round_trip(args, directory, services):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for binary in ("devtool", "zebrad", "lightwalletd"):
+    for binary in ("devtool", "zebrad", "zinder"):
         parser.add_argument(f"--{binary}", type=Path, required=True)
     args = parser.parse_args()
-    for binary in ("devtool", "zebrad", "lightwalletd"):
+    for binary in ("devtool", "zebrad", "zinder"):
         setattr(args, binary, getattr(args, binary).resolve(strict=True))
 
     with tempfile.TemporaryDirectory(prefix="devtool-bonsai-regtest-") as temporary:
@@ -462,7 +460,7 @@ def main():
         except Exception as failure:
             if isinstance(failure, subprocess.CalledProcessError):
                 print(failure.stdout, failure.stderr)
-            for name in ("zebrad", "lightwalletd", "lightwalletd-stdout"):
+            for name in ("zebrad", "zinder"):
                 log = directory / f"{name}.log"
                 if log.exists():
                     print(f"=== {name} ===\n" + "\n".join(log.read_text().splitlines()[-20:]))

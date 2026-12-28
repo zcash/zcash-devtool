@@ -925,10 +925,7 @@ impl Propose {
             address(&policy, index).ok_or(MultisigError::NoAddressAtIndex(self.index))?;
 
         let mut client = self.connection.connect(network, wallet_dir).await?;
-        let info = client
-            .get_lightd_info(service::Empty {})
-            .await?
-            .into_inner();
+        let info = crate::remote::server_info(&mut client).await?;
         if info.chain_name != network.name() {
             return Err(SpendError::ServerNetworkMismatch.into());
         }

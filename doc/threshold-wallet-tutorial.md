@@ -96,14 +96,12 @@ What you need
   cargo build --locked --features regtest_support
   ```
 
-- **Zebra and lightwalletd for NU8.** Zebra is a Zcash node: it keeps the chain. A
-  wallet does not talk to a node. It talks to lightwalletd, a *lightwallet server* that
-  reads the chain from the node. Build Zebra at
-  [`55fd7f75`](https://github.com/ZcashFoundation/zebra/commit/55fd7f753), the commit that
-  releases v8.0.0, or a later version, and the
-  [NU8 lightwalletd at `8e77e25`](https://github.com/zcashlabs/lightwalletd/commit/8e77e2518aa668c4c0e65ca37405a267ea8bef69),
-  as their own instructions say. These are the builds that the regtest tests of this
-  repository use.
+- **Zebra and Zinder for NU8.** Use
+  [Zebra v8.0.0](https://github.com/ZcashFoundation/zebra/commit/55fd7f753) or later and
+  [Zinder v0.43.0](https://github.com/ZcashFoundation/zinder/releases/tag/v0.43.0).
+  Zebra runs the local Zcash node. Zinder reads the chain from Zebra and serves the
+  wallets. The tutorial script starts Zinder with the `wallet` preset so that wallets
+  can query post-quantum addresses.
 - **Two terminals**, both in the root folder of this repository. The first terminal runs
   the chain. You type the commands of the members in the second one.
 
@@ -118,7 +116,7 @@ The script `tests/bonsai_local_chain.py` runs the local chain. This tutorial cal
 
 ```sh
 python3 tests/bonsai_local_chain.py start --dir "$HOME/threshold-tutorial/chain" \
-  --zebrad /path/to/zebrad --lightwalletd /path/to/lightwalletd
+  --zebrad /path/to/zebrad --zinder /path/to/zinder
 ```
 
 The command prints "The local chain runs" and keeps running. It plays the network:
