@@ -164,21 +164,25 @@ fn decode_accounts(bytes: &[u8]) -> Result<ZcashAccounts, ReadAccountsError> {
     })
 }
 
-/// Returns the network that `ufvk` is encoded for, and its encoding for `network`.
+/// Selects the viewing key for `wallet init-fvk`.
 ///
-/// The key of a ZIP 32 account depends on the coin type of its network, so a key is the
-/// key of the same account only on a network with the same coin type.
-///
-/// - Outputs: the network of `ufvk`, and the encoding of the same key bytes for `network`.
-///   The errors are [`ReadAccountsError::ViewingKey`] if `ufvk` is not a unified full
-///   viewing key, and [`ReadAccountsError::CoinTypeMismatch`] if the coin type of
-///   `network` differs from that of the network of `ufvk`.
+/// - Preconditions: None.
+/// - Inputs: `ufvk` is the key from the hardware signer. `network` is the optional
+///   target network from `--network`.
+/// - Outputs: The original network and the key encoded for the target network.
+///   Without a target, the key retains its original encoding.
+///   Returns [`ReadAccountsError::ViewingKey`] for an invalid key or
+///   [`ReadAccountsError::CoinTypeMismatch`] if the networks use different coin types.
+/// - Side effects: None.
 fn encode_for_network(
     ufvk: &str,
-    network: NetworkType,
+    network: Option<NetworkType>,
 ) -> Result<(NetworkType, String), ReadAccountsError> {
     let (encoded_for, _revision, key) =
         Ufvk::decode(ufvk).map_err(ReadAccountsError::ViewingKey)?;
+    let Some(network) = network else {
+        return Ok((encoded_for, ufvk.to_owned()));
+    };
     if encoded_for.coin_type() != network.coin_type() {
         return Err(ReadAccountsError::CoinTypeMismatch {
             key_network: encoded_for,
@@ -206,18 +210,14 @@ impl ReadAccounts {
         let fingerprint = hex::encode(list.seed_fingerprint);
         println!("Seed fingerprint: {fingerprint}");
         for account in &list.accounts {
-            let (encoded_for, _) = encode_for_network(&account.ufvk, NetworkType::Main)?;
+            let (encoded_for, key) =
+                encode_for_network(&account.ufvk, self.network.map(NetworkType::from))?;
             let name = account.name.as_deref().unwrap_or("no name");
             println!("Account {} ({name}):", account.index);
             println!("  Viewing key ({encoded_for:?}): {}", account.ufvk);
-            let key = match self.network {
-                Some(network) => {
-                    let (_, key) = encode_for_network(&account.ufvk, network.into())?;
-                    println!("  Viewing key ({:?}): {key}", NetworkType::from(network));
-                    key
-                }
-                None => account.ufvk.clone(),
-            };
+            if let Some(network) = self.network {
+                println!("  Viewing key ({:?}): {key}", NetworkType::from(network));
+            }
             println!(
                 "  To make a wallet without a seed for this account:\n    zcash-devtool wallet -w <DIR> init-fvk --name <NAME> --fvk {key} --seed-fingerprint {fingerprint} --hd-account-index {} -s <SERVER>",
                 account.index
@@ -445,9 +445,18 @@ mod tests {
     }
 
     #[test]
+    fn read_accounts_preserves_a_testnet_key_without_a_target_network() {
+        let ufvk = ufvk_on(&TEST_NETWORK);
+        assert_eq!(
+            encode_for_network(&ufvk, None).unwrap(),
+            (NetworkType::Test, ufvk)
+        );
+    }
+
+    #[test]
     fn a_testnet_viewing_key_keeps_its_items_in_the_regtest_encoding() {
         let ufvk = ufvk_on(&TEST_NETWORK);
-        let (encoded_for, regtest) = encode_for_network(&ufvk, NetworkType::Regtest).unwrap();
+        let (encoded_for, regtest) = encode_for_network(&ufvk, Some(NetworkType::Regtest)).unwrap();
         assert_eq!(encoded_for, NetworkType::Test);
         assert_ne!(regtest, ufvk);
         let (network, _, key) = Ufvk::decode(&regtest).unwrap();
@@ -455,7 +464,7 @@ mod tests {
         let (_, _, original) = Ufvk::decode(&ufvk).unwrap();
         assert_eq!(key, original);
         assert!(matches!(
-            encode_for_network("not a key", NetworkType::Regtest),
+            encode_for_network("not a key", Some(NetworkType::Regtest)),
             Err(ReadAccountsError::ViewingKey(_))
         ));
     }
@@ -470,7 +479,7 @@ mod tests {
 
         for network in [NetworkType::Test, NetworkType::Regtest] {
             assert!(matches!(
-                encode_for_network(&mainnet_ufvk(), network),
+                encode_for_network(&mainnet_ufvk(), Some(network)),
                 Err(ReadAccountsError::CoinTypeMismatch {
                     key_network: NetworkType::Main,
                     requested,
@@ -478,9 +487,9 @@ mod tests {
             ));
         }
         assert!(matches!(
-            encode_for_network(&ufvk_on(&TEST_NETWORK), NetworkType::Main),
+            encode_for_network(&ufvk_on(&TEST_NETWORK), Some(NetworkType::Main)),
             Err(ReadAccountsError::CoinTypeMismatch { .. })
         ));
-        assert!(encode_for_network(&mainnet_ufvk(), NetworkType::Main).is_ok());
+        assert!(encode_for_network(&mainnet_ufvk(), Some(NetworkType::Main)).is_ok());
     }
 }
