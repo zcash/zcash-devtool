@@ -16,9 +16,9 @@ use zcash_protocol::ShieldedPool;
 use zcash_protocol::consensus::BlockHeight;
 use zcash_protocol::value::Zatoshis;
 
-use crate::{commands::select_account, config::get_wallet_network, data::get_db_paths};
-
-use super::store::open_connection;
+use crate::{
+    commands::select_account, config::get_wallet_network, wallet_db::open_wallet_connection,
+};
 
 /// Options accepted for the `migration plan` command.
 #[derive(Debug, Args)]
@@ -85,8 +85,7 @@ where
 impl Command {
     pub(crate) fn run(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
         let params = get_wallet_network(wallet_dir.as_ref())?;
-        let (_, db_path) = get_db_paths(wallet_dir.as_ref());
-        let mut conn = open_connection(&db_path)?;
+        let mut conn = open_wallet_connection(wallet_dir.as_ref())?;
         let wallet_db =
             WalletDb::from_connection(&mut conn, params, SystemClock, UnwrapErr(SysRng));
         let account = select_account(&wallet_db, self.account_id)?;

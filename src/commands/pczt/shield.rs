@@ -23,7 +23,7 @@ use zcash_client_backend::{
     proposal::MaxTransactionSize,
     wallet::OvkPolicy,
 };
-use zcash_client_sqlite::{WalletDb, util::SystemClock};
+use zcash_client_sqlite::util::SystemClock;
 use zcash_keys::encoding::AddressCodec;
 use zcash_protocol::{
     ShieldedPool,
@@ -31,7 +31,7 @@ use zcash_protocol::{
     value::Zatoshis,
 };
 
-use crate::{commands::select_account, config::WalletConfig, data::get_db_paths, error};
+use crate::{commands::select_account, config::WalletConfig, error, wallet_db::open_wallet_db};
 
 // Options accepted for the `pczt shield` command
 #[derive(Debug, Args)]
@@ -63,8 +63,8 @@ impl Command {
         let config = WalletConfig::read(wallet_dir.as_ref())?;
         let params = config.network();
 
-        let (_, db_data) = get_db_paths(wallet_dir.as_ref());
-        let mut db_data = WalletDb::for_path(db_data, params, SystemClock, UnwrapErr(SysRng))?;
+        let mut db_data =
+            open_wallet_db(wallet_dir.as_ref(), params, SystemClock, UnwrapErr(SysRng))?;
         let account = select_account(&db_data, self.account_id)?;
 
         let addresses = self

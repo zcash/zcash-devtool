@@ -35,6 +35,7 @@ use crate::{
     data::{get_block_path, get_blocks_dir, get_db_paths},
     error,
     remote::ConnectionArgs,
+    wallet_db::open_wallet_db,
 };
 
 #[cfg(feature = "transparent-inputs")]
@@ -89,10 +90,11 @@ impl Command {
     ) -> Result<(), anyhow::Error> {
         let params = get_wallet_network(wallet_dir.as_ref())?;
 
-        let (fsblockdb_root, db_data) = get_db_paths(wallet_dir.as_ref());
+        let (fsblockdb_root, _) = get_db_paths(wallet_dir.as_ref());
         let fsblockdb_root = fsblockdb_root.as_path();
+        let mut db_data =
+            open_wallet_db(wallet_dir.as_ref(), params, SystemClock, UnwrapErr(SysRng))?;
         let mut db_cache = FsBlockDb::for_path(fsblockdb_root).map_err(error::Error::from)?;
-        let mut db_data = WalletDb::for_path(db_data, params, SystemClock, UnwrapErr(SysRng))?;
         let mut client = self.connection.connect(params, wallet_dir.as_ref()).await?;
 
         #[cfg(feature = "tui")]

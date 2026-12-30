@@ -7,16 +7,12 @@ use zcash_client_backend::{
     data_api::{AccountBirthday, AccountPurpose, WalletWrite, Zip32Derivation},
     proto::service,
 };
-use zcash_client_sqlite::{WalletDb, util::SystemClock};
+use zcash_client_sqlite::util::SystemClock;
 use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_protocol::consensus;
 use zip32::fingerprint::SeedFingerprint;
 
-use crate::{
-    data::{Network, get_db_paths},
-    error, parse_hex,
-    remote::ConnectionArgs,
-};
+use crate::{data::Network, error, parse_hex, remote::ConnectionArgs, wallet_db::open_wallet_db};
 
 // Options accepted for the `import-ufvk` command
 #[derive(Debug, Args)]
@@ -62,8 +58,8 @@ impl Command {
             }
         };
 
-        let (_, db_data) = get_db_paths(wallet_dir.as_ref());
-        let mut db_data = WalletDb::for_path(db_data, params, SystemClock, UnwrapErr(SysRng))?;
+        let mut db_data =
+            open_wallet_db(wallet_dir.as_ref(), params, SystemClock, UnwrapErr(SysRng))?;
 
         // Construct an `AccountBirthday` for the account's birthday.
         let birthday = {

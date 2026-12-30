@@ -1,6 +1,6 @@
 use anyhow::{anyhow, bail};
 use clap::Args;
-use rusqlite::{Connection, named_params};
+use rusqlite::named_params;
 use time::macros::format_description;
 use uuid::Uuid;
 
@@ -13,8 +13,8 @@ use zcash_protocol::{
 
 use crate::{
     config::get_wallet_network,
-    data::get_db_paths,
     ui::{format_zec, ticker},
+    wallet_db::open_wallet_connection,
 };
 
 // Options accepted for the `list-tx` command
@@ -55,15 +55,13 @@ impl ListMode {
 impl Command {
     pub(crate) fn run(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
         let net = get_wallet_network(wallet_dir.as_ref())?.network_type();
-        let (_, db_data) = get_db_paths(wallet_dir);
         let mode = self
             .mode
             .as_ref()
             .map_or(Ok(ListMode::Text), |s| ListMode::parse(s.as_str()))
             .map_err(|_| anyhow::Error::msg("Invalid printing mode"))?;
 
-        let conn = Connection::open(db_data)?;
-        rusqlite::vtab::array::load_module(&conn)?;
+        let conn = open_wallet_connection(wallet_dir)?;
 
         let mut stmt_txs = conn.prepare(
             "SELECT mined_height,

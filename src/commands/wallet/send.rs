@@ -19,7 +19,7 @@ use zcash_client_backend::{
     proto::service::{self, compact_tx_streamer_client::CompactTxStreamerClient},
     wallet::OvkPolicy,
 };
-use zcash_client_sqlite::{WalletDb, util::SystemClock};
+use zcash_client_sqlite::util::SystemClock;
 use zcash_keys::keys::UnifiedSpendingKey;
 use zcash_primitives::transaction::TxVersion;
 use zcash_proofs::prover::LocalTxProver;
@@ -36,10 +36,10 @@ use crate::{
         wallet::propose::{FundingPolicy, SpendPolicyArgs, propose_payment, split_policy},
     },
     config::WalletConfig,
-    data::get_db_paths,
     error,
     remote::ConnectionArgs,
     ui::proposal::print_proposal,
+    wallet_db::open_wallet_db,
 };
 
 // Options accepted for the `send` command
@@ -203,8 +203,7 @@ pub(crate) async fn pay<C: PaymentContext>(
     let mut config = WalletConfig::read(wallet_dir.as_ref())?;
     let params = config.network();
 
-    let (_, db_data) = get_db_paths(wallet_dir.as_ref());
-    let mut db_data = WalletDb::for_path(db_data, params, SystemClock, UnwrapErr(SysRng))?;
+    let mut db_data = open_wallet_db(wallet_dir.as_ref(), params, SystemClock, UnwrapErr(SysRng))?;
     let account = select_account(&db_data, context.spending_account())?;
     let derivation = account
         .source()

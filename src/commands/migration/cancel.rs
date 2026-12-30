@@ -6,9 +6,11 @@ use uuid::Uuid;
 use zcash_client_backend::data_api::Account as _;
 use zcash_client_sqlite::{WalletDb, util::SystemClock};
 
-use crate::{commands::select_account, config::get_wallet_network, data::get_db_paths};
+use crate::{
+    commands::select_account, config::get_wallet_network, wallet_db::open_wallet_connection,
+};
 
-use super::store::{migration_store, open_connection};
+use super::store::migration_store;
 
 /// Options accepted for the `migration cancel` command.
 #[derive(Debug, Args)]
@@ -32,8 +34,7 @@ impl Command {
     ///   many transactions were released, already mined, or already broadcast.
     pub(crate) fn run(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
         let params = get_wallet_network(wallet_dir.as_ref())?;
-        let (_, db_path) = get_db_paths(wallet_dir.as_ref());
-        let mut conn = open_connection(&db_path)?;
+        let mut conn = open_wallet_connection(wallet_dir.as_ref())?;
 
         // `WalletDb` and the migration store both borrow the connection, so the account is
         // resolved in its own scope first.

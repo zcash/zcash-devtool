@@ -9,10 +9,10 @@ use tokio::io::{AsyncWriteExt, stdout};
 use uuid::Uuid;
 use zcash_address::unified::{Encoding, Ufvk};
 use zcash_client_backend::data_api::Account;
-use zcash_client_sqlite::{WalletDb, util::SystemClock};
+use zcash_client_sqlite::util::SystemClock;
 use zcash_protocol::consensus::{NetworkConstants as _, NetworkType};
 
-use crate::{ShutdownListener, config::WalletConfig, data::get_db_paths};
+use crate::{ShutdownListener, config::WalletConfig, wallet_db::open_wallet_db};
 
 use super::select_account;
 
@@ -248,8 +248,7 @@ impl Enroll {
         let config = WalletConfig::read(wallet_dir.as_ref())?;
         let params = config.network();
 
-        let (_, db_data) = get_db_paths(wallet_dir.as_ref());
-        let db_data = WalletDb::for_path(db_data, params, SystemClock, UnwrapErr(SysRng))?;
+        let db_data = open_wallet_db(wallet_dir.as_ref(), params, SystemClock, UnwrapErr(SysRng))?;
         let account = select_account(&db_data, self.account_id)?;
 
         let key_derivation = account

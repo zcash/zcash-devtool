@@ -22,7 +22,7 @@ use zcash_protocol::{
     zip315,
 };
 
-use crate::{config::get_wallet_network, data::get_db_paths, remote::ConnectionArgs};
+use crate::{config::get_wallet_network, remote::ConnectionArgs, wallet_db::open_wallet_db};
 
 // Options accepted for the `enhance` command
 #[derive(Debug, Args)]
@@ -78,9 +78,8 @@ async fn fetch_transaction<P: Parameters>(
 impl Command {
     pub(crate) async fn run(self, wallet_dir: Option<String>) -> Result<(), anyhow::Error> {
         let params = get_wallet_network(wallet_dir.as_ref())?;
-        let (_, db_data) = get_db_paths(wallet_dir.as_ref());
-
-        let mut db_data = WalletDb::for_path(db_data, params, SystemClock, UnwrapErr(SysRng))?;
+        let mut db_data =
+            open_wallet_db(wallet_dir.as_ref(), params, SystemClock, UnwrapErr(SysRng))?;
 
         // TODO:
         // - Create a shared Tor client.

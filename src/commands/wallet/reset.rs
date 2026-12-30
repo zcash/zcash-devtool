@@ -5,13 +5,11 @@ use zcash_client_backend::{
     data_api::{Account, WalletRead},
     proto::service,
 };
-use zcash_client_sqlite::{WalletDb, util::SystemClock};
+use zcash_client_sqlite::util::SystemClock;
 
 use crate::{
-    commands::wallet::bonsai::multisig::recorded_account_count,
-    config::WalletConfig,
-    data::{erase_wallet_state, get_db_paths},
-    remote::ConnectionArgs,
+    commands::wallet::bonsai::multisig::recorded_account_count, config::WalletConfig,
+    data::erase_wallet_state, remote::ConnectionArgs, wallet_db::open_wallet_db,
 };
 
 // Options accepted for the `reset` command
@@ -70,8 +68,8 @@ impl Command {
 
         // Get the account name and key source to preserve them.
         let (account_name, key_source) = {
-            let (_, db_data) = get_db_paths(wallet_dir.as_ref());
-            let db_data = WalletDb::for_path(db_data, params, SystemClock, UnwrapErr(SysRng))?;
+            let db_data =
+                open_wallet_db(wallet_dir.as_ref(), params, SystemClock, UnwrapErr(SysRng))?;
 
             let account_id = *db_data
                 .get_account_ids()?

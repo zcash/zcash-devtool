@@ -31,8 +31,8 @@ use zcash_protocol::{ShieldedPool, consensus::Parameters, value::Zatoshis, zip31
 use zip321::{Payment, TransactionRequest};
 
 use crate::{
-    commands::select_account, config::get_wallet_network, data::get_db_paths, error,
-    ui::proposal::print_proposal,
+    commands::select_account, config::get_wallet_network, error, ui::proposal::print_proposal,
+    wallet_db::open_wallet_db,
 };
 
 // Options accepted for the `propose` command
@@ -220,8 +220,8 @@ impl Command {
     pub(crate) async fn run(self, wallet_dir: Option<String>) -> Result<(), anyhow::Error> {
         let params = get_wallet_network(wallet_dir.as_ref())?;
 
-        let (_, db_data) = get_db_paths(wallet_dir.as_ref());
-        let mut db_data = WalletDb::for_path(db_data, params, SystemClock, UnwrapErr(SysRng))?;
+        let mut db_data =
+            open_wallet_db(wallet_dir.as_ref(), params, SystemClock, UnwrapErr(SysRng))?;
         let account = select_account(&db_data, self.account_id)?;
 
         let request = TransactionRequest::new(vec![Payment::without_memo(

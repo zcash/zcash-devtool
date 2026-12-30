@@ -19,6 +19,7 @@ mod helpers;
 mod remote;
 mod socks;
 mod ui;
+mod wallet_db;
 
 #[cfg(feature = "tui")]
 #[allow(dead_code)]

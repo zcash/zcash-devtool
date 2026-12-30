@@ -79,7 +79,7 @@ use self::messages::{
 };
 use self::store::{Recorded, SqliteThresholdStore, StoreError, ThresholdStore};
 use super::{SeedAccount, WalletSeed, load_seed_account, load_wallet_seed};
-use crate::data::get_db_paths;
+use crate::wallet_db::open_wallet_connection;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
@@ -503,8 +503,7 @@ fn test_network(network: NetworkType) -> Result<NetworkType, MultisigError> {
 /// Returns the number of multisig accounts that the wallet database of `wallet_dir`
 /// records. `wallet reset` deletes that database, so it reads this number first.
 pub(crate) fn recorded_account_count(wallet_dir: Option<&String>) -> anyhow::Result<u64> {
-    let (_, path) = get_db_paths(wallet_dir);
-    let connection = rusqlite::Connection::open(path)?;
+    let connection = open_wallet_connection(wallet_dir)?;
     Ok(store::recorded_account_count(&connection)?)
 }
 
@@ -513,8 +512,7 @@ fn with_store<T>(
     wallet_dir: Option<&String>,
     body: impl FnOnce(&SqliteThresholdStore<'_>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let (_, path) = get_db_paths(wallet_dir);
-    let mut connection = rusqlite::Connection::open(path)?;
+    let mut connection = open_wallet_connection(wallet_dir)?;
     let transaction = connection.transaction()?;
     let value = {
         let store = SqliteThresholdStore::open(&transaction)?;

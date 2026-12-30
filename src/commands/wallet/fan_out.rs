@@ -8,14 +8,14 @@ use uuid::Uuid;
 
 use zcash_address::ZcashAddress;
 use zcash_client_backend::data_api::Account as _;
-use zcash_client_sqlite::{WalletDb, util::SystemClock};
+use zcash_client_sqlite::util::SystemClock;
 use zcash_primitives::transaction::TxVersion;
 
 use crate::{
     commands::{default_address_request, select_account},
     config::get_wallet_network,
-    data::get_db_paths,
     remote::ConnectionArgs,
+    wallet_db::open_wallet_db,
 };
 
 use super::send::{PaymentContext, pay};
@@ -104,8 +104,7 @@ impl Command {
         // outputs are always paid to the account regardless, so an explicit
         // self-payment here just avoids needing a real second party.
         let params = get_wallet_network(wallet_dir.as_ref())?;
-        let (_, db_data) = get_db_paths(wallet_dir.as_ref());
-        let db_data = WalletDb::for_path(db_data, params, SystemClock, UnwrapErr(SysRng))?;
+        let db_data = open_wallet_db(wallet_dir.as_ref(), params, SystemClock, UnwrapErr(SysRng))?;
         let account = select_account(&db_data, self.account_id)?;
         let (ua, _) = account.uivk().default_address(default_address_request(
             &db_data,

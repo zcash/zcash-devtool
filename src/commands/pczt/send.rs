@@ -12,10 +12,10 @@ use zcash_client_backend::{
     data_api::{WalletRead, wallet::extract_and_store_transaction_from_pczt},
     proto::service,
 };
-use zcash_client_sqlite::{WalletDb, util::SystemClock};
+use zcash_client_sqlite::util::SystemClock;
 use zcash_proofs::prover::LocalTxProver;
 
-use crate::{config::WalletConfig, data::get_db_paths, error, remote::ConnectionArgs};
+use crate::{config::WalletConfig, error, remote::ConnectionArgs, wallet_db::open_wallet_db};
 
 // Options accepted for the `pczt send` command
 #[derive(Debug, Args)]
@@ -32,8 +32,8 @@ impl Command {
         let config = WalletConfig::read(wallet_dir.as_ref())?;
         let params = config.network();
 
-        let (_, db_data) = get_db_paths(wallet_dir.as_ref());
-        let mut db_data = WalletDb::for_path(db_data, params, SystemClock, UnwrapErr(SysRng))?;
+        let mut db_data =
+            open_wallet_db(wallet_dir.as_ref(), params, SystemClock, UnwrapErr(SysRng))?;
 
         let mut client = self.connection.connect(params, wallet_dir.as_ref()).await?;
 
