@@ -1,5 +1,4 @@
 use std::fmt;
-use std::path::Path;
 
 use rusqlite::Connection;
 
@@ -123,19 +122,6 @@ impl PoolMigrationWrite for InMemoryStore {
         proven.apply(state);
         self.replace_migration(state)
     }
-}
-
-/// Opens the wallet's SQLite connection directly (not via `WalletDb::for_path`), so migration
-/// commands can construct both a `WalletDb` view (for the engine) and a `PoolMigrations` view
-/// (for persistence) over the same connection, sequentially -- never both at once, avoiding an
-/// overlapping-borrow conflict. The migration tables are created by `zcash_client_sqlite`'s own
-/// schema migrations now (`orchard_ironwood_migration_tables`), so nothing extra needs to run
-/// here -- the caller is expected to have already opened/migrated the wallet DB through the
-/// normal `WalletDb` path before reaching for this connection.
-pub(crate) fn open_connection(db_path: &Path) -> anyhow::Result<Connection> {
-    let conn = Connection::open(db_path)?;
-    rusqlite::vtab::array::load_module(&conn)?;
-    Ok(conn)
 }
 
 /// The real SQLite pool-migration store over `conn`, scoped to `account`.

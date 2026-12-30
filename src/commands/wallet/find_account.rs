@@ -4,11 +4,10 @@ use anyhow::anyhow;
 use clap::Args;
 use zcash_address::{ConversionError, ParseError, ZcashAddress};
 use zcash_client_backend::data_api::{WalletRead, error::FindAccountForAddressError};
-use zcash_client_sqlite::WalletDb;
 use zcash_keys::address::Address;
 use zcash_protocol::consensus;
 
-use crate::{config::get_wallet_network, data::get_db_paths};
+use crate::{config::get_wallet_network, wallet_db::open_wallet_db};
 
 use super::list_accounts::print_account;
 
@@ -28,8 +27,7 @@ pub(crate) struct Command {
 impl Command {
     pub(crate) fn run(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
         let params = get_wallet_network(wallet_dir.as_ref())?;
-        let (_, db_data) = get_db_paths(wallet_dir.as_ref());
-        let db_data = WalletDb::for_path(db_data, params, (), ())?;
+        let db_data = open_wallet_db(wallet_dir.as_ref(), params, (), ())?;
 
         let account_id = find_account(&db_data, &params, &self.address)?;
         let account = db_data

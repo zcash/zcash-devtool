@@ -2,13 +2,12 @@ use anyhow::anyhow;
 use clap::{Args, ValueEnum};
 use uuid::Uuid;
 use zcash_client_backend::data_api::{Account, WalletRead};
-use zcash_client_sqlite::WalletDb;
 use zcash_keys::address::{Address, UnifiedAddress};
 
 use crate::{
     commands::{default_address_request, select_account},
     config::get_wallet_network,
-    data::get_db_paths,
+    wallet_db::open_wallet_db,
 };
 
 #[cfg(feature = "qr")]
@@ -51,8 +50,7 @@ pub(crate) struct Command {
 impl Command {
     pub(crate) fn run(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
         let params = get_wallet_network(wallet_dir.as_ref())?;
-        let (_, db_data) = get_db_paths(wallet_dir.as_ref());
-        let db_data = WalletDb::for_path(db_data, params, (), ())?;
+        let db_data = open_wallet_db(wallet_dir.as_ref(), params, (), ())?;
 
         let account = select_account(&db_data, self.account_id)?;
         let (ua, _) = account.uivk().default_address(default_address_request(

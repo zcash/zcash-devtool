@@ -18,7 +18,7 @@ use transparent::{
 use uuid::Uuid;
 use zcash_address::{ZcashAddress, unified::Zip273Receiver};
 use zcash_client_backend::{data_api::Account, proto::service};
-use zcash_client_sqlite::{WalletDb, util::SystemClock};
+use zcash_client_sqlite::util::SystemClock;
 use zcash_keys::{
     address::{Address, TransparentReceiver, UnifiedAddress},
     keys::transparent::{
@@ -41,10 +41,8 @@ use zcash_script::script;
 use zip32::{AccountId, Scope, fingerprint::SeedFingerprint};
 
 use crate::{
-    commands::select_account,
-    config::WalletConfig,
-    data::{Network, get_db_paths},
-    remote::ConnectionArgs,
+    commands::select_account, config::WalletConfig, data::Network, remote::ConnectionArgs,
+    wallet_db::open_wallet_db,
 };
 
 pub(crate) mod multisig;
@@ -279,8 +277,7 @@ fn load_seed_account(
     if network.network_type() == NetworkType::Main && !allow_mainnet {
         return Err(SeedError::MainnetWallet.into());
     }
-    let (_, path) = get_db_paths(wallet_dir);
-    let wallet = WalletDb::for_path(path, network, SystemClock, UnwrapErr(SysRng))?;
+    let wallet = open_wallet_db(wallet_dir, network, SystemClock, UnwrapErr(SysRng))?;
     let account = select_account(&wallet, account)?;
     let derivation = account
         .source()

@@ -7,11 +7,11 @@ use std::path::PathBuf;
 use clap::Args;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use uuid::Uuid;
-use zcash_client_sqlite::{WalletDb, util::SystemClock};
+use zcash_client_sqlite::util::SystemClock;
 use zcash_proofs::prover::LocalTxProver;
 use zcash_protocol::consensus::NetworkType;
 
-use crate::{config::WalletConfig, data::get_db_paths, remote::ConnectionArgs};
+use crate::{config::WalletConfig, remote::ConnectionArgs, wallet_db::open_wallet_db};
 
 pub(crate) mod deliver;
 pub(crate) mod error;
@@ -192,8 +192,7 @@ impl Command {
             return Err(SendManualError::MainnetRefused.into());
         }
         let request = self.request();
-        let (_, db_path) = get_db_paths(wallet_dir.as_ref());
-        let mut db = WalletDb::for_path(db_path, params, SystemClock, UnwrapErr(SysRng))?;
+        let mut db = open_wallet_db(wallet_dir.as_ref(), params, SystemClock, UnwrapErr(SysRng))?;
         let prepared = prepare(&mut db, &params, &request)?;
         if let Some(dust) = prepared.uneconomic_change() {
             eprintln!(

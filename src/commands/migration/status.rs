@@ -10,9 +10,11 @@ use zcash_pool_migration::satisfiability::DuenessTargets;
 use zcash_pool_migration::state::{Blocker, NextAction};
 use zcash_protocol::zip315::TargetHeight;
 
-use crate::{commands::select_account, config::get_wallet_network, data::get_db_paths};
+use crate::{
+    commands::select_account, config::get_wallet_network, wallet_db::open_wallet_connection,
+};
 
-use super::store::{load_migration, open_connection};
+use super::store::load_migration;
 
 /// Options accepted for the `migration status` command.
 #[derive(Debug, Args)]
@@ -24,8 +26,7 @@ pub(crate) struct Command {
 impl Command {
     pub(crate) fn run(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
         let params = get_wallet_network(wallet_dir.as_ref())?;
-        let (_, db_path) = get_db_paths(wallet_dir.as_ref());
-        let mut conn = open_connection(&db_path)?;
+        let mut conn = open_wallet_connection(wallet_dir.as_ref())?;
 
         // `PoolMigrations` is account-scoped, so the account must be resolved before loading --
         // in its own scope, since `WalletDb::from_connection` and the store's borrow of the same

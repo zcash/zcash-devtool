@@ -16,9 +16,12 @@ use zcash_pool_migration::satisfiability::ReplanThreshold;
 use zcash_pool_migration::wallet::WalletMigration;
 use zcash_protocol::{PoolType, zip315::TargetHeight};
 
-use crate::{commands::select_account, config::WalletConfig, data::get_db_paths, error::Error};
+use crate::{
+    commands::select_account, config::WalletConfig, data::get_db_paths, error::Error,
+    wallet_db::open_wallet_connection,
+};
 
-use super::store::{InMemoryStore, load_migration, open_connection, persist_migration};
+use super::store::{InMemoryStore, load_migration, persist_migration};
 
 /// Options accepted for the `migration commit` command.
 #[derive(Debug, Args)]
@@ -56,7 +59,7 @@ impl Command {
         let mut config = WalletConfig::read(wallet_dir.as_ref())?;
         let params = config.network();
         let (_, db_path) = get_db_paths(wallet_dir.as_ref());
-        let mut conn = open_connection(&db_path)?;
+        let mut conn = open_wallet_connection(wallet_dir.as_ref())?;
 
         // The account's identity, viewing key, and derivation path, read through a `WalletDb`
         // view that is dropped before the migration store borrows the same connection.

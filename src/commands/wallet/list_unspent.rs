@@ -7,7 +7,7 @@ use zcash_client_backend::{
     },
     wallet::WalletTransparentCoin,
 };
-use zcash_client_sqlite::{AccountUuid, WalletDb, error::SqliteClientError};
+use zcash_client_sqlite::{AccountUuid, error::SqliteClientError};
 use zcash_keys::address::TransparentReceiver;
 use zcash_primitives::transaction::TxId;
 use zcash_protocol::{ShieldedPool, consensus::Parameters, value::Zatoshis};
@@ -18,9 +18,9 @@ use crate::{
         wallet::send_manual::spelling::{InputPool, InputRef},
     },
     config::get_wallet_network,
-    data::get_db_paths,
     error,
     ui::format_zec,
+    wallet_db::open_wallet_db,
 };
 
 // Options accepted for the `list-unspent` command
@@ -34,8 +34,7 @@ impl Command {
     pub(crate) fn run(self, wallet_dir: Option<String>) -> Result<(), anyhow::Error> {
         let params = get_wallet_network(wallet_dir.as_ref())?;
 
-        let (_, db_data) = get_db_paths(wallet_dir);
-        let db_data = WalletDb::for_path(db_data, params, (), ())?;
+        let db_data = open_wallet_db(wallet_dir, params, (), ())?;
         let account = select_account(&db_data, self.account_id)?;
 
         let net = params.network_type();

@@ -9,17 +9,16 @@ use zcash_client_backend::{
     data_api::{Account as _, WalletRead, wallet::ConfirmationsPolicy},
     tor,
 };
-use zcash_client_sqlite::WalletDb;
 use zcash_protocol::consensus::{NetworkType, Parameters};
 use zcash_protocol::value::{COIN, Zatoshis};
 
 use crate::{
     commands::{default_address_request, select_account},
     config::get_wallet_network,
-    data::get_db_paths,
     parse_currency,
     remote::tor_client,
     ui::format_zec,
+    wallet_db::open_wallet_db,
 };
 
 // Options accepted for the `balance` command
@@ -49,8 +48,7 @@ impl Command {
     pub(crate) async fn run(self, wallet_dir: Option<String>) -> Result<(), anyhow::Error> {
         let params = get_wallet_network(wallet_dir.as_ref())?;
 
-        let (_, db_data) = get_db_paths(wallet_dir.as_ref());
-        let db_data = WalletDb::for_path(db_data, params, (), ())?;
+        let db_data = open_wallet_db(wallet_dir.as_ref(), params, (), ())?;
         let account = select_account(&db_data, self.account_id)?;
 
         let address = db_data.get_last_generated_address_matching(

@@ -27,8 +27,9 @@ use zcash_protocol::{ShieldedPool, consensus::BlockHeight};
 use crate::{
     ShutdownListener,
     config::get_wallet_network,
-    data::{Network, get_db_paths},
+    data::Network,
     tui::{self, Tui},
+    wallet_db::open_wallet_db,
 };
 
 fn parse_pool(data: &str) -> Result<ShieldedPool, String> {
@@ -82,8 +83,7 @@ impl Command {
         tui: Tui,
     ) -> anyhow::Result<()> {
         let params = get_wallet_network(wallet_dir.as_ref())?;
-        let (_, db_data) = get_db_paths(wallet_dir.as_ref());
-        let db_data = WalletDb::for_path(db_data, params, (), ())?;
+        let db_data = open_wallet_db(wallet_dir.as_ref(), params, (), ())?;
 
         let mut app = App::new(
             shutdown.tui_quit_signal(),

@@ -2,9 +2,11 @@ use anyhow::anyhow;
 use clap::Args;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use zcash_client_backend::{data_api::WalletWrite, proto::service};
-use zcash_client_sqlite::{WalletDb, util::SystemClock};
+use zcash_client_sqlite::util::SystemClock;
 
-use crate::{commands::wallet, config::WalletConfig, data::get_db_paths, remote::ConnectionArgs};
+use crate::{
+    commands::wallet, config::WalletConfig, remote::ConnectionArgs, wallet_db::open_wallet_db,
+};
 
 // Options accepted for the `generate-account` command
 #[derive(Debug, Args)]
@@ -26,8 +28,8 @@ impl Command {
         let mut config = WalletConfig::read(wallet_dir.as_ref())?;
         let params = config.network();
 
-        let (_, db_data) = get_db_paths(wallet_dir.as_ref());
-        let mut db_data = WalletDb::for_path(db_data, params, SystemClock, UnwrapErr(SysRng))?;
+        let mut db_data =
+            open_wallet_db(wallet_dir.as_ref(), params, SystemClock, UnwrapErr(SysRng))?;
 
         // Decrypt the mnemonic to access the seed.
         let identities = age::IdentityFile::from_file(self.identity)?.into_identities()?;

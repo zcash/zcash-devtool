@@ -16,9 +16,11 @@ use zcash_pool_migration::state::{AdvanceStep, StepKind};
 use zcash_pool_migration::wallet::WalletMigrationProver;
 use zcash_protocol::{zip315::TargetHeight, zip318::BlockSpacing};
 
-use crate::{commands::select_account, config::get_wallet_network, data::get_db_paths};
+use crate::{
+    commands::select_account, config::get_wallet_network, wallet_db::open_wallet_connection,
+};
 
-use super::store::{migration_store, open_connection};
+use super::store::migration_store;
 
 /// How far the chain must advance past a divergence before this command treats a displacement as
 /// permanent. Caller policy that `zcash_pool_migration` deliberately ships no default for: the
@@ -36,8 +38,7 @@ pub(crate) struct Command {
 impl Command {
     pub(crate) fn run(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
         let params = get_wallet_network(wallet_dir.as_ref())?;
-        let (_, db_path) = get_db_paths(wallet_dir.as_ref());
-        let mut conn = open_connection(&db_path)?;
+        let mut conn = open_wallet_connection(wallet_dir.as_ref())?;
 
         // The account's identity, its Orchard viewing key, and the two heights the migration's
         // dueness is judged against, read through a `WalletDb` view that is dropped before the

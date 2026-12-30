@@ -78,6 +78,8 @@ necessary migrations:
 ```
 cargo run --release -- wallet -w <wallet_dir> upgrade
 ```
+Until you do this, every other command that opens the wallet database stops with an error that
+names `wallet upgrade`, and leaves the database unchanged.
 
 If you want to run with debug or trace logging:
 ```
