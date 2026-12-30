@@ -10,6 +10,7 @@ use zcash_pool_migration::engine::{
     MigrationState, MigrationTransaction, MigrationTransferId, MigrationTxState, PoolMigrationRead,
     PoolMigrationWrite, ProvedTransaction,
 };
+use zcash_pool_migration::pools::crossing::OrchardToIronwood;
 use zcash_pool_migration::satisfiability::{ReorgSettleDepth, StepSatisfiability};
 use zcash_protocol::TxId;
 use zcash_protocol::consensus::{BlockHeight, Parameters};
@@ -55,28 +56,28 @@ impl std::error::Error for ScratchStoreError {}
 /// satisfiability oracle), uses [`migration_store`] instead.
 #[derive(Default)]
 pub(crate) struct InMemoryStore {
-    state: Option<MigrationState>,
+    state: Option<MigrationState<OrchardToIronwood>>,
 }
 
-impl From<Option<MigrationState>> for InMemoryStore {
-    fn from(state: Option<MigrationState>) -> Self {
+impl From<Option<MigrationState<OrchardToIronwood>>> for InMemoryStore {
+    fn from(state: Option<MigrationState<OrchardToIronwood>>) -> Self {
         Self { state }
     }
 }
 
 impl PoolMigrationRead for InMemoryStore {
     type Error = ScratchStoreError;
-    type Crossing = zcash_pool_migration::pools::crossing::OrchardToIronwood;
+    type Crossing = OrchardToIronwood;
 
-    fn get_migration(&self) -> Result<Option<MigrationState>, Self::Error> {
+    fn get_migration(&self) -> Result<Option<MigrationState<OrchardToIronwood>>, Self::Error> {
         Ok(self.state.clone())
     }
 
     fn check_step_satisfiability(
         &self,
-        _tx: &MigrationTransaction,
+        _tx: &MigrationTransaction<OrchardToIronwood>,
         _settle: ReorgSettleDepth,
-    ) -> Result<StepSatisfiability, Self::Error> {
+    ) -> Result<StepSatisfiability<OrchardToIronwood>, Self::Error> {
         Err(ScratchStoreError::NoChainView)
     }
 
@@ -90,7 +91,10 @@ impl PoolMigrationRead for InMemoryStore {
 }
 
 impl PoolMigrationWrite for InMemoryStore {
-    fn replace_migration(&mut self, state: &MigrationState) -> Result<(), Self::Error> {
+    fn replace_migration(
+        &mut self,
+        state: &MigrationState<OrchardToIronwood>,
+    ) -> Result<(), Self::Error> {
         self.state = Some(state.clone());
         Ok(())
     }
@@ -111,7 +115,7 @@ impl PoolMigrationWrite for InMemoryStore {
 
     fn store_proved_transaction(
         &mut self,
-        state: &mut MigrationState,
+        state: &mut MigrationState<OrchardToIronwood>,
         proven: ProvedTransaction,
     ) -> Result<(), Self::Error> {
         // The contract's whole content for a store with no wallet tables of its own: record the
@@ -162,7 +166,7 @@ pub(crate) fn load_migration<P: Parameters>(
     params: P,
     conn: &Connection,
     account: AccountUuid,
-) -> anyhow::Result<Option<MigrationState>> {
+) -> anyhow::Result<Option<MigrationState<OrchardToIronwood>>> {
     Ok(PoolMigrations::for_account(params, SystemClock, conn, account)?.get_migration()?)
 }
 
@@ -172,7 +176,7 @@ pub(crate) fn persist_migration<P: Parameters>(
     params: P,
     conn: &mut Connection,
     account: AccountUuid,
-    state: &MigrationState,
+    state: &MigrationState<OrchardToIronwood>,
 ) -> anyhow::Result<()> {
     migration_store(params, conn, account)?.replace_migration(state)?;
     Ok(())

@@ -41,7 +41,7 @@ impl Command {
         let pczt = Pczt::parse(&buf).map_err(|e| anyhow!("Failed to read PCZT: {:?}", e))?;
 
         ensure!(
-            self.pool == PoolType::Transparent,
+            self.pool == PoolType::LEGACY_TRANSPARENT,
             "External signature import supports transparent inputs"
         );
         let pczt = add_transparent(pczt, self.network.network_type(), self.index, &sig_bytes)?;
@@ -57,7 +57,7 @@ impl Command {
 
 fn parse_pool_type(s: &str) -> anyhow::Result<PoolType> {
     match s {
-        "transparent" => Ok(PoolType::Transparent),
+        "transparent" => Ok(PoolType::LEGACY_TRANSPARENT),
         "sapling" => Ok(PoolType::SAPLING),
         "orchard" => Ok(PoolType::ORCHARD),
         _ => Err(anyhow!(

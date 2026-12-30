@@ -8,6 +8,7 @@ use zcash_client_sqlite::{WalletDb, util::SystemClock};
 use zcash_pool_migration::engine::{MigrationTxKind, MigrationTxState};
 use zcash_pool_migration::satisfiability::DuenessTargets;
 use zcash_pool_migration::state::{Blocker, NextAction};
+use zcash_protocol::zip315::TargetHeight;
 
 use crate::{commands::select_account, config::get_wallet_network, data::get_db_paths};
 
@@ -49,7 +50,8 @@ impl Command {
                 .ok_or_else(|| anyhow!("wallet is not synced"))?;
             (account.id(), scanned, tip)
         };
-        let targets = DuenessTargets::new(scanned + 1, tip + 1);
+        let targets =
+            DuenessTargets::new(TargetHeight::from(scanned + 1), TargetHeight::from(tip + 1));
 
         let Some(state) = load_migration(params, &conn, account_id)? else {
             println!("No migration in progress.");
@@ -59,8 +61,8 @@ impl Command {
         println!("Status: {}", state.status().as_ref());
         println!(
             "Judged at scanned target {}, estimated target {}",
-            targets.scanned(),
-            targets.effective()
+            u32::from(targets.scanned()),
+            u32::from(targets.effective())
         );
 
         let statuses = state.transaction_statuses(targets);
@@ -109,6 +111,7 @@ impl Command {
                     format!(" [blocked: can never mine ({kind})]")
                 }
                 None => match tx.action() {
+                    Some(NextAction::Build) if tx.ready() => " [ready: build]".to_string(),
                     Some(NextAction::Prove) if tx.ready() => " [ready: prove]".to_string(),
                     Some(NextAction::Broadcast) if tx.ready() => " [ready: broadcast]".to_string(),
                     _ => String::new(),
@@ -117,7 +120,7 @@ impl Command {
             println!(
                 "  [{}] {kind}: {state_str}, scheduled >= {}, expires after {}{blocker}",
                 u32::from(tx.id()),
-                tx.scheduled_height(),
+                u32::from(tx.scheduled_height()),
                 tx.expiry_height(),
             );
         }
@@ -135,6 +138,7 @@ impl Command {
             );
         } else if let Some(tx) = statuses.iter().find(|tx| tx.ready()) {
             let action = match tx.action() {
+                Some(NextAction::Build) => "build",
                 Some(NextAction::Prove) => "prove",
                 Some(NextAction::Broadcast) => "broadcast",
                 None => "act on",

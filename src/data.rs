@@ -8,7 +8,10 @@ use zcash_client_sqlite::{FsBlockDb, WalletDb};
 use tracing::error;
 
 use zcash_client_sqlite::chain::BlockMeta;
-use zcash_protocol::consensus::{self, BlockHeight, Parameters};
+use zcash_protocol::{
+    consensus::{self, BlockHeight, Parameters},
+    zip315,
+};
 #[cfg(feature = "regtest_support")]
 use zcash_protocol::{
     consensus::{NetworkUpgrade, UPGRADES_IN_ORDER},
@@ -360,6 +363,17 @@ impl Parameters for Network {
             Network::Main => consensus::Network::MainNetwork.activation_height(nu),
             #[cfg(feature = "regtest_support")]
             Network::Regtest(heights) => heights.network.activation_height(nu),
+        }
+    }
+}
+
+impl zip315::Parameters for Network {
+    fn epoch(&self, height: BlockHeight) -> Option<zip315::Epoch> {
+        match self {
+            Network::Test => consensus::Network::TestNetwork.epoch(height),
+            Network::Main => consensus::Network::MainNetwork.epoch(height),
+            #[cfg(feature = "regtest_support")]
+            Network::Regtest(heights) => heights.network.epoch(height),
         }
     }
 }

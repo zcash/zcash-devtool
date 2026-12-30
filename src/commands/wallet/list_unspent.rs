@@ -172,6 +172,7 @@ mod tests {
     use zcash_protocol::{
         consensus::{BlockHeight, NetworkUpgrade},
         value::Zatoshis,
+        zip315::Epoch,
     };
 
     fn z(v: u64) -> Zatoshis {
@@ -196,7 +197,10 @@ mod tests {
         let fvk = st.test_account_orchard().unwrap().clone();
         let taddr = *st
             .wallet()
-            .get_last_generated_address_matching(account, UnifiedAddressRequest::AllAvailableKeys)
+            .get_last_generated_address_matching(
+                account,
+                UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+            )
             .unwrap()
             .unwrap()
             .transparent()

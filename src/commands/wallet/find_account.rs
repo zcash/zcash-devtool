@@ -113,6 +113,7 @@ mod tests {
     use zcash_protocol::consensus::{
         MAIN_NETWORK, NetworkUpgrade, Parameters, TEST_NETWORK, TestNetwork,
     };
+    use zcash_protocol::zip315::Epoch;
     use zip32::DiversifierIndex;
 
     use super::{Error, find_account};
@@ -155,7 +156,10 @@ mod tests {
     fn unified_address_of_account_resolves_to_account() {
         let (mut wallet, account_id) = wallet_with_one_account();
         let (address, _) = wallet
-            .get_next_available_address(account_id, UnifiedAddressRequest::AllAvailableKeys)
+            .get_next_available_address(
+                account_id,
+                UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+            )
             .unwrap()
             .expect("the wallet contains the account");
 
@@ -169,7 +173,10 @@ mod tests {
     fn transparent_receiver_of_generated_address_resolves_to_account() {
         let (mut wallet, account_id) = wallet_with_one_account();
         let (address, _) = wallet
-            .get_next_available_address(account_id, UnifiedAddressRequest::AllAvailableKeys)
+            .get_next_available_address(
+                account_id,
+                UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+            )
             .unwrap()
             .expect("the wallet contains the account");
         let transparent_address = Address::Transparent(
@@ -194,7 +201,10 @@ mod tests {
     fn tex_address_of_generated_transparent_receiver_resolves_to_account() {
         let (mut wallet, account_id) = wallet_with_one_account();
         let (address, _) = wallet
-            .get_next_available_address(account_id, UnifiedAddressRequest::AllAvailableKeys)
+            .get_next_available_address(
+                account_id,
+                UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+            )
             .unwrap()
             .expect("the wallet contains the account");
         let TransparentAddress::PublicKeyHash(pubkey_hash) = address
@@ -247,7 +257,7 @@ mod tests {
         let (wallet, _) = wallet_with_one_account();
         let (address, _) = unknown_spending_key(&TEST_NETWORK)
             .to_unified_full_viewing_key()
-            .default_address(UnifiedAddressRequest::AllAvailableKeys)
+            .default_address(UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252))
             .unwrap();
         let sapling_address = Address::from(*address.sapling().expect("has a Sapling receiver"));
         let transparent_address = Address::Transparent(
@@ -274,7 +284,7 @@ mod tests {
         let (wallet, _) = wallet_with_one_account();
         let (mainnet_address, _) = unknown_spending_key(&MAIN_NETWORK)
             .to_unified_full_viewing_key()
-            .default_address(UnifiedAddressRequest::AllAvailableKeys)
+            .default_address(UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252))
             .unwrap();
 
         assert!(matches!(

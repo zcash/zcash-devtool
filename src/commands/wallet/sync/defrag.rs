@@ -305,6 +305,7 @@ impl App {
                             ScanPriority::Historic => Some(Color::Black),
                             ScanPriority::OpenAdjacent => Some(Color::LightBlue),
                             ScanPriority::FoundNote => Some(Color::Yellow),
+                            ScanPriority::PriorityRecovery => Some(Color::LightYellow),
                             ScanPriority::ChainTip => Some(Color::Blue),
                             ScanPriority::Anchor => Some(Color::Cyan),
                             ScanPriority::Verify => Some(Color::Red),

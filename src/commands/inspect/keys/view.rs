@@ -1,7 +1,10 @@
 use bech32::{Bech32, Hrp};
 use zcash_address::unified::{self, Container, Encoding};
 use zcash_keys::keys::{UnifiedAddressRequest, UnifiedFullViewingKey};
-use zcash_protocol::consensus::{Network, NetworkType};
+use zcash_protocol::{
+    consensus::{Network, NetworkType},
+    zip315::Epoch,
+};
 
 use super::REGTEST_ENCODING;
 
@@ -49,6 +52,19 @@ pub(crate) fn inspect_ufvk(ufvk: unified::Ufvk, network: NetworkType) {
                 eprintln!("   - Transparent P2SH multisig");
                 eprintln!("     - Payload: {}", hex::encode(data));
             }
+            unified::Fvk::Zip273(item) => {
+                eprintln!(
+                    "   - Post-quantum P2SH (scheme {}, {})",
+                    item.scheme().to_u8(),
+                    match item.script_pattern() {
+                        unified::Zip273ScriptPattern::SINGLE_KEY => "single key".to_owned(),
+                        unified::Zip273ScriptPattern::ZIP48_THRESHOLD =>
+                            "ZIP 48 threshold".to_owned(),
+                        pattern => format!("script pattern {}", pattern.to_u8()),
+                    }
+                );
+                eprintln!("     - Receivers: {}", item.entry_count());
+            }
             unified::Fvk::Unknown { typecode, data } => {
                 eprintln!("   - Unknown");
                 eprintln!("     - Typecode: {typecode}");
@@ -94,7 +110,7 @@ pub(crate) fn inspect_uivk(uivk: unified::Uivk, network: NetworkType) {
                 eprintln!("   - Transparent P2SH multisig");
                 eprintln!("     - Payload: {}", hex::encode(data));
             }
-            unified::Ivk::PqP2sh(receivers) => {
+            unified::Ivk::Zip273(receivers) => {
                 eprintln!(
                     "   - Post-quantum P2SH receivers ({})",
                     receivers.receivers().count()
@@ -142,7 +158,7 @@ pub(crate) fn inspect_sapling_extfvk(data: Vec<u8>, network: NetworkType) {
                 }
 
                 let (default_ua, _) = ufvk
-                    .default_address(UnifiedAddressRequest::AllAvailableKeys)
+                    .default_address(UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252))
                     .expect("should exist");
                 let encoded_ua = match network {
                     NetworkType::Main => default_ua.encode(&Network::MainNetwork),

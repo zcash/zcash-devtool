@@ -16,7 +16,7 @@ use transparent::{
     bundle::{OutPoint, TxOut, pq},
 };
 use uuid::Uuid;
-use zcash_address::{ZcashAddress, unified::PqP2shReceiver};
+use zcash_address::{ZcashAddress, unified::Zip273Receiver};
 use zcash_client_backend::{data_api::Account, proto::service};
 use zcash_client_sqlite::{WalletDb, util::SystemClock};
 use zcash_keys::{
@@ -561,7 +561,7 @@ impl Spend {
         expiry: Option<BlockHeight>,
         signer: &SeedPqSigner,
         input: PqInputInfo<Zatoshis>,
-        receiver: PqP2shReceiver,
+        receiver: Zip273Receiver,
     ) -> anyhow::Result<Payment> {
         let donation = self.nsm_donation.unwrap_or(Zatoshis::ZERO);
         let available = (input.coin().value() - donation)
@@ -609,7 +609,7 @@ fn fund_receiver(
     network: Network,
     encoded: &str,
     target: BlockHeight,
-) -> anyhow::Result<(PqP2shReceiver, Option<BlockHeight>)> {
+) -> anyhow::Result<(Zip273Receiver, Option<BlockHeight>)> {
     let address = UnifiedAddress::decode(&network, encoded)?;
     let receiver = *address
         .pq_p2sh()
@@ -882,7 +882,7 @@ async fn broadcast_transaction(
     Ok(())
 }
 
-fn pq_output(receiver: &PqP2shReceiver, value: Zatoshis) -> pq::Output<Zatoshis> {
+fn pq_output(receiver: &Zip273Receiver, value: Zatoshis) -> pq::Output<Zatoshis> {
     pq::Output::new(
         value,
         pq::Scheme::from_byte(receiver.scheme().to_u8()),
@@ -1156,7 +1156,7 @@ mod tests {
     fn dust_policy_checks_legacy_p2sh_payments_and_pq_change() {
         let height = 4_726_000.into();
         let p2sh = TransparentAddress::ScriptHash([7; 20]);
-        let receiver = PqP2shReceiver::from_bytes([1; 33]);
+        let receiver = Zip273Receiver::from_bytes([1; 33]);
         for (legacy, pq, expected) in [
             (53, 57, Some("Legacy")),
             (54, 56, Some("PQ")),
@@ -1180,7 +1180,7 @@ mod tests {
         let orchard_key = orchard::keys::SpendingKey::from_bytes([7; 32]).unwrap();
         let orchard_address = orchard::keys::FullViewingKey::from(&orchard_key)
             .address_at(0u32, orchard::keys::Scope::External);
-        let receiver = PqP2shReceiver::from_bytes([1; 33]);
+        let receiver = Zip273Receiver::from_bytes([1; 33]);
         let address = UnifiedAddress::from_pq_p2sh_receiver(
             Some(orchard_address),
             receiver,
@@ -1244,7 +1244,7 @@ mod tests {
         assert!(error.to_string().contains("Sapling deposit"));
         let pq_only = UnifiedAddress::from_pq_p2sh_receiver(
             None,
-            PqP2shReceiver::from_bytes([1; 33]),
+            Zip273Receiver::from_bytes([1; 33]),
             None,
             None,
         )

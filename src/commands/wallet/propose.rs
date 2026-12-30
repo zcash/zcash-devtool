@@ -27,7 +27,7 @@ use zcash_client_sqlite::{
     util::{Clock, SystemClock},
 };
 use zcash_primitives::transaction::TxVersion;
-use zcash_protocol::{ShieldedPool, consensus::Parameters, value::Zatoshis};
+use zcash_protocol::{ShieldedPool, consensus::Parameters, value::Zatoshis, zip315};
 use zip321::{Payment, TransactionRequest};
 
 use crate::{
@@ -267,7 +267,12 @@ pub(crate) fn split_policy(
 
 /// Share receiver selection and transaction version handling between `propose`, `send` and `pay`.
 pub(crate) fn propose_payment(
-    db_data: &mut WalletDb<rusqlite::Connection, impl Parameters, impl Clock, impl rand::Rng>,
+    db_data: &mut WalletDb<
+        rusqlite::Connection,
+        impl Parameters + zip315::Parameters,
+        impl Clock,
+        impl rand::Rng,
+    >,
     account: AccountUuid,
     request: TransactionRequest,
     split_policy: SplitPolicy,
@@ -308,7 +313,7 @@ mod tests {
 
     use super::*;
     use transparent::bundle::pq;
-    use zcash_address::unified::{PqP2shReceiver, PqScheme};
+    use zcash_address::unified::{Zip273Receiver, Zip273Scheme};
     use zcash_client_backend::{
         data_api::{
             WalletRead as _,
@@ -347,7 +352,7 @@ mod tests {
         state.add_empty_blocks(9);
 
         let account = state.get_account();
-        let receiver = PqP2shReceiver::from_parts(PqScheme::BONSAI, [0x5a; 32]);
+        let receiver = Zip273Receiver::from_parts(Zip273Scheme::BONSAI, [0x5a; 32]);
         let address =
             UnifiedAddress::from_pq_p2sh_receiver(None, receiver, None, None).encode(&network);
         let request =

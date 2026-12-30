@@ -35,6 +35,7 @@ use zcash_protocol::{
     consensus::{BlockHeight, NetworkUpgrade},
     local_consensus::LocalNetwork,
     value::Zatoshis,
+    zip315::Epoch,
 };
 
 use super::{
@@ -442,7 +443,10 @@ fn a_legacy_transparent_coin_builds_and_signs() {
     let account = st.test_account().unwrap().id();
     let taddr = *st
         .wallet()
-        .get_last_generated_address_matching(account, UnifiedAddressRequest::AllAvailableKeys)
+        .get_last_generated_address_matching(
+            account,
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+        )
         .unwrap()
         .unwrap()
         .transparent()

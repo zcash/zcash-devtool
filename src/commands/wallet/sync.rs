@@ -24,7 +24,10 @@ use zcash_client_sqlite::{
 };
 use zcash_primitives::block::BlockHash;
 use zcash_primitives::merkle_tree::HashSer;
-use zcash_protocol::consensus::{BlockHeight, Parameters};
+use zcash_protocol::{
+    consensus::{BlockHeight, Parameters},
+    zip315,
+};
 
 use crate::{
     ShutdownListener,
@@ -116,7 +119,7 @@ impl Command {
         update_subtree_roots(&mut client, &mut db_data).await?;
 
         #[allow(clippy::too_many_arguments)]
-        async fn running<P: Parameters + Send + 'static>(
+        async fn running<P: Parameters + zip315::Parameters + Send + 'static>(
             shutdown: &mut ShutdownListener,
             client: &mut CompactTxStreamerClient<Channel>,
             params: &P,
@@ -462,7 +465,7 @@ async fn update_subtree_roots<P: Parameters>(
     Ok(())
 }
 
-async fn update_chain_tip<P: Parameters>(
+async fn update_chain_tip<P: Parameters + zip315::Parameters>(
     client: &mut CompactTxStreamerClient<Channel>,
     db_data: &mut WalletDb<rusqlite::Connection, P, SystemClock, UnwrapErr<SysRng>>,
 ) -> Result<(BlockHeight, BlockHash), anyhow::Error> {
@@ -499,7 +502,7 @@ async fn update_chain_tip<P: Parameters>(
 /// block at `at_height - 1`, which also guarantees forward progress). If even
 /// that has no checkpoint the reorg is deeper than our rewindable history and we
 /// return an actionable "reset the wallet" error rather than silently wedging.
-fn rewind<P: Parameters>(
+fn rewind<P: Parameters + zip315::Parameters>(
     db_data: &mut WalletDb<rusqlite::Connection, P, SystemClock, UnwrapErr<SysRng>>,
     db_cache: &mut FsBlockDb,
     fsblockdb_root: &Path,
@@ -711,7 +714,7 @@ fn delete_cached_blocks(fsblockdb_root: &Path, block_meta: Vec<BlockMeta>) -> Jo
 ///
 /// Returns `true` if scanning these blocks materially changed the suggested scan ranges.
 #[allow(clippy::too_many_arguments)]
-fn scan_blocks<P: Parameters + Send + 'static>(
+fn scan_blocks<P: Parameters + zip315::Parameters + Send + 'static>(
     params: &P,
     fsblockdb_root: &Path,
     db_cache: &mut FsBlockDb,
@@ -828,7 +831,7 @@ fn scan_blocks<P: Parameters + Send + 'static>(
 ///
 /// [a comment in the Android SDK]: https://github.com/Electric-Coin-Company/zcash-android-wallet-sdk/blob/855204fc8ae4057fdac939f98df4aa38c8e662f1/sdk-lib/src/main/java/cash/z/ecc/android/sdk/block/processor/CompactBlockProcessor.kt#L979-L991
 #[cfg(feature = "transparent-inputs")]
-async fn refresh_utxos<P: Parameters>(
+async fn refresh_utxos<P: Parameters + zip315::Parameters>(
     params: &P,
     client: &mut CompactTxStreamerClient<Channel>,
     db_data: &mut WalletDb<rusqlite::Connection, P, SystemClock, UnwrapErr<SysRng>>,
