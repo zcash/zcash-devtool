@@ -10,8 +10,47 @@ use crate::{
 };
 use tracing::{info, warn};
 use zcash_client_backend::{
-    proto::service::compact_tx_streamer_client::CompactTxStreamerClient, tor,
+    proto::service::{self, compact_tx_streamer_client::CompactTxStreamerClient},
+    tor,
 };
+
+/// Identifies the network behind a lightwallet server.
+///
+/// - Preconditions: None.
+/// - Inputs: `client` is a connected lightwallet client.
+/// - Outputs: Server information with a distinct chain name for Regtest.
+///   Returns an error if the server cannot supply the requested data.
+/// - Side effects: Requests server information and, for Zinder on a chain
+///   named `test` with Sapling active at height one, the first block after genesis.
+pub(crate) async fn server_info(
+    client: &mut CompactTxStreamerClient<Channel>,
+) -> anyhow::Result<service::LightdInfo> {
+    let mut info = client
+        .get_lightd_info(service::Empty {})
+        .await?
+        .into_inner();
+    // Zinder uses the BIP 70 name "test" for both Testnet and Regtest.
+    // Testnet activated Sapling much later. Confirm the Regtest genesis
+    // hash (Zebra's REGTEST_GENESIS_HASH) before changing the network name.
+    if info.vendor == "Zinder" && info.chain_name == "test" && info.sapling_activation_height == 1 {
+        let block = client
+            .get_block(service::BlockId {
+                height: 1,
+                hash: vec![],
+            })
+            .await?
+            .into_inner();
+        let mut genesis = block.prev_hash;
+        genesis.reverse();
+        anyhow::ensure!(
+            hex::encode(genesis)
+                == "029f11d80ef9765602235e1bc9727e3eb6ba20839319f761fee920d63401e327",
+            "Unexpected genesis block for a Regtest server"
+        );
+        info.chain_name = "regtest".into();
+    }
+    Ok(info)
+}
 
 const YWALLET_MAINNET: &[Server<'_>] = &[
     Server::fixed("lwd1.zcash-infra.com", 9067),

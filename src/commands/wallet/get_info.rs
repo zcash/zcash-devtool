@@ -1,5 +1,4 @@
 use clap::Args;
-use zcash_client_backend::proto::service;
 
 use crate::{config::get_wallet_network, remote::ConnectionArgs};
 
@@ -18,10 +17,7 @@ impl Command {
         let server_uri = self.connection.server.pick(params)?.uri();
 
         let mut client = self.connection.connect(params, wallet_dir.as_ref()).await?;
-        let info = client
-            .get_lightd_info(service::Empty {})
-            .await?
-            .into_inner();
+        let info = crate::remote::server_info(&mut client).await?;
 
         // Stable, machine-consumed shape (see zcash_local_net's
         // `client::zcash_devtool` GetInfoResponse parser).

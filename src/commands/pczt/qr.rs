@@ -1040,6 +1040,39 @@ async fn open_scan_camera(name_filter: Option<&str>) -> anyhow::Result<Camera> {
     Ok(camera)
 }
 
+/// Scans QR codes with a camera until one UR of the type `ur_type` is complete.
+///
+/// Inputs: `ur_type` is the start of each part of the UR, for example `ur:zcash-pczt`.
+/// `camera`, `interval_ms` and `no_preview` have the meaning of the options of
+/// `pczt from-qr`.
+///
+/// Outputs: the CBOR bytes of the UR, or `None` if a shutdown was requested first.
+pub(crate) async fn scan_ur(
+    ur_type: &str,
+    camera: Option<&str>,
+    interval_ms: u64,
+    no_preview: bool,
+    shutdown: &mut ShutdownListener,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let mut camera = open_scan_camera(camera).await?;
+    eprintln!("Starting detection loop");
+    let outcome = scan_with_display(
+        &mut camera,
+        ur_type,
+        interval_ms,
+        no_preview,
+        #[cfg(feature = "tui")]
+        None,
+        shutdown,
+    )
+    .await?;
+    camera.stop_stream()?;
+    Ok(match outcome {
+        ScanOutcome::Complete(bytes) => Some(bytes),
+        ScanOutcome::ShutdownRequested => None,
+    })
+}
+
 /// What [`scan_for_ur`] found once its loop ends: either the fully-reconstructed message, or
 /// notice that shutdown was requested mid-scan (the camera is left open; callers should stop it
 /// themselves before returning, same as they already do on every other early-return path).
