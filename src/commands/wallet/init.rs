@@ -9,7 +9,10 @@ use zcash_client_backend::{
     data_api::{AccountBirthday, WalletWrite, chain::ChainState},
     proto::service::{self, compact_tx_streamer_client::CompactTxStreamerClient},
 };
-use zcash_protocol::consensus::{BlockHeight, NetworkUpgrade, Parameters};
+use zcash_protocol::{
+    consensus::{BlockHeight, NetworkUpgrade, Parameters},
+    zip315,
+};
 
 use crate::{
     config::WalletConfig,
@@ -234,7 +237,7 @@ impl Command {
     }
 
     pub(crate) fn init_dbs(
-        params: impl Parameters + 'static,
+        params: impl Parameters + zip315::Parameters + 'static,
         wallet_dir: Option<&String>,
         account_name: &str,
         seed: &SecretVec<u8>,

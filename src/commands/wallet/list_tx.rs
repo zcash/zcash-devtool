@@ -197,10 +197,11 @@ struct WalletTxOutput {
 impl WalletTxOutput {
     fn parse_pool_code(pool_code: i64) -> Option<PoolType> {
         match pool_code {
-            0 => Some(PoolType::Transparent),
+            0 => Some(PoolType::LEGACY_TRANSPARENT),
             2 => Some(PoolType::SAPLING),
             3 => Some(PoolType::ORCHARD),
             4 => Some(PoolType::IRONWOOD),
+            5 => Some(PoolType::ZIP273_TRANSPARENT),
             _ => None,
         }
     }
@@ -434,5 +435,27 @@ impl WalletTx {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zcash_protocol::PoolType;
+
+    use super::WalletTxOutput;
+
+    #[test]
+    fn each_pool_code_of_the_wallet_views_names_its_pool() {
+        for (code, pool) in [
+            (0, Some(PoolType::LEGACY_TRANSPARENT)),
+            (2, Some(PoolType::SAPLING)),
+            (3, Some(PoolType::ORCHARD)),
+            (4, Some(PoolType::IRONWOOD)),
+            (5, Some(PoolType::ZIP273_TRANSPARENT)),
+            (1, None),
+            (6, None),
+        ] {
+            assert_eq!(WalletTxOutput::parse_pool_code(code), pool, "code {code}");
+        }
     }
 }

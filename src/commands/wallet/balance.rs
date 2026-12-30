@@ -10,13 +10,16 @@ use zcash_client_backend::{
     tor,
 };
 use zcash_client_sqlite::WalletDb;
-use zcash_keys::keys::UnifiedAddressRequest;
 use zcash_protocol::consensus::{NetworkType, Parameters};
 use zcash_protocol::value::{COIN, Zatoshis};
 
 use crate::{
-    commands::select_account, config::get_wallet_network, data::get_db_paths, parse_currency,
-    remote::tor_client, ui::format_zec,
+    commands::{default_address_request, select_account},
+    config::get_wallet_network,
+    data::get_db_paths,
+    parse_currency,
+    remote::tor_client,
+    ui::format_zec,
 };
 
 // Options accepted for the `balance` command
@@ -52,7 +55,7 @@ impl Command {
 
         let address = db_data.get_last_generated_address_matching(
             account.id(),
-            UnifiedAddressRequest::AllAvailableKeys,
+            default_address_request(&db_data, &params, account.id())?,
         )?;
 
         // In JSON mode we emit raw zatoshis, so skip the exchange-rate fetch

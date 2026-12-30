@@ -14,6 +14,7 @@ use zcash_keys::{
     encoding::AddressCodec,
     keys::{UnifiedAddressRequest, UnifiedSpendingKey},
 };
+use zcash_protocol::zip315::Epoch;
 
 use crate::data::Network;
 
@@ -44,11 +45,12 @@ impl Command {
             .map_err(|e| anyhow!("failed to derive spending key: {e}"))?;
         seed.zeroize();
 
-        // The default address of the first account — exactly what `create_account` produces and
-        // what the wallet scans, so a coinbase mined to this transparent receiver is detected.
+        // The default address of the first account — exactly what `create_account` produces for a
+        // birthday before NU8 activation, and what the wallet scans, so a coinbase mined to this
+        // transparent receiver is detected.
         let (ua, _) = usk
             .to_unified_full_viewing_key()
-            .default_address(UnifiedAddressRequest::AllAvailableKeys)
+            .default_address(UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252))
             .map_err(|e| anyhow!("failed to derive default address: {e}"))?;
 
         println!("Unified Address: {}", ua.encode(&params));

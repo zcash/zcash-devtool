@@ -121,7 +121,7 @@ pub(crate) fn add_recipient<P: consensus::Parameters, U: sapling::builder::Prove
             builder
                 .add_transparent_output(&to, value)
                 .map_err(|e| anyhow!("{e}"))?;
-            Ok(PoolType::Transparent)
+            Ok(PoolType::LEGACY_TRANSPARENT)
         },
         |to, (builder, memo)| {
             builder.add_sapling_output::<zip317::FeeError>(

@@ -158,7 +158,7 @@ mod tests {
     ) {
         match address_request(pools).unwrap() {
             UnifiedAddressRequest::Custom(r) => (r.orchard(), r.sapling(), r.p2pkh()),
-            UnifiedAddressRequest::AllAvailableKeys => panic!("expected a custom request"),
+            UnifiedAddressRequest::AllAvailableKeys(_) => panic!("expected a custom request"),
         }
     }
 

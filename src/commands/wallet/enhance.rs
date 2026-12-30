@@ -17,7 +17,10 @@ use zcash_client_backend::{
 };
 use zcash_client_sqlite::{WalletDb, util::SystemClock};
 use zcash_primitives::transaction::{Transaction, TxId};
-use zcash_protocol::consensus::{BlockHeight, BranchId, Parameters};
+use zcash_protocol::{
+    consensus::{BlockHeight, BranchId, Parameters},
+    zip315,
+};
 
 use crate::{config::get_wallet_network, data::get_db_paths, remote::ConnectionArgs};
 
@@ -101,7 +104,7 @@ impl Command {
 ///   cannot store a result.
 /// - Side effects: fetches transactions from the server; stores each transaction, status and
 ///   address history in the wallet; logs each request.
-pub(crate) async fn run_enhance<P: Parameters + Clone>(
+pub(crate) async fn run_enhance<P: Parameters + zip315::Parameters + Clone>(
     client: &mut CompactTxStreamerClient<Channel>,
     params: &P,
     db_data: &mut WalletDb<rusqlite::Connection, P, SystemClock, UnwrapErr<SysRng>>,

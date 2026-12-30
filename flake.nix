@@ -79,7 +79,12 @@
                 ./src
               ];
             };
-            cargoLock.lockFile = ./Cargo.lock;
+            cargoLock = {
+              lockFile = ./Cargo.lock;
+              # The `[patch.crates-io]` section of Cargo.toml has git dependencies, for which
+              # Cargo.lock holds no hash. Remove this option together with that section.
+              allowBuiltinFetchGit = true;
+            };
 
             nativeBuildInputs = nativeBuildInputs pkgs;
             buildInputs = buildInputs pkgs;

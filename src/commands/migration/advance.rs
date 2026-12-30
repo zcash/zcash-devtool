@@ -14,7 +14,7 @@ use zcash_pool_migration::satisfiability::{
 };
 use zcash_pool_migration::state::{AdvanceStep, StepKind};
 use zcash_pool_migration::wallet::WalletMigrationProver;
-use zcash_protocol::zip318::BlockSpacing;
+use zcash_protocol::{zip315::TargetHeight, zip318::BlockSpacing};
 
 use crate::{commands::select_account, config::get_wallet_network, data::get_db_paths};
 
@@ -68,7 +68,8 @@ impl Command {
         };
         // Both heights carry the engine's TARGET convention: the height of the next block a
         // transaction could be mined in.
-        let targets = DuenessTargets::new(scanned + 1, tip + 1);
+        let targets =
+            DuenessTargets::new(TargetHeight::from(scanned + 1), TargetHeight::from(tip + 1));
 
         let mut rng = UnwrapErr(SysRng);
         let config = AdvanceConfig::new(REORG_SETTLE_DEPTH, BlockSpacing::for_network(&params));
@@ -166,6 +167,17 @@ impl Command {
                     }
                 }
             }
+            AdvanceStep::Build { ids } => {
+                println!(
+                    "Transaction(s) {} are ready to be built and signed -- not implemented in \
+                     this command yet (building needs the account's spend authority, the same as \
+                     `migration commit`).",
+                    ids.iter()
+                        .map(|id| u32::from(*id).to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
             AdvanceStep::Broadcast { id } => {
                 println!(
                     "Transaction {} is proved and due to broadcast, but broadcasting isn't wired \
@@ -211,6 +223,7 @@ impl Command {
         // displace) the step for itself.
         if let Some((height, kind)) = advance.next() {
             let what = match kind {
+                StepKind::Build => "building and signing",
                 StepKind::Prove => "proving",
                 StepKind::Broadcast => "a broadcast",
                 StepKind::Rebuild => "an expired transfer's rebuild",
@@ -219,7 +232,7 @@ impl Command {
                 StepKind::Waiting => "more waiting",
                 StepKind::Complete => "nothing further",
             };
-            println!("Outlook: {what}, from target height {height}.");
+            println!("Outlook: {what}, from target height {}.", u32::from(height));
         }
 
         Ok(())

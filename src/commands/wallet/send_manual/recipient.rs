@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use transparent::address::TransparentAddress;
-use zcash_address::{ZcashAddress, unified::PqP2shReceiver};
+use zcash_address::{ZcashAddress, unified::Zip273Receiver};
 use zcash_client_backend::data_api::{Account as _, WalletRead};
 use zcash_client_sqlite::{AccountUuid, error::SqliteClientError};
 use zcash_keys::{
@@ -28,7 +28,7 @@ pub(crate) enum Recipient {
     Orchard(orchard::Address),
     Ironwood(orchard::Address),
     Transparent(TransparentAddress),
-    Pq(PqP2shReceiver),
+    Pq(Zip273Receiver),
 }
 
 impl Recipient {

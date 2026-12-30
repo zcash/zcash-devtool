@@ -17,6 +17,7 @@ use zcash_keys::{
 use zcash_protocol::{
     consensus::{self, Network, NetworkConstants, NetworkType},
     local_consensus::LocalNetwork,
+    zip315::Epoch,
 };
 
 use super::Context;
@@ -171,7 +172,7 @@ pub(crate) fn inspect_mnemonic(mnemonic: bip0039::Mnemonic, context: Option<Cont
                     unified::Fvk::Sapling(_) => "Sapling",
                     unified::Fvk::P2pkh(_) => "Transparent",
                     unified::Fvk::P2sh(_) => "Transparent multisig",
-                    unified::Fvk::Unknown { .. } => unreachable!(),
+                    unified::Fvk::Zip273(_) | unified::Fvk::Unknown { .. } => unreachable!(),
                 })
                 .collect();
 
@@ -231,7 +232,7 @@ pub(crate) fn inspect_sapling_extsk(data: Vec<u8>, network: NetworkType) {
                 }
 
                 let (default_ua, _) = ufvk
-                    .default_address(UnifiedAddressRequest::AllAvailableKeys)
+                    .default_address(UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252))
                     .expect("should exist");
                 let encoded_ua = match network {
                     NetworkType::Main => default_ua.encode(&Network::MainNetwork),

@@ -14,7 +14,7 @@ use zcash_pool_migration::engine::{
 };
 use zcash_pool_migration::satisfiability::ReplanThreshold;
 use zcash_pool_migration::wallet::WalletMigration;
-use zcash_protocol::PoolType;
+use zcash_protocol::{PoolType, zip315::TargetHeight};
 
 use crate::{commands::select_account, config::WalletConfig, data::get_db_paths, error::Error};
 
@@ -131,11 +131,11 @@ impl Command {
             let wallet_db =
                 WalletDb::from_connection(&mut conn, params, SystemClock, UnwrapErr(SysRng));
 
-            let target_height = wallet_db
+            let chain_height = wallet_db
                 .chain_height()
                 .map_err(|e| anyhow!("wallet read failed: {e:?}"))?
-                .ok_or_else(|| anyhow!("wallet is not synced"))?
-                + 1;
+                .ok_or_else(|| anyhow!("wallet is not synced"))?;
+            let target_height = TargetHeight::from(chain_height + 1);
 
             let mut migration =
                 WalletMigration::new(&wallet_db, account_id, ufvk, InMemoryStore::from(loaded));

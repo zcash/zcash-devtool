@@ -22,7 +22,7 @@ use transparent::bundle::pq::{
 };
 
 use transparent::{bundle::pq::bonsai::PUBLIC_KEY_BYTES, pczt::PqKeyOrigin as PcztKeyOrigin};
-use zcash_address::unified::{PqP2shReceiver, PqScheme};
+use zcash_address::unified::{Zip273Receiver, Zip273Scheme};
 use zcash_keys::{
     address::UnifiedAddress,
     keys::transparent::pq::{
@@ -176,7 +176,7 @@ pub(crate) fn address(policy: &Policy, index: PqKeyIndex) -> Option<String> {
 
 /// The Unified Address with only a Bonsai PQ receiver for `commitment`, on `network`.
 pub(crate) fn pq_address(commitment: &[u8; 32], network: NetworkType) -> String {
-    let receiver = PqP2shReceiver::from_parts(PqScheme::BONSAI, *commitment);
+    let receiver = Zip273Receiver::from_parts(Zip273Scheme::BONSAI, *commitment);
     UnifiedAddress::from_pq_p2sh_receiver(None, receiver, None, None)
         .to_zcash_address(network)
         .to_string()
@@ -348,8 +348,8 @@ mod tests {
             let decoded = UnifiedAddress::decode(&Network::TestNetwork, &encoded).unwrap();
             assert_eq!(
                 decoded.pq_p2sh(),
-                Some(&PqP2shReceiver::from_parts(
-                    PqScheme::BONSAI,
+                Some(&Zip273Receiver::from_parts(
+                    Zip273Scheme::BONSAI,
                     *body.commitment().as_bytes()
                 ))
             );

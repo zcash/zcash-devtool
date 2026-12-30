@@ -2,7 +2,7 @@
 name = "zcash-devtool"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.91"
+rust-version = "1.92"
 license = "MIT OR Apache-2.0"
 publish = false
 
@@ -18,7 +18,7 @@ nonempty = { version = "0.11", default-features = false }
 prost = "0.14"
 rayon = "1.7"
 ripemd = "0.1"
-rusqlite = { version = "0.37", features = ["time"] }
+rusqlite = { version = "0.42", features = ["time"] }
 schemerz = "0.3"
 secp256k1 = { version = "0.33", features = ["serde"] }
 secrecy = "0.8"
@@ -128,3 +128,24 @@ tui = [
 [dev-dependencies]
 proptest = "1"
 sapling = { package = "sapling-crypto", version = "0.10", features = ["test-dependencies"] }
+
+# Replace with crates.io releases when the librustzcash crates have releases with the changes
+# that this tool needs.
+#
+# The revision is on the `main` branch of librustzcash. Every librustzcash workspace crate of
+# this tool comes from the one revision, so that their types agree.
+[patch.crates-io]
+equihash = { git = "https://github.com/zcash/librustzcash", rev = "c1aca49ff2e9b1bf77d35217fda6c114bb9be73e" }
+f4jumble = { git = "https://github.com/zcash/librustzcash", rev = "c1aca49ff2e9b1bf77d35217fda6c114bb9be73e" }
+pczt = { git = "https://github.com/zcash/librustzcash", rev = "c1aca49ff2e9b1bf77d35217fda6c114bb9be73e" }
+transparent = { package = "zcash_transparent", git = "https://github.com/zcash/librustzcash", rev = "c1aca49ff2e9b1bf77d35217fda6c114bb9be73e" }
+zcash_address = { git = "https://github.com/zcash/librustzcash", rev = "c1aca49ff2e9b1bf77d35217fda6c114bb9be73e" }
+zcash_client_backend = { git = "https://github.com/zcash/librustzcash", rev = "c1aca49ff2e9b1bf77d35217fda6c114bb9be73e" }
+zcash_client_sqlite = { git = "https://github.com/zcash/librustzcash", rev = "c1aca49ff2e9b1bf77d35217fda6c114bb9be73e" }
+zcash_encoding = { git = "https://github.com/zcash/librustzcash", rev = "c1aca49ff2e9b1bf77d35217fda6c114bb9be73e" }
+zcash_keys = { git = "https://github.com/zcash/librustzcash", rev = "c1aca49ff2e9b1bf77d35217fda6c114bb9be73e" }
+zcash_pool_migration = { git = "https://github.com/zcash/librustzcash", rev = "c1aca49ff2e9b1bf77d35217fda6c114bb9be73e" }
+zcash_primitives = { git = "https://github.com/zcash/librustzcash", rev = "c1aca49ff2e9b1bf77d35217fda6c114bb9be73e" }
+zcash_proofs = { git = "https://github.com/zcash/librustzcash", rev = "c1aca49ff2e9b1bf77d35217fda6c114bb9be73e" }
+zcash_protocol = { git = "https://github.com/zcash/librustzcash", rev = "c1aca49ff2e9b1bf77d35217fda6c114bb9be73e" }
+zip321 = { git = "https://github.com/zcash/librustzcash", rev = "c1aca49ff2e9b1bf77d35217fda6c114bb9be73e" }

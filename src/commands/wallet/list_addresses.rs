@@ -3,12 +3,13 @@ use clap::{Args, ValueEnum};
 use uuid::Uuid;
 use zcash_client_backend::data_api::{Account, WalletRead};
 use zcash_client_sqlite::WalletDb;
-use zcash_keys::{
-    address::{Address, UnifiedAddress},
-    keys::UnifiedAddressRequest,
-};
+use zcash_keys::address::{Address, UnifiedAddress};
 
-use crate::{commands::select_account, config::get_wallet_network, data::get_db_paths};
+use crate::{
+    commands::{default_address_request, select_account},
+    config::get_wallet_network,
+    data::get_db_paths,
+};
 
 #[cfg(feature = "qr")]
 use qrcode::{QrCode, render::unicode};
@@ -54,9 +55,11 @@ impl Command {
         let db_data = WalletDb::for_path(db_data, params, (), ())?;
 
         let account = select_account(&db_data, self.account_id)?;
-        let (ua, _) = account
-            .uivk()
-            .default_address(UnifiedAddressRequest::AllAvailableKeys)?;
+        let (ua, _) = account.uivk().default_address(default_address_request(
+            &db_data,
+            &params,
+            account.id(),
+        )?)?;
 
         // An empty `--receiver` list defaults to the unified address, preserving
         // the historical output.

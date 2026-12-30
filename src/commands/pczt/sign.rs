@@ -227,7 +227,7 @@ impl Command {
                         .sign_transparent(
                             index,
                             &usk.transparent()
-                                .ok_or(Error::MissingSpendingKey(PoolType::Transparent))?
+                                .ok_or(Error::MissingSpendingKey(PoolType::LEGACY_TRANSPARENT))?
                                 .derive_secret_key(scope, address_index)
                                 .map_err(|e| {
                                     anyhow!(

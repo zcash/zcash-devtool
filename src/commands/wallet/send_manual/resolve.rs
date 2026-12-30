@@ -7,7 +7,7 @@ use transparent::{
     address::TransparentAddress,
     bundle::{TxOut, pq},
 };
-use zcash_address::unified::PqP2shReceiver;
+use zcash_address::unified::Zip273Receiver;
 use zcash_client_backend::{
     data_api::{
         Account as _, InputSource, WalletRead,
@@ -46,7 +46,7 @@ pub(crate) enum InputSpend {
     },
     Pq {
         coin: pq::Output<Zatoshis>,
-        receiver: PqP2shReceiver,
+        receiver: Zip273Receiver,
     },
 }
 
@@ -133,9 +133,11 @@ fn missing_input<DbT>(db: &DbT, input: &InputRef, target_height: TargetHeight) -
 where
     DbT: WalletRead<Error = SqliteClientError>,
 {
-    let pool = match shielded_pool(input.pool) {
-        Some(pool) => PoolType::Shielded(pool),
-        None => PoolType::Transparent,
+    // An input reference names legacy and post-quantum coins alike as transparent.
+    let in_input_pool = |pool| match (shielded_pool(input.pool), pool) {
+        (Some(expected), PoolType::Shielded(actual)) => expected == actual,
+        (None, PoolType::Transparent(_)) => true,
+        (Some(_), PoolType::Transparent(_)) | (None, PoolType::Shielded(_)) => false,
     };
     // The confirmations policy and spend purpose affect only the confirmation counts, which
     // this check does not read.
@@ -147,7 +149,7 @@ where
     ) {
         Ok(outputs)
             if outputs.iter().any(|o| {
-                o.pool_type() == pool
+                in_input_pool(o.pool_type())
                     && u32::try_from(o.output_index()).is_ok_and(|i| i == input.index)
             }) =>
         {

@@ -11,6 +11,7 @@ use zcash_keys::{
 use zcash_protocol::{
     PoolType,
     consensus::{NetworkConstants, Parameters},
+    zip315::Epoch,
 };
 
 use crate::config::WalletConfig;
@@ -46,7 +47,7 @@ impl Command {
             ))?;
 
         match self.pool {
-            PoolType::Transparent => {
+            PoolType::Transparent(_) => {
                 let mut xprv =
                     bip32::ExtendedPrivateKey::<secp256k1::SecretKey>::new(seed.expose_secret())
                         .map_err(|e| anyhow!("{e}"))?;
@@ -303,7 +304,7 @@ impl Command {
                 if let Some(fvk) = fvk {
                     let ufvk = UnifiedFullViewingKey::from_orchard_fvk(fvk).expect("always valid");
                     let (ua, _) = ufvk
-                        .default_address(UnifiedAddressRequest::AllAvailableKeys)
+                        .default_address(UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252))
                         .expect("always valid");
                     println!(" - UFVK: {}", ufvk.encode(&params)?);
                     println!(" - Default address: {}", ua.encode(&params));
@@ -325,7 +326,7 @@ impl Command {
 
 fn parse_pool_type(s: &str) -> anyhow::Result<PoolType> {
     match s {
-        "transparent" => Ok(PoolType::Transparent),
+        "transparent" => Ok(PoolType::LEGACY_TRANSPARENT),
         "sapling" => Ok(PoolType::SAPLING),
         "orchard" => Ok(PoolType::ORCHARD),
         _ => Err(anyhow!(

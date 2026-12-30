@@ -74,7 +74,7 @@ impl Command {
         let updater = Updater::new(pczt).map_err(|e| anyhow!("Invalid PCZT: {e:?}"))?;
 
         let updater = match self.pool {
-            PoolType::Transparent => {
+            PoolType::Transparent(_) => {
                 let derivation = Bip32Derivation::parse(seed_fp.to_bytes(), path)
                     .map_err(|e| anyhow!("Invalid BIP 32 derivation: {e:?}"))?;
 
@@ -87,7 +87,7 @@ impl Command {
                     let pubkey =
                         UnifiedSpendingKey::from_seed(&params, seed.expose_secret(), account)?
                             .transparent()
-                            .ok_or(Error::MissingSpendingKey(PoolType::Transparent))?
+                            .ok_or(Error::MissingSpendingKey(PoolType::LEGACY_TRANSPARENT))?
                             .to_account_pubkey()
                             .derive_address_pubkey(scope, address_index)
                             .map_err(|e| anyhow!("{e}"))?;
@@ -215,7 +215,7 @@ impl Command {
 
 fn parse_pool_type(s: &str) -> anyhow::Result<PoolType> {
     match s {
-        "transparent" => Ok(PoolType::Transparent),
+        "transparent" => Ok(PoolType::LEGACY_TRANSPARENT),
         "sapling" => Ok(PoolType::SAPLING),
         "orchard" => Ok(PoolType::ORCHARD),
         "ironwood" => Ok(PoolType::IRONWOOD),

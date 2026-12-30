@@ -3,6 +3,8 @@ use clap::Args;
 use uuid::Uuid;
 use zcash_client_backend::data_api::WalletRead;
 use zcash_client_sqlite::AccountUuid;
+use zcash_keys::keys::UnifiedAddressRequest;
+use zcash_protocol::zip315;
 
 pub(crate) mod create_multisig_address;
 pub(crate) mod inspect;
@@ -89,4 +91,82 @@ where
     db_data
         .get_account(account_id)?
         .ok_or(anyhow!("Account missing: {:?}", account_id))
+}
+
+/// Returns the request for an address with the receivers of an account's default address.
+///
+/// `zcash_client_sqlite` chooses these receivers when it creates an account, from the ZIP 315
+/// epoch at the birthday of the account.
+///
+/// - Preconditions: none.
+/// - Inputs: `db_data` is the wallet, `params` is the network of the wallet, and `account_id`
+///   is the account.
+/// - Outputs: the request. For a birthday before the first epoch, the request is for the first
+///   epoch, [`zip315::Epoch::Zip252`]. An error if the wallet does not hold the account, or if
+///   reading the wallet fails.
+/// - Side effects: none.
+pub(crate) fn default_address_request<DbT: WalletRead<AccountId = AccountUuid>>(
+    db_data: &DbT,
+    params: &impl zip315::Parameters,
+    account_id: AccountUuid,
+) -> Result<UnifiedAddressRequest, DbT::Error> {
+    let birthday = db_data.get_account_birthday(account_id)?;
+    Ok(UnifiedAddressRequest::AllAvailableKeys(
+        params.epoch(birthday).unwrap_or(zip315::Epoch::Zip252),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use rand::{rand_core::UnwrapErr, rngs::SysRng};
+    use secrecy::SecretVec;
+    use zcash_client_backend::data_api::{
+        Account as _, AccountBirthday, WalletRead, WalletWrite, chain::ChainState,
+    };
+    use zcash_client_sqlite::{WalletDb, util::SystemClock, wallet::init::WalletMigrator};
+    use zcash_primitives::block::BlockHash;
+    use zcash_protocol::consensus::{NetworkUpgrade, Parameters, TEST_NETWORK};
+
+    use super::default_address_request;
+
+    #[test]
+    fn default_address_request_matches_the_address_that_the_wallet_created() {
+        let nu8 = TEST_NETWORK.activation_height(NetworkUpgrade::Nu8).unwrap();
+        let sapling = TEST_NETWORK
+            .activation_height(NetworkUpgrade::Sapling)
+            .unwrap();
+
+        for (birthday_height, has_sapling_receiver) in
+            [(sapling, true), (nu8 - 1, true), (nu8, false)]
+        {
+            let mut wallet =
+                WalletDb::for_path(":memory:", TEST_NETWORK, SystemClock, UnwrapErr(SysRng))
+                    .unwrap();
+            WalletMigrator::new().init_or_migrate(&mut wallet).unwrap();
+            let birthday = AccountBirthday::from_parts(
+                ChainState::empty(birthday_height - 1, BlockHash([0; 32])),
+                None,
+            );
+            let (account_id, _) = wallet
+                .create_account("", &SecretVec::new(vec![0u8; 32]), &birthday, None)
+                .unwrap();
+
+            let request = default_address_request(&wallet, &TEST_NETWORK, account_id).unwrap();
+            let (address, _) = wallet
+                .get_account(account_id)
+                .unwrap()
+                .unwrap()
+                .uivk()
+                .default_address(request)
+                .unwrap();
+
+            assert_eq!(address.sapling().is_some(), has_sapling_receiver);
+            assert_eq!(
+                wallet
+                    .get_last_generated_address_matching(account_id, request)
+                    .unwrap(),
+                Some(address),
+            );
+        }
+    }
 }
