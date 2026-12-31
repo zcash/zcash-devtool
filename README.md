@@ -151,6 +151,16 @@ zcash-devtool inspect --lookup --server "$server" "$spend_txid"
 
 For offline verification, pass binary files with `--previous-transaction` in any order. `inspect` matches them by transaction ID and output index. Files take precedence over lookup; legacy coins supplied in the `transparentcoins` JSON context take precedence for legacy inputs. `inspect` reports verified or invalid PQ spends, or identifies missing data.
 
+To obtain a previous transaction file for a transaction you did not create yourself, run `getrawtransaction <txid>` on your own node and decode its hex with `xxd -r -p`. Without a node, a public API can provide the raw transaction; for example, on Testnet:
+
+```sh
+curl -s "https://api.testnet.zecblock.com/v1/transactions/$prev_txid/raw" \
+  | jq -r .data.hex | xxd -r -p > prev.bin
+zcash-devtool inspect "$spend_hex" --previous-transaction prev.bin
+```
+
+Downloading from a public API tells the API operator which transaction you asked for; `inspect` itself stays offline.
+
 V3 and V4 transactions do not encode their consensus branch ID. For signature checks, `--lookup` uses the height where the transaction itself was mined. For offline inspection, supply `"branchid"` as an eight-digit hexadecimal string in the JSON context when you know the branch. If the branch is unknown, `inspect` skips those checks.
 
 #### Run the NU8 regtest round trip
