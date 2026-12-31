@@ -113,6 +113,8 @@ zcash-devtool wallet -w <wallet_dir> import-sapling-extsk --name <name> -i <iden
 `wallet send`, `wallet pay` and `wallet send-manual` then spend from the account. The `pczt`
 commands cannot sign with an imported key.
 
+`wallet reset` restores the account of every imported key, with its name and birthday.
+
 ### Bonsai on NU8 Testnet and regtest
 
 Use `wallet bonsai` with a seed-derived wallet and the age identity used when creating or restoring it. NU8 activates at block 4,726,000 on public Testnet. For a new regtest wallet, set `nu8` in the file passed to `wallet init --activation-heights`. For an existing wallet, update `nu8` in the `[activation_heights]` table of its `keys.toml`. The node and wallet must use the same activation height. Network upgrades activate in order, so every upgrade before `nu8` also needs a height, and that height is no greater than the height of `nu8`. The wallet refuses a file or a table that gives an upgrade a height while an earlier upgrade is absent or is `"never"`.
@@ -202,6 +204,8 @@ python3 tests/bonsai_regtest.py --devtool target/debug/zcash-devtool \
 ```
 
 `tests/send_manual_regtest.py` tests `wallet send-manual` with the same toolchain and the same arguments as `tests/bonsai_regtest.py`. The script shields two coinbase coins to one Ironwood note. After one confirmation, the script spends that note to a P2PKH receiver and a post-quantum receiver. The script then spends the post-quantum coin and the Ironwood change note in one version 7 transaction, which removes 1000 zatoshis from circulation under ZIP 233.
+
+`tests/sapling_extsk_regtest.py` tests a wallet without a seed, with the same toolchain and the same arguments as `tests/bonsai_regtest.py`. The script creates the wallet from one Sapling spending key and imports a second key. The script then spends from both accounts, resets the wallet, and deletes and imports an account again. The script activates NU8 at height 110, because [ZIP 219](https://zips.z.cash/zip-0219) permits no transaction that adds value to the Sapling pool from NU8 on.
 
 ### Post-quantum threshold wallets on NU8 Testnet and regtest
 
