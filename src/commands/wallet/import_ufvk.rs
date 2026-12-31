@@ -4,7 +4,7 @@ use clap::Args;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use zcash_address::unified::{self, Encoding};
 use zcash_client_backend::{
-    data_api::{AccountBirthday, AccountPurpose, WalletWrite, Zip32Derivation},
+    data_api::{AccountPurpose, WalletWrite, Zip32Derivation},
     proto::service,
 };
 use zcash_client_sqlite::util::SystemClock;
@@ -12,7 +12,7 @@ use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_protocol::consensus;
 use zip32::fingerprint::SeedFingerprint;
 
-use crate::{data::Network, error, parse_hex, remote::ConnectionArgs, wallet_db::open_wallet_db};
+use crate::{data::Network, parse_hex, remote::ConnectionArgs, wallet_db::open_wallet_db};
 
 // Options accepted for the `import-ufvk` command
 #[derive(Debug, Args)]
@@ -63,8 +63,6 @@ impl Command {
 
         // Construct an `AccountBirthday` for the account's birthday.
         let birthday = {
-            // Fetch the tree state corresponding to the last block prior to the wallet's
-            // birthday height. NOTE: THIS APPROACH LEAKS THE BIRTHDAY TO THE SERVER!
             let mut client = self.connection.connect(params, wallet_dir.as_ref()).await?;
 
             let tip_height = client
@@ -75,14 +73,13 @@ impl Command {
                 .try_into()
                 .expect("block heights must fit into u32");
 
-            let request = service::BlockId {
-                height: (self.birthday - 1).into(),
-                ..Default::default()
-            };
-            let treestate = client.get_tree_state(request).await?.into_inner();
-
-            AccountBirthday::from_treestate(treestate, Some(tip_height))
-                .map_err(error::Error::from)?
+            super::init::Command::get_wallet_birthday(
+                client,
+                &params,
+                self.birthday.into(),
+                Some(tip_height),
+            )
+            .await?
         };
 
         let purpose = match (self.seed_fingerprint, self.hd_account_index) {
