@@ -19,6 +19,7 @@ mod helpers;
 mod remote;
 mod sapling_key;
 mod socks;
+mod spend_authority;
 mod ui;
 mod wallet_db;
 

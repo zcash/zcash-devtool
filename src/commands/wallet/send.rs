@@ -6,7 +6,6 @@ use anyhow::anyhow;
 use clap::Args;
 use nonempty::NonEmpty;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
-use secrecy::ExposeSecret;
 use uuid::Uuid;
 
 use tonic::transport::Channel;
@@ -20,7 +19,6 @@ use zcash_client_backend::{
     wallet::OvkPolicy,
 };
 use zcash_client_sqlite::util::SystemClock;
-use zcash_keys::keys::UnifiedSpendingKey;
 use zcash_primitives::transaction::TxVersion;
 use zcash_proofs::prover::LocalTxProver;
 use zcash_protocol::{
@@ -38,6 +36,7 @@ use crate::{
     config::WalletConfig,
     error,
     remote::ConnectionArgs,
+    spend_authority::KeyStore,
     ui::proposal::print_proposal,
     wallet_db::open_wallet_db,
 };
@@ -48,7 +47,7 @@ pub(crate) struct Command {
     /// The UUID of the account to send funds from
     account_id: Option<Uuid>,
 
-    /// age identity file to decrypt the mnemonic phrase with
+    /// age identity file to decrypt the wallet's keys with
     #[arg(short, long)]
     identity: String,
 
@@ -205,20 +204,8 @@ pub(crate) async fn pay<C: PaymentContext>(
 
     let mut db_data = open_wallet_db(wallet_dir.as_ref(), params, SystemClock, UnwrapErr(SysRng))?;
     let account = select_account(&db_data, context.spending_account())?;
-    let derivation = account
-        .source()
-        .key_derivation()
-        .ok_or(anyhow!("Cannot spend from view-only accounts"))?;
-
-    // Decrypt the mnemonic to access the seed.
-    let identities = context.age_identities()?;
-    let seed = config
-        .decrypt_seed(identities.iter().map(|i| i.as_ref() as _))?
-        .ok_or(anyhow!("Seed must be present to enable sending"))?;
-
-    let usk =
-        UnifiedSpendingKey::from_seed(&params, seed.expose_secret(), derivation.account_index())
-            .map_err(error::Error::from)?;
+    let authority = KeyStore::for_accounts(&mut config, &context.age_identities()?, [&account])?
+        .authority(&params, &account)?;
 
     let mut client = context
         .connection_args()
@@ -251,12 +238,7 @@ pub(crate) async fn pay<C: PaymentContext>(
     };
 
     if confirmed {
-        let spending_keys = with_pq_signer(
-            SpendingKeys::from_unified_spending_key(usk),
-            &db_data,
-            account.id(),
-            &seed,
-        )?;
+        let spending_keys = authority.into_spending_keys(&db_data, account.id())?;
         let txids = create_proposed_transactions(
             &mut db_data,
             &params,
