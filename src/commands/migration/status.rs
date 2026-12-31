@@ -1,64 +1,54 @@
-use anyhow::anyhow;
 use clap::Args;
-use rand::{rand_core::UnwrapErr, rngs::SysRng};
-use uuid::Uuid;
 
-use zcash_client_backend::data_api::{Account as _, WalletRead};
-use zcash_client_sqlite::{WalletDb, util::SystemClock};
+use zcash_client_backend::data_api::Account as _;
 use zcash_pool_migration::engine::{MigrationTxKind, MigrationTxState};
-use zcash_pool_migration::satisfiability::DuenessTargets;
+use zcash_pool_migration::pools::crossing::{OrchardToIronwood, SaplingToIronwood};
 use zcash_pool_migration::state::{Blocker, NextAction};
-use zcash_protocol::zip315::TargetHeight;
 
 use crate::{
     commands::select_account, config::get_wallet_network, wallet_db::open_wallet_connection,
 };
 
-use super::store::load_migration;
+use super::{
+    account::{ChainView, wallet_db},
+    crossing::{MigrationTarget, SourcePool, WalletCrossing},
+};
 
 /// Options accepted for the `migration status` command.
 #[derive(Debug, Args)]
 pub(crate) struct Command {
-    /// The UUID of the account whose migration to report on
-    account_id: Option<Uuid>,
+    #[command(flatten)]
+    target: MigrationTarget,
 }
 
 impl Command {
     pub(crate) fn run(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
+        match self.target.pool {
+            SourcePool::Orchard => self.run_for::<OrchardToIronwood>(wallet_dir),
+            SourcePool::Sapling => self.run_for::<SaplingToIronwood>(wallet_dir),
+        }
+    }
+
+    fn run_for<C: WalletCrossing>(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
         let params = get_wallet_network(wallet_dir.as_ref())?;
         let mut conn = open_wallet_connection(wallet_dir.as_ref())?;
 
-        // `PoolMigrations` is account-scoped, so the account must be resolved before loading --
-        // in its own scope, since `WalletDb::from_connection` and the store's borrow of the same
-        // connection can't both be alive at once.
-        //
         // The two heights must come from the wallet, not from anything derived from the
         // migration's own schedule: dueness is judged against them, so a synthetic stand-in (the
         // schedule's own maximum, say) would make transactions look ready regardless of the real
         // chain. Matches `migration advance`.
-        let (account_id, scanned, tip) = {
-            let wallet_db =
-                WalletDb::from_connection(&mut conn, params, SystemClock, UnwrapErr(SysRng));
-            let account = select_account(&wallet_db, self.account_id)?;
-            let scanned = wallet_db
-                .block_fully_scanned()
-                .map_err(|e| anyhow!("wallet read failed: {e:?}"))?
-                .ok_or_else(|| anyhow!("wallet has not scanned any blocks yet"))?
-                .block_height();
-            let tip = wallet_db
-                .chain_height()
-                .map_err(|e| anyhow!("wallet read failed: {e:?}"))?
-                .ok_or_else(|| anyhow!("wallet is not synced"))?;
-            (account.id(), scanned, tip)
+        let (account_id, targets) = {
+            let wallet = wallet_db(params, &mut conn);
+            let account = select_account(&wallet, self.target.account_id)?;
+            (account.id(), ChainView::read(&wallet)?.targets())
         };
-        let targets =
-            DuenessTargets::new(TargetHeight::from(scanned + 1), TargetHeight::from(tip + 1));
 
-        let Some(state) = load_migration(params, &conn, account_id)? else {
+        let Some(state) = C::load(&conn, account_id)? else {
             println!("No migration in progress.");
             return Ok(());
         };
 
+        println!("Migration: {}", C::LABEL);
         println!("Status: {}", state.status().as_ref());
         println!(
             "Judged at scanned target {}, estimated target {}",

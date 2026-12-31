@@ -1,30 +1,31 @@
 use anyhow::anyhow;
 use clap::Args;
-use rand::{rand_core::UnwrapErr, rngs::SysRng};
-use uuid::Uuid;
 
 use zcash_client_backend::data_api::Account as _;
-use zcash_client_sqlite::{WalletDb, util::SystemClock};
+use zcash_pool_migration::pools::crossing::{OrchardToIronwood, SaplingToIronwood};
 
 use crate::{
     commands::select_account, config::get_wallet_network, wallet_db::open_wallet_connection,
 };
 
-use super::store::migration_store;
+use super::{
+    account::wallet_db,
+    crossing::{MigrationTarget, SourcePool, WalletCrossing},
+};
 
 /// Options accepted for the `migration cancel` command.
 #[derive(Debug, Args)]
 pub(crate) struct Command {
-    /// The UUID of the account whose migration to cancel
-    account_id: Option<Uuid>,
+    #[command(flatten)]
+    target: MigrationTarget,
 }
 
 impl Command {
     /// Cancels the account's pool migration at the user's request.
     ///
     /// - Preconditions: None.
-    /// - Inputs: the wallet directory, and the account (required if the wallet has more than
-    ///   one account).
+    /// - Inputs: the wallet directory, the source pool of the migration, and the account
+    ///   (required if the wallet has more than one account).
     /// - Outputs: an error if the wallet or the migration store cannot be opened, or if the
     ///   store refuses the cancellation.
     /// - Side effects: in one database transaction, `zcash_client_sqlite` releases the note
@@ -33,19 +34,20 @@ impl Command {
     ///   reservations that the latest migration record still holds. The command prints how
     ///   many transactions were released, already mined, or already broadcast.
     pub(crate) fn run(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
+        match self.target.pool {
+            SourcePool::Orchard => self.run_for::<OrchardToIronwood>(wallet_dir),
+            SourcePool::Sapling => self.run_for::<SaplingToIronwood>(wallet_dir),
+        }
+    }
+
+    fn run_for<C: WalletCrossing>(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
         let params = get_wallet_network(wallet_dir.as_ref())?;
         let mut conn = open_wallet_connection(wallet_dir.as_ref())?;
 
-        // `WalletDb` and the migration store both borrow the connection, so the account is
-        // resolved in its own scope first.
-        let account_id = {
-            let wallet_db =
-                WalletDb::from_connection(&mut conn, params, SystemClock, UnwrapErr(SysRng));
-            select_account(&wallet_db, self.account_id)?.id()
-        };
+        let account_id =
+            select_account(&wallet_db(params, &mut conn), self.target.account_id)?.id();
 
-        let outcome = migration_store(params, &mut conn, account_id)?
-            .cancel_migration()
+        let outcome = C::cancel(&mut conn, account_id)
             .map_err(|e| anyhow!("cancelling the migration failed: {e:?}"))?;
 
         println!(

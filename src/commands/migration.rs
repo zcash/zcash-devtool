@@ -1,11 +1,15 @@
 use clap::Subcommand;
 
+mod account;
 pub(crate) mod advance;
 pub(crate) mod cancel;
 pub(crate) mod commit;
+mod crossing;
 pub(crate) mod plan;
 pub(crate) mod status;
 mod store;
+#[cfg(test)]
+mod tests;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
@@ -13,16 +17,19 @@ pub(crate) enum Command {
     /// Read-only, no wallet changes.
     Plan(plan::Command),
 
-    /// Commit a migration's preparation: build and pre-sign the first layer of preparation
-    /// transactions, and persist the migration.
+    /// Commit a migration: build its transactions, sign each one that spends notes already in the
+    /// wallet, and store the migration.
     Commit(commit::Command),
 
     /// Show the in-progress migration's status and what to do next.
     Status(status::Command),
 
-    /// Advance an in-progress migration: prove the next transaction whose deferred anchor is
-    /// ready. Stops (without erroring) at the first transaction that's ready to broadcast or
-    /// needs rebuilding after expiry, since those steps aren't implemented yet.
+    /// Perform the next step of an in-progress migration: build and sign transactions, prove
+    /// them, or broadcast ONE transaction whose scheduled height has arrived.
+    ///
+    /// Run this command after each `wallet sync` until it reports that the migration is complete.
+    /// Each run performs one step, and broadcasts at most one transaction, not before the height
+    /// that `migration plan` or `migration commit` drew for it.
     Advance(advance::Command),
 
     /// Cancel the in-progress migration: release the note reservations of its transactions
