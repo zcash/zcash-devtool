@@ -8,7 +8,7 @@ use zcash_client_backend::data_api::{Account as _, WalletRead};
 use zcash_client_sqlite::{AccountUuid, error::SqliteClientError};
 use zcash_keys::{
     address::{Address, TransparentReceiver},
-    keys::transparent::{IncomingViewingKey as _, pq::pq_receiver},
+    keys::{transparent::IncomingViewingKey as _, zip273::public_key_receiver},
 };
 use zcash_protocol::{
     consensus::{BlockHeight, NetworkUpgrade, Parameters},
@@ -108,7 +108,7 @@ pub(crate) fn recipient_for<P: Parameters>(
                 Some(OutputPool::Orchard) => orchard.map(Recipient::Orchard),
                 Some(OutputPool::Ironwood) => orchard.map(Recipient::Ironwood),
                 Some(OutputPool::Sapling) => ua.sapling().copied().map(Recipient::Sapling),
-                Some(OutputPool::Pq) => ua.pq_p2sh().copied().map(Recipient::Pq),
+                Some(OutputPool::Pq) => ua.zip273().copied().map(Recipient::Pq),
                 Some(OutputPool::Transparent) => legacy.map(Recipient::Transparent),
                 None => orchard
                     .map(|a| {
@@ -119,7 +119,7 @@ pub(crate) fn recipient_for<P: Parameters>(
                         }
                     })
                     .or_else(|| ua.sapling().copied().map(Recipient::Sapling))
-                    .or_else(|| ua.pq_p2sh().copied().map(Recipient::Pq))
+                    .or_else(|| ua.zip273().copied().map(Recipient::Pq))
                     .or_else(|| legacy.map(Recipient::Transparent)),
             }
             .ok_or_else(|| match pool {
@@ -285,7 +285,7 @@ where
         OutputPool::Pq => db
             .get_pq_spending_key_origins(account)?
             .first()
-            .map(|(key, _)| Recipient::Pq(pq_receiver(key)))
+            .map(|(key, _)| Recipient::Pq(public_key_receiver(key)))
             .ok_or_else(none),
     }
 }

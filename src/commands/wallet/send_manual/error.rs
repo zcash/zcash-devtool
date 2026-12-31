@@ -5,14 +5,14 @@ use std::convert::Infallible;
 use shardtree::error::ShardTreeError;
 use uuid::Uuid;
 use zcash_client_sqlite::{error::SqliteClientError, wallet::commitment_tree};
-use zcash_keys::keys::{DerivationError, transparent::pq::SeedPqSigner};
+use zcash_keys::keys::{DerivationError, zip273::SeedSigner};
 use zcash_primitives::transaction::{TxId, builder, fees::zip317};
 use zcash_protocol::{ShieldedPool, consensus::BlockHeight};
 
 use super::spelling::{InputRef, OutputPool, OutputSpec};
 
 /// The error of the post-quantum signer that `wallet send-manual` uses.
-pub(crate) type PqSignerError = <SeedPqSigner as transparent::builder::PqSigner>::Error;
+pub(crate) type PqSignerError = <SeedSigner as transparent::builder::PqSigner>::Error;
 
 /// A reason why `wallet send-manual` refuses or fails to build, sign, send or record a
 /// transaction.

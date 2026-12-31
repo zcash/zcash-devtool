@@ -101,9 +101,9 @@ where
 /// - Preconditions: none.
 /// - Inputs: `db_data` is the wallet, `params` is the network of the wallet, and `account_id`
 ///   is the account.
-/// - Outputs: the request. For a birthday before the first epoch, the request is for the first
-///   epoch, [`zip315::Epoch::Zip252`]. An error if the wallet does not hold the account, or if
-///   reading the wallet fails.
+/// - Outputs: the request. For a birthday before the first epoch that has Unified Addresses, the
+///   request is for that epoch, [`zip315::Epoch::Zip252`]. An error if the wallet does not hold
+///   the account, or if reading the wallet fails.
 /// - Side effects: none.
 pub(crate) fn default_address_request<DbT: WalletRead<AccountId = AccountUuid>>(
     db_data: &DbT,
@@ -112,7 +112,10 @@ pub(crate) fn default_address_request<DbT: WalletRead<AccountId = AccountUuid>>(
 ) -> Result<UnifiedAddressRequest, DbT::Error> {
     let birthday = db_data.get_account_birthday(account_id)?;
     Ok(UnifiedAddressRequest::AllAvailableKeys(
-        params.epoch(birthday).unwrap_or(zip315::Epoch::Zip252),
+        params
+            .epoch(birthday)
+            .filter(zip315::Epoch::has_unified_addresses)
+            .unwrap_or(zip315::Epoch::Zip252),
     ))
 }
 

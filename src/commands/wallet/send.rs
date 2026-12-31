@@ -337,9 +337,9 @@ where
     W::Error: std::fmt::Debug,
 {
     use secrecy::ExposeSecret as _;
-    use zcash_keys::keys::transparent::pq::SeedPqSigner;
+    use zcash_keys::keys::zip273::SeedSigner;
 
-    let mut signer = SeedPqSigner::new(secrecy::SecretVec::new(seed.expose_secret().clone()))
+    let mut signer = SeedSigner::new(secrecy::SecretVec::new(seed.expose_secret().clone()))
         .map_err(|e| anyhow!("Invalid seed for post-quantum keys: {e:?}"))?;
     for (public_key, origin) in wallet
         .get_pq_spending_key_origins(account)

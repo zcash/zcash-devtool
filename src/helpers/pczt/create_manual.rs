@@ -88,7 +88,7 @@ pub(crate) fn handle_recipient<C, T>(
             Receiver::Orchard(address) => on_orchard(address, ctx),
             Receiver::Sapling(payment_address) => on_sapling(payment_address, ctx),
             Receiver::Transparent(transparent_address) => on_transparent(transparent_address, ctx),
-            Receiver::PqP2sh(_) => Err(anyhow!("Manual PCZTs do not support post-quantum outputs")),
+            Receiver::Zip273(_) => Err(anyhow!("Manual PCZTs do not support post-quantum outputs")),
         },
         // Only supported inputs are transparent, so it's fine to send directly to
         // a TEX address.

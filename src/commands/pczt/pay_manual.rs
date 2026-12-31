@@ -430,7 +430,7 @@ fn change_receivers(change_address: &Address) -> ChangeReceivers {
                     TransparentReceiver::Legacy(TransparentAddress::ScriptHash(_)) => {
                         Some(TransparentChangeKind::P2sh)
                     }
-                    TransparentReceiver::PqP2sh(_) => None,
+                    TransparentReceiver::Zip273(_) => None,
                 }
             }),
         ),

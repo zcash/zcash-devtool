@@ -354,7 +354,7 @@ mod tests {
         let account = state.get_account();
         let receiver = Zip273Receiver::from_parts(Zip273Scheme::BONSAI, [0x5a; 32]);
         let address =
-            UnifiedAddress::from_pq_p2sh_receiver(None, receiver, None, None).encode(&network);
+            UnifiedAddress::from_zip273_receiver(None, receiver, None, None).encode(&network);
         let request =
             TransactionRequest::from_uri(&format!("zcash:{address}?amount=0.0001")).unwrap();
         let propose = |db: &mut TestDb, version| {
