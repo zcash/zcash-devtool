@@ -2,11 +2,13 @@ use anyhow::anyhow;
 use bip0039::{English, Mnemonic};
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use sapling::zip32::{DiversifiableFullViewingKey, ExtendedSpendingKey};
 use secrecy::{ExposeSecret, SecretVec, Zeroize};
 use serde::{Deserialize, Serialize};
 
+use zcash_keys::keys::{UnifiedFullViewingKey, UnifiedSpendingKey};
 use zcash_protocol::consensus::{self, BlockHeight, Parameters};
 
 #[cfg(feature = "regtest_support")]
@@ -14,6 +16,7 @@ use crate::data::ActivationHeights;
 use crate::{
     data::{DEFAULT_WALLET_DIR, Network},
     error,
+    sapling_key::{decode_sapling_key, encode_sapling_key},
 };
 
 const KEYS_FILE: &str = "keys.toml";
@@ -22,7 +25,19 @@ pub(crate) struct WalletConfig {
     network: Network,
     seed_ciphertext: Option<String>,
     birthday: BlockHeight,
+    sapling_keys: Vec<StoredSaplingKey>,
 }
+
+/// An imported Sapling extended spending key.
+struct StoredSaplingKey {
+    viewing_key: DiversifiableFullViewingKey,
+    ciphertext: String,
+}
+
+/// The config file decrypts to a Sapling spending key that its entry does not describe.
+#[derive(Debug, thiserror::Error)]
+#[error("the wallet config holds a spending key that does not match its viewing key")]
+struct SaplingKeyMismatch;
 
 impl WalletConfig {
     pub(crate) fn init_with_mnemonic<'a, P: AsRef<Path>>(
@@ -64,8 +79,92 @@ impl WalletConfig {
     ) -> Result<Option<SecretVec<u8>>, anyhow::Error> {
         self.seed_ciphertext
             .as_ref()
-            .map(|ciphertext| decrypt_mnemonic(identities, ciphertext))
+            .map(|ciphertext| decrypt_armored(identities, ciphertext))
             .transpose()
+    }
+
+    /// Returns the Sapling viewing key of each imported spending key, in the order of import.
+    pub(crate) fn sapling_viewing_keys(&self) -> Vec<DiversifiableFullViewingKey> {
+        self.sapling_keys
+            .iter()
+            .map(|stored| stored.viewing_key.clone())
+            .collect()
+    }
+
+    /// Decrypts the imported Sapling spending key of a viewing key.
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs: `identities` are the age identities to decrypt with; `viewing_key` is the
+    /// Sapling viewing key of an account.
+    ///
+    /// Outputs: the spending key, or `None` if the wallet holds no spending key for
+    /// `viewing_key`. An error if no identity decrypts the key, or if the decrypted key is
+    /// not the spending key of `viewing_key`.
+    ///
+    /// Side effects: None.
+    pub(crate) fn decrypt_sapling_key<'a>(
+        &self,
+        identities: impl Iterator<Item = &'a dyn age::Identity>,
+        viewing_key: &DiversifiableFullViewingKey,
+    ) -> Result<Option<ExtendedSpendingKey>, anyhow::Error> {
+        self.sapling_keys
+            .iter()
+            .find(|stored| &stored.viewing_key == viewing_key)
+            .map(|stored| {
+                let plaintext = decrypt_armored(identities, &stored.ciphertext)?;
+                let (_, key) = decode_sapling_key(std::str::from_utf8(plaintext.expose_secret())?)?;
+                if &key.to_diversifiable_full_viewing_key() == viewing_key {
+                    Ok(key)
+                } else {
+                    Err(SaplingKeyMismatch.into())
+                }
+            })
+            .transpose()
+    }
+
+    /// Adds a Sapling spending key to the config of an existing wallet.
+    ///
+    /// Preconditions: No other process writes the config of the wallet at the same time.
+    ///
+    /// Inputs: `wallet_dir` is the wallet directory, or `None` for the default directory;
+    /// `recipients` are the age recipients to encrypt the key to; `key` is the key.
+    ///
+    /// Outputs: None. An error if the config cannot be read, encrypted or replaced.
+    ///
+    /// Side effects: replaces the config file in one step, so that a failure leaves the
+    /// earlier file. If the config holds `key` already, the new ciphertext replaces its entry.
+    pub(crate) fn store_sapling_key<'a, P: AsRef<Path>>(
+        wallet_dir: Option<P>,
+        recipients: impl Iterator<Item = &'a dyn age::Recipient>,
+        key: &ExtendedSpendingKey,
+    ) -> Result<(), anyhow::Error> {
+        let path = keys_file_path(wallet_dir);
+        let file = ConfigEncoding::read(&path)?;
+        let config = Self::from_encoding(&file)?;
+        let viewing_key = key.to_diversifiable_full_viewing_key();
+
+        let encoded = encode_sapling_key(config.network.network_type(), key);
+        let entry = SaplingKeyEncoding {
+            ufvk: UnifiedSpendingKey::from_parts(None, Some(key.clone()), None)
+                .map_err(error::Error::from)?
+                .to_unified_full_viewing_key()
+                .encode(&config.network)?,
+            ciphertext: encrypt_armored(recipients, encoded.expose_secret().as_bytes())?,
+        };
+        let sapling_extsk = file
+            .sapling_extsk
+            .into_iter()
+            .zip(&config.sapling_keys)
+            .filter(|(_, stored)| stored.viewing_key != viewing_key)
+            .map(|(encoding, _)| encoding)
+            .chain([entry])
+            .collect();
+        ConfigEncoding {
+            sapling_extsk,
+            ..file
+        }
+        .replace(&path)
     }
 
     pub(crate) fn network(&self) -> Network {
@@ -91,11 +190,10 @@ fn init_wallet_config<P: AsRef<Path>>(
     fs::create_dir_all(wallet_dir)?;
 
     // Write the mnemonic phrase to disk along with its birthday.
-    let mut keys_file = {
-        let mut p = wallet_dir.to_owned();
-        p.push(KEYS_FILE);
-        fs::OpenOptions::new().create_new(true).write(true).open(p)
-    }?;
+    let mut keys_file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(keys_file_path(Some(wallet_dir)))?;
 
     let config = ConfigEncoding {
         mnemonic,
@@ -108,32 +206,21 @@ fn init_wallet_config<P: AsRef<Path>>(
             Network::Regtest(heights) => Some(heights.stated()),
             _ => None,
         },
+        sapling_extsk: vec![],
     };
 
-    let config_str = toml::to_string(&config)
-        .map_err::<anyhow::Error, _>(|_| anyhow!("error writing wallet config"))?;
-
-    write!(&mut keys_file, "{config_str}")?;
+    keys_file.write_all(config.to_toml()?.as_bytes())?;
 
     Ok(())
 }
 
 impl WalletConfig {
     pub(crate) fn read<P: AsRef<Path>>(wallet_dir: Option<P>) -> Result<Self, anyhow::Error> {
-        let mut keys_file = {
-            let mut p = wallet_dir
-                .as_ref()
-                .map(|p| p.as_ref())
-                .unwrap_or(DEFAULT_WALLET_DIR.as_ref())
-                .to_owned();
-            p.push(KEYS_FILE);
-            BufReader::new(File::open(p)?)
-        };
+        Self::from_encoding(&ConfigEncoding::read(&keys_file_path(wallet_dir))?)
+    }
 
-        let mut conf_str = "".to_string();
-        keys_file.read_to_string(&mut conf_str)?;
-        let config: ConfigEncoding = toml::from_str(&conf_str)?;
-
+    /// Interprets the contents of a config file.
+    fn from_encoding(config: &ConfigEncoding) -> Result<Self, anyhow::Error> {
         let network = config.network.as_deref().map_or_else(
             || Ok(Network::Test),
             |network_name| {
@@ -161,10 +248,27 @@ impl WalletConfig {
                 .expect("Sapling activation height is known.")
         });
 
+        let sapling_keys = config
+            .sapling_extsk
+            .iter()
+            .map(|stored| {
+                let ufvk = UnifiedFullViewingKey::decode(&network, &stored.ufvk)
+                    .map_err(|_| error::Error::InvalidKeysFile)?;
+                Ok(StoredSaplingKey {
+                    viewing_key: ufvk
+                        .sapling()
+                        .cloned()
+                        .ok_or(error::Error::InvalidKeysFile)?,
+                    ciphertext: stored.ciphertext.clone(),
+                })
+            })
+            .collect::<Result<_, error::Error>>()?;
+
         Ok(Self {
             network,
-            seed_ciphertext: config.mnemonic,
+            seed_ciphertext: config.mnemonic.clone(),
             birthday,
+            sapling_keys,
         })
     }
 }
@@ -177,11 +281,64 @@ struct ConfigEncoding {
     /// Regtest activation heights, present only for `network = "regtest"`.
     #[cfg(feature = "regtest_support")]
     activation_heights: Option<ActivationHeights>,
+    /// The imported Sapling spending keys.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sapling_extsk: Vec<SaplingKeyEncoding>,
+}
+
+impl ConfigEncoding {
+    fn read(path: &Path) -> Result<Self, anyhow::Error> {
+        let mut text = String::new();
+        BufReader::new(File::open(path)?).read_to_string(&mut text)?;
+        Ok(toml::from_str(&text)?)
+    }
+
+    fn to_toml(&self) -> Result<String, anyhow::Error> {
+        toml::to_string(self).map_err(|_| anyhow!("error writing wallet config"))
+    }
+
+    /// Replaces the existing config file at `path`, or the file that it links to, in one step.
+    fn replace(&self, path: &Path) -> Result<(), anyhow::Error> {
+        let path = fs::canonicalize(path)?;
+        let dir = path
+            .parent()
+            .ok_or_else(|| anyhow!("the wallet config has no parent directory"))?;
+        let mut replacement = tempfile::NamedTempFile::new_in(dir)?;
+        replacement.write_all(self.to_toml()?.as_bytes())?;
+        replacement.as_file().sync_all()?;
+        replacement.persist(&path)?;
+        Ok(())
+    }
+}
+
+/// Returns the path of the config file in a wallet directory, or in the default directory.
+fn keys_file_path<P: AsRef<Path>>(wallet_dir: Option<P>) -> PathBuf {
+    wallet_dir
+        .as_ref()
+        .map_or(DEFAULT_WALLET_DIR.as_ref(), |dir| dir.as_ref())
+        .join(KEYS_FILE)
+}
+
+/// An imported Sapling extended spending key, as the config file holds it.
+#[derive(Deserialize, Serialize)]
+struct SaplingKeyEncoding {
+    /// The unified full viewing key whose only item is the Sapling viewing key of the key.
+    ufvk: String,
+    /// The armored age file whose plaintext is the Bech32 encoding of the key.
+    ciphertext: String,
 }
 
 fn encrypt_mnemonic<'a>(
     recipients: impl Iterator<Item = &'a dyn age::Recipient>,
     mnemonic: &Mnemonic,
+) -> Result<String, anyhow::Error> {
+    encrypt_armored(recipients, mnemonic.phrase().as_bytes())
+}
+
+/// Encrypts `plaintext` as an armored age file.
+fn encrypt_armored<'a>(
+    recipients: impl Iterator<Item = &'a dyn age::Recipient>,
+    plaintext: &[u8],
 ) -> Result<String, anyhow::Error> {
     let encryptor = age::Encryptor::with_recipients(recipients)?;
     let mut ciphertext = vec![];
@@ -189,12 +346,13 @@ fn encrypt_mnemonic<'a>(
         &mut ciphertext,
         age::armor::Format::AsciiArmor,
     )?)?;
-    writer.write_all(mnemonic.phrase().as_bytes())?;
+    writer.write_all(plaintext)?;
     writer.finish().and_then(|armor| armor.finish())?;
     Ok(String::from_utf8(ciphertext).expect("armor is valid UTF-8"))
 }
 
-fn decrypt_mnemonic<'a>(
+/// Decrypts an armored age file.
+fn decrypt_armored<'a>(
     identities: impl Iterator<Item = &'a dyn age::Identity>,
     ciphertext: &str,
 ) -> Result<SecretVec<u8>, anyhow::Error> {
@@ -215,7 +373,7 @@ fn decrypt_seed<'a>(
     identities: impl Iterator<Item = &'a dyn age::Identity>,
     ciphertext: &str,
 ) -> Result<SecretVec<u8>, anyhow::Error> {
-    let mnemonic_bytes = decrypt_mnemonic(identities, ciphertext)?;
+    let mnemonic_bytes = decrypt_armored(identities, ciphertext)?;
     let mnemonic = std::str::from_utf8(mnemonic_bytes.expose_secret())?;
 
     let mut seed_bytes = <Mnemonic<English>>::from_phrase(mnemonic)?.to_seed("");
@@ -380,6 +538,169 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod sapling_key_tests {
+    use super::*;
+    use crate::sapling_key::decode_sapling_key;
+    use zcash_protocol::consensus::NetworkType;
+
+    const PHRASE: &str = "wine gesture someone salmon deposit fit depart marble seed chat sick \
+                          wood illegal trim coast scheme sword enter shiver disagree marble \
+                          short blind carry";
+
+    fn key(seed: u8) -> ExtendedSpendingKey {
+        ExtendedSpendingKey::master(&[seed; 32]).unwrap()
+    }
+
+    fn viewing_key(seed: u8) -> DiversifiableFullViewingKey {
+        key(seed).to_diversifiable_full_viewing_key()
+    }
+
+    /// A wallet directory of `network` with the mnemonic [`PHRASE`], and its identity.
+    fn wallet(network: Network) -> (tempfile::TempDir, age::x25519::Identity) {
+        let dir = tempfile::tempdir().unwrap();
+        let id = age::x25519::Identity::generate();
+        WalletConfig::init_with_mnemonic(
+            Some(dir.path()),
+            std::iter::once(&id.to_public() as _),
+            &<Mnemonic<English>>::from_phrase(PHRASE).unwrap(),
+            BlockHeight::from_u32(500_000),
+            network,
+        )
+        .unwrap();
+        (dir, id)
+    }
+
+    fn store(dir: &Path, id: &age::x25519::Identity, seed: u8) {
+        WalletConfig::store_sapling_key(
+            Some(dir),
+            std::iter::once(&id.to_public() as _),
+            &key(seed),
+        )
+        .unwrap();
+    }
+
+    fn decrypt(
+        dir: &Path,
+        id: &age::x25519::Identity,
+        seed: u8,
+    ) -> Result<Option<ExtendedSpendingKey>, anyhow::Error> {
+        WalletConfig::read(Some(dir))
+            .unwrap()
+            .decrypt_sapling_key(std::iter::once(id as _), &viewing_key(seed))
+    }
+
+    #[test]
+    fn a_stored_key_decrypts_to_the_same_key() {
+        let (dir, id) = wallet(Network::Main);
+        store(dir.path(), &id, 1);
+        store(dir.path(), &id, 2);
+        assert_eq!(decrypt(dir.path(), &id, 1).unwrap(), Some(key(1)));
+        assert_eq!(decrypt(dir.path(), &id, 2).unwrap(), Some(key(2)));
+        assert_eq!(decrypt(dir.path(), &id, 3).unwrap(), None);
+        assert_eq!(
+            WalletConfig::read(Some(dir.path()))
+                .unwrap()
+                .sapling_viewing_keys(),
+            vec![viewing_key(1), viewing_key(2)]
+        );
+    }
+
+    #[test]
+    fn storing_a_key_again_replaces_its_entry() {
+        let (dir, id) = wallet(Network::Main);
+        store(dir.path(), &id, 1);
+        let other = age::x25519::Identity::generate();
+        store(dir.path(), &other, 1);
+        assert_eq!(
+            WalletConfig::read(Some(dir.path()))
+                .unwrap()
+                .sapling_viewing_keys(),
+            vec![viewing_key(1)]
+        );
+        assert_eq!(decrypt(dir.path(), &other, 1).unwrap(), Some(key(1)));
+    }
+
+    #[test]
+    fn another_identity_does_not_decrypt_a_key() {
+        let (dir, id) = wallet(Network::Main);
+        store(dir.path(), &id, 1);
+        assert!(decrypt(dir.path(), &age::x25519::Identity::generate(), 1).is_err());
+    }
+
+    #[test]
+    fn an_entry_whose_key_is_not_the_key_of_its_viewing_key_is_refused() {
+        let (dir, id) = wallet(Network::Main);
+        store(dir.path(), &id, 1);
+        store(dir.path(), &id, 2);
+        // Exchange the ciphertexts of the two entries.
+        let path = dir.path().join(KEYS_FILE);
+        let mut file: ConfigEncoding = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let first = file.sapling_extsk[0].ciphertext.clone();
+        file.sapling_extsk[0].ciphertext = file.sapling_extsk[1].ciphertext.clone();
+        file.sapling_extsk[1].ciphertext = first;
+        fs::write(&path, toml::to_string(&file).unwrap()).unwrap();
+        assert!(decrypt(dir.path(), &id, 1).is_err());
+    }
+
+    #[test]
+    fn storing_a_key_keeps_the_rest_of_the_config() {
+        let (dir, id) = wallet(Network::Main);
+        let before = WalletConfig::read(Some(dir.path())).unwrap();
+        store(dir.path(), &id, 1);
+        let after = WalletConfig::read(Some(dir.path())).unwrap();
+        assert_eq!(after.network().name(), "main");
+        assert_eq!(after.birthday(), before.birthday());
+        assert_eq!(after.seed_ciphertext, before.seed_ciphertext);
+    }
+
+    #[cfg(feature = "regtest_support")]
+    #[test]
+    fn storing_a_key_keeps_the_regtest_heights() {
+        let heights: ActivationHeights = toml::from_str(
+            "overwinter = 1\nsapling = 1\nblossom = 1\nheartwood = 1\ncanopy = 1\n\
+             nu5 = 2\nnu6 = \"never\"\n",
+        )
+        .unwrap();
+        let (dir, id) = wallet(Network::Regtest(heights.checked().unwrap()));
+        store(dir.path(), &id, 1);
+        match WalletConfig::read(Some(dir.path())).unwrap().network() {
+            Network::Regtest(kept) => assert_eq!(kept.stated(), heights),
+            other => panic!("expected regtest, got {other:?}"),
+        }
+        assert_eq!(decrypt(dir.path(), &id, 1).unwrap(), Some(key(1)));
+    }
+
+    #[test]
+    fn the_file_holds_the_key_only_as_an_age_file_of_its_bech32_encoding() {
+        let (dir, id) = wallet(Network::Test);
+        store(dir.path(), &id, 1);
+        let text = fs::read_to_string(dir.path().join(KEYS_FILE)).unwrap();
+        assert!(!text.contains("secret-extended-key"), "{text}");
+        let file: ConfigEncoding = toml::from_str(&text).unwrap();
+        let plaintext =
+            decrypt_armored(std::iter::once(&id as _), &file.sapling_extsk[0].ciphertext).unwrap();
+        assert_eq!(
+            decode_sapling_key(std::str::from_utf8(plaintext.expose_secret()).unwrap()),
+            Ok((NetworkType::Test, key(1)))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn storing_a_key_keeps_a_symbolic_link() {
+        let (dir, id) = wallet(Network::Main);
+        let elsewhere = tempfile::tempdir().unwrap();
+        let target = elsewhere.path().join("real-keys.toml");
+        let link = dir.path().join(KEYS_FILE);
+        fs::rename(&link, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        store(dir.path(), &id, 1);
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(decrypt(dir.path(), &id, 1).unwrap(), Some(key(1)));
+    }
+}
+
 /// Seed encryption is the one place where a dependency upgrade can silently
 /// lock users out of an existing wallet, so these tests pin the on-disk
 /// format rather than just exercising the current API against itself.
@@ -432,7 +753,7 @@ jRW+ziYGUZgR+/lTdkPqVkIYF3HD73VeQcAN6Q==
     #[test]
     fn ciphertext_written_by_age_0_11_still_decrypts() {
         let id = identity();
-        let recovered = decrypt_mnemonic(
+        let recovered = decrypt_armored(
             std::iter::once(&id as &dyn age::Identity),
             AGE_0_11_CIPHERTEXT,
         )
@@ -473,7 +794,7 @@ jRW+ziYGUZgR+/lTdkPqVkIYF3HD73VeQcAN6Q==
         )
         .expect("encryption succeeds");
 
-        let recovered = decrypt_mnemonic(std::iter::once(&id as &dyn age::Identity), &ciphertext)
+        let recovered = decrypt_armored(std::iter::once(&id as &dyn age::Identity), &ciphertext)
             .expect("round trip decrypts");
 
         assert_eq!(

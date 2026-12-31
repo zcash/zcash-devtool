@@ -17,6 +17,7 @@ mod data;
 mod error;
 mod helpers;
 mod remote;
+mod sapling_key;
 mod socks;
 mod ui;
 mod wallet_db;
