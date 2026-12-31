@@ -4,19 +4,20 @@ use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use sapling::zip32::ExtendedSpendingKey;
 use secrecy::{ExposeSecret as _, SecretVec};
 use zcash_client_backend::{
-    data_api::{Account, WalletRead, WalletWrite as _},
+    data_api::{Account, AccountBirthday, WalletRead, WalletWrite as _},
     proto::service,
 };
 use zcash_client_sqlite::util::SystemClock;
+use zcash_keys::keys::{DerivationError, UnifiedSpendingKey};
 use zcash_protocol::consensus::BlockHeight;
-use zip32::fingerprint::SeedFingerprint;
+use zip32::{AccountId, fingerprint::SeedFingerprint};
 
 use crate::{
     commands::wallet::{
         bonsai::multisig::recorded_account_count, import_sapling_extsk::create_key_account, init,
     },
     config::WalletConfig,
-    data::{erase_wallet_state, init_dbs},
+    data::{Network, get_db_paths, init_dbs, replace_wallet_state},
     remote::ConnectionArgs,
     wallet_db::open_wallet_db,
 };
@@ -39,7 +40,7 @@ pub(crate) struct Command {
 }
 
 /// A reason why `reset` refuses to erase the wallet state.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub(crate) enum ResetError {
     /// The wallet database holds records of post-quantum threshold wallets.
@@ -52,6 +53,12 @@ pub(crate) enum ResetError {
         "this wallet has no mnemonic and no account of an imported spending key, so a reset cannot restore any account"
     )]
     NoKeys,
+    /// The wallet's seed has no first account.
+    #[error("cannot derive the first account of the wallet's mnemonic: {0:?}")]
+    Derivation(DerivationError),
+    /// The path of the wallet directory is not UTF-8.
+    #[error("the path of the wallet directory is not UTF-8")]
+    WalletPath,
 }
 
 /// The accounts that `reset` restores, with their decrypted keys.
@@ -67,6 +74,7 @@ struct SeedAccount {
     seed: SecretVec<u8>,
     name: String,
     key_source: Option<String>,
+    birthday: BlockHeight,
 }
 
 /// The account of an imported Sapling spending key.
@@ -92,32 +100,34 @@ fn plan_reset<A: Account>(
     identities: &[Box<dyn Identity + Send + Sync>],
     accounts: &[(A, BlockHeight)],
 ) -> anyhow::Result<ResetPlan> {
-    let seed = config.decrypt_seed(identities.iter().map(|i| i.as_ref() as _))?;
-    let seed = seed.map(|seed| {
-        let fingerprint = SeedFingerprint::from_seed(seed.expose_secret());
-        let account = accounts.iter().map(|(account, _)| account).find(|account| {
-            account.source().key_derivation().is_some_and(|derivation| {
-                Some(derivation.seed_fingerprint()) == fingerprint.as_ref()
-            })
-        });
-        SeedAccount {
-            name: account
-                .and_then(|account| account.name())
-                .unwrap_or_default()
-                .to_owned(),
-            key_source: account
-                .and_then(|account| account.source().key_source())
-                .map(String::from),
-            seed,
-        }
-    });
+    let sapling_key = |account: &A| account.ufvk().and_then(|ufvk| ufvk.sapling()).cloned();
+    let birthday = config.birthday();
+    let seed = config
+        .decrypt_seed(identities.iter().map(|i| i.as_ref() as _))?
+        .map(|seed| {
+            let usk = UnifiedSpendingKey::from_seed(
+                &config.network(),
+                seed.expose_secret(),
+                AccountId::ZERO,
+            )
+            .map_err(ResetError::Derivation)?;
+            Ok::<_, ResetError>((seed, usk.to_unified_full_viewing_key().sapling().cloned()))
+        })
+        .transpose()?;
+    // The user can have deleted the seed's first account and imported its Sapling key. The
+    // account of the seed then takes the place of the imported one.
+    let is_seed_key = |account: &A| {
+        seed.as_ref()
+            .and_then(|(_, viewing_key)| viewing_key.as_ref())
+            .is_some_and(|viewing_key| sapling_key(account).as_ref() == Some(viewing_key))
+    };
     let keys = accounts
         .iter()
-        .filter(|(account, _)| account.source().key_derivation().is_none())
+        .filter(|(account, _)| account.source().key_derivation().is_none() && !is_seed_key(account))
         .filter_map(|(account, birthday)| {
-            let viewing_key = account.ufvk()?.sapling()?;
+            let viewing_key = sapling_key(account)?;
             config
-                .decrypt_sapling_key(identities.iter().map(|i| i.as_ref() as _), viewing_key)
+                .decrypt_sapling_key(identities.iter().map(|i| i.as_ref() as _), &viewing_key)
                 .map(|key| {
                     key.map(|key| KeyAccount {
                         key,
@@ -128,6 +138,30 @@ fn plan_reset<A: Account>(
                 .transpose()
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let imported = accounts.iter().find(|(account, _)| is_seed_key(account));
+    let seed = seed.as_ref().map(|(seed, _)| {
+        let fingerprint = SeedFingerprint::from_seed(seed.expose_secret());
+        let account = accounts
+            .iter()
+            .find(|(account, _)| {
+                account.source().key_derivation().is_some_and(|derivation| {
+                    Some(derivation.seed_fingerprint()) == fingerprint.as_ref()
+                })
+            })
+            .or(imported)
+            .map(|(account, _)| account);
+        SeedAccount {
+            name: account
+                .and_then(|account| account.name())
+                .unwrap_or_default()
+                .to_owned(),
+            key_source: account
+                .and_then(|account| account.source().key_source())
+                .map(String::from),
+            birthday: imported.map_or(birthday, |(_, imported)| birthday.min(*imported)),
+            seed: SecretVec::new(seed.expose_secret().clone()),
+        }
+    });
     if seed.is_none() && keys.is_empty() {
         Err(ResetError::NoKeys.into())
     } else {
@@ -184,7 +218,10 @@ impl Command {
             init::Command::get_wallet_birthday(client.clone(), &params, height, Some(chain_tip))
         };
         let seed_account = match plan.seed {
-            Some(account) => Some((account, fetch_birthday(config.birthday()).await?)),
+            Some(account) => {
+                let birthday = account.birthday;
+                Some((account, fetch_birthday(birthday).await?))
+            }
             None => None,
         };
         let mut key_accounts = vec![];
@@ -193,24 +230,51 @@ impl Command {
             key_accounts.push((account, birthday));
         }
 
-        // Erase the wallet state (excluding key material).
-        erase_wallet_state(wallet_dir.as_ref()).await;
-
-        // Re-initialize the wallet state.
-        let mut db_data = init_dbs(params, wallet_dir.as_ref())?;
-        if let Some((account, birthday)) = seed_account {
-            db_data.create_account(
-                &account.name,
-                &account.seed,
-                &birthday,
-                account.key_source.as_deref(),
-            )?;
-        }
-        for (account, birthday) in key_accounts {
-            create_key_account(&mut db_data, &account.name, &account.key, &birthday)?;
-        }
-        Ok(())
+        rebuild_wallet(params, wallet_dir.as_ref(), seed_account, key_accounts)
     }
+}
+
+/// Replaces the state of a wallet with a new wallet database that holds the given accounts.
+///
+/// Preconditions: No connection to the wallet databases is open.
+///
+/// Inputs: `params` is the network of the wallet; `wallet_dir` is the wallet directory, or
+/// `None` for the default directory; `seed` is the account of the wallet's seed, if any, and
+/// `keys` are the accounts of imported keys, each with its birthday.
+///
+/// Outputs: None. If an account cannot be created, an error, and the wallet is unchanged.
+///
+/// Side effects: replaces the wallet database, and erases the downloaded blocks. The wallet
+/// config is unchanged.
+fn rebuild_wallet(
+    params: Network,
+    wallet_dir: Option<&String>,
+    seed: Option<(SeedAccount, AccountBirthday)>,
+    keys: Vec<(KeyAccount, AccountBirthday)>,
+) -> anyhow::Result<()> {
+    // Build the new database beside the old one, on the same file system.
+    let staging = tempfile::Builder::new()
+        .prefix("reset-")
+        .tempdir_in(get_db_paths(wallet_dir).0)?;
+    let staging_path = staging
+        .path()
+        .to_str()
+        .ok_or(ResetError::WalletPath)?
+        .to_owned();
+    let mut db_data = init_dbs(params, Some(&staging_path))?;
+    if let Some((account, birthday)) = seed {
+        db_data.create_account(
+            &account.name,
+            &account.seed,
+            &birthday,
+            account.key_source.as_deref(),
+        )?;
+    }
+    for (account, birthday) in keys {
+        create_key_account(&mut db_data, &account.name, &account.key, &birthday)?;
+    }
+    drop(db_data);
+    Ok(replace_wallet_state(wallet_dir, staging.path())?)
 }
 
 #[cfg(test)]
@@ -220,16 +284,13 @@ mod tests {
     use age::x25519;
     use bip0039::{Count, English, Mnemonic};
     use zcash_client_backend::data_api::{
-        AccountBirthday, AccountPurpose,
+        AccountPurpose,
         chain::ChainState,
         testing::{TestBuilder, TestState},
     };
     use zcash_client_sqlite::testing::db::{TestDb, TestDbFactory};
-    use zcash_keys::keys::UnifiedSpendingKey;
     use zcash_primitives::block::BlockHash;
     use zcash_protocol::local_consensus::LocalNetwork;
-
-    use crate::data::Network;
 
     type WalletAccount = zcash_client_sqlite::wallet::Account;
 
@@ -390,10 +451,10 @@ mod tests {
     fn a_wallet_without_keys_is_refused() {
         let mut w = Wallet::new(None);
         w.add_view_account("view", &key(3), 500_000);
-        assert_eq!(
+        assert!(matches!(
             w.plan().err().unwrap().downcast::<ResetError>().unwrap(),
             ResetError::NoKeys
-        );
+        ));
     }
 
     #[test]
@@ -407,5 +468,98 @@ mod tests {
         let mut with_seed = Wallet::new(Some(&mnemonic));
         with_seed.add_seed_account("main", &seed);
         assert!(with_seed.plan_with(&wrong).is_err());
+    }
+
+    #[test]
+    fn the_imported_key_of_the_seed_account_is_restored_once() {
+        let (mnemonic, seed) = mnemonic();
+        let seed_key =
+            UnifiedSpendingKey::from_seed(&Network::Main, seed.expose_secret(), AccountId::ZERO)
+                .unwrap()
+                .sapling()
+                .unwrap()
+                .clone();
+        let mut w = Wallet::new(Some(&mnemonic));
+        w.add_key_account("main", &seed_key, 500_000);
+        w.add_key_account("paper", &key(1), 700_000);
+        let plan = w.plan().unwrap();
+        let restored = plan.seed.unwrap();
+        assert_eq!(restored.name, "main");
+        // The wallet scans from the earlier of the two birthdays.
+        assert_eq!(restored.birthday, BlockHeight::from_u32(500_000));
+        assert_eq!(described(&plan.keys), [(&key(1), "paper", 700_000)]);
+    }
+
+    /// A wallet directory with one account and one downloaded block.
+    fn wallet_directory() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap().to_owned();
+        let mut db = init_dbs(Network::Main, Some(&path)).unwrap();
+        create_key_account(&mut db, "before", &key(9), &birthday(500_000)).unwrap();
+        std::fs::write(dir.path().join("blocks").join("block"), "block").unwrap();
+        (dir, path)
+    }
+
+    fn key_account(name: &str, seed: u8) -> (KeyAccount, AccountBirthday) {
+        let account = KeyAccount {
+            key: key(seed),
+            name: name.to_owned(),
+            birthday: BlockHeight::from_u32(500_000),
+        };
+        (account, birthday(500_000))
+    }
+
+    fn account_names(path: &String) -> Vec<String> {
+        let db = open_wallet_db(Some(path), Network::Main, SystemClock, UnwrapErr(SysRng)).unwrap();
+        db.get_account_ids()
+            .unwrap()
+            .into_iter()
+            .map(|id| {
+                db.get_account(id)
+                    .unwrap()
+                    .unwrap()
+                    .name()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    fn files(dir: &tempfile::TempDir) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_rebuild_replaces_the_accounts_and_erases_the_blocks() {
+        let (dir, path) = wallet_directory();
+        let accounts = vec![key_account("one", 1), key_account("two", 2)];
+        rebuild_wallet(Network::Main, Some(&path), None, accounts).unwrap();
+        assert_eq!(account_names(&path), ["one", "two"]);
+        assert_eq!(files(&dir), ["blockmeta.sqlite", "blocks", "data.sqlite"]);
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("blocks"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_failed_rebuild_leaves_the_wallet_unchanged() {
+        let (dir, path) = wallet_directory();
+        let database = || std::fs::read(get_db_paths(Some(&path)).1).unwrap();
+        let before = database();
+        // The wallet refuses the second account, because the first one has the same key.
+        let accounts = vec![key_account("one", 1), key_account("two", 1)];
+        assert!(rebuild_wallet(Network::Main, Some(&path), None, accounts).is_err());
+        assert!(database() == before);
+        assert_eq!(account_names(&path), ["before"]);
+        assert_eq!(files(&dir), ["blockmeta.sqlite", "blocks", "data.sqlite"]);
+        assert!(dir.path().join("blocks").join("block").exists());
     }
 }

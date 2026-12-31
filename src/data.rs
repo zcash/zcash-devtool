@@ -5,8 +5,6 @@ use zcash_client_sqlite::util::SystemClock;
 use zcash_client_sqlite::wallet::init::init_wallet_db;
 use zcash_client_sqlite::{FsBlockDb, WalletDb};
 
-use tracing::error;
-
 use zcash_client_sqlite::chain::BlockMeta;
 use zcash_protocol::{
     consensus::{self, BlockHeight, Parameters},
@@ -23,6 +21,7 @@ use crate::error;
 pub(crate) const DEFAULT_WALLET_DIR: &str = "./zec_sqlite_wallet";
 const BLOCKS_FOLDER: &str = "blocks";
 const DATA_DB: &str = "data.sqlite";
+const BLOCK_META_DB: &str = "blockmeta.sqlite";
 const TOR_DIR: &str = "tor";
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -407,22 +406,35 @@ pub(crate) fn get_tor_dir<P: AsRef<Path>>(wallet_dir: Option<P>) -> PathBuf {
         .join(TOR_DIR)
 }
 
-pub(crate) async fn erase_wallet_state<P: AsRef<Path>>(wallet_dir: Option<P>) {
+/// Replaces the wallet database with the one in another directory, and erases the downloaded
+/// blocks.
+///
+/// Preconditions: [`init_dbs`] created the databases in `replacement`. No connection to a
+/// database in either directory is open. Both directories are on one file system.
+///
+/// Inputs: `wallet_dir` is the wallet directory, or `None` for the default directory;
+/// `replacement` is the directory of the new databases.
+///
+/// Outputs: None. An error if a file cannot be moved or erased.
+///
+/// Side effects: moves the databases out of `replacement`. The wallet database is replaced
+/// first, in one step, so `wallet_dir` always holds either the earlier database or the new one.
+pub(crate) fn replace_wallet_state<P: AsRef<Path>>(
+    wallet_dir: Option<P>,
+    replacement: &Path,
+) -> std::io::Result<()> {
     let (fsblockdb_root, db_data) = get_db_paths(wallet_dir);
-    let blocks_meta = fsblockdb_root.join("blockmeta.sqlite");
-    let blocks_folder = fsblockdb_root.join(BLOCKS_FOLDER);
-
-    if let Err(e) = tokio::fs::remove_dir_all(&blocks_folder).await {
-        error!("Failed to remove {:?}: {}", blocks_folder, e);
+    let (_, new_db_data) = get_db_paths(Some(replacement));
+    std::fs::rename(new_db_data, db_data)?;
+    std::fs::rename(
+        replacement.join(BLOCK_META_DB),
+        fsblockdb_root.join(BLOCK_META_DB),
+    )?;
+    let blocks = fsblockdb_root.join(BLOCKS_FOLDER);
+    if blocks.try_exists()? {
+        std::fs::remove_dir_all(&blocks)?;
     }
-
-    if let Err(e) = tokio::fs::remove_file(&blocks_meta).await {
-        error!("Failed to remove {:?}: {}", blocks_meta, e);
-    }
-
-    if let Err(e) = tokio::fs::remove_file(&db_data).await {
-        error!("Failed to remove {:?}: {}", db_data, e);
-    }
+    std::fs::rename(replacement.join(BLOCKS_FOLDER), blocks)
 }
 
 pub(crate) fn init_dbs<P: Parameters + zip315::Parameters + 'static>(
