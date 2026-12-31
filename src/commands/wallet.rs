@@ -56,7 +56,11 @@ pub(crate) enum Command {
     /// Decrypt and display the wallet's mnemonic recovery phrase, if any.
     DisplayMnemonic(display_mnemonic::Command),
 
-    /// Reset an existing light wallet (does not preserve imported UFVKs)
+    /// Reset an existing light wallet
+    ///
+    /// The command restores the first account of the wallet's mnemonic, and every account of an
+    /// imported Sapling spending key. It does not restore imported UFVKs or other accounts of
+    /// the mnemonic.
     Reset(reset::Command),
 
     /// Import a UFVK

@@ -184,7 +184,7 @@ pub(crate) async fn key_birthday(
 /// Inputs: `db` is the wallet database; `params` is its network; `key_network` is the network
 /// that the encoding of `key` names; `key` is the key.
 ///
-/// Outputs: the unified spending key that holds only `key`. The [`ImportError`] that prevents the import, or a wallet error.
+/// Outputs: None. The [`ImportError`] that prevents the import, or a wallet error.
 ///
 /// Side effects: None.
 fn check_importable<P, DbT>(
@@ -193,7 +193,7 @@ fn check_importable<P, DbT>(
     config: &WalletConfig,
     key_network: NetworkType,
     key: &ExtendedSpendingKey,
-) -> anyhow::Result<UnifiedSpendingKey>
+) -> anyhow::Result<()>
 where
     P: consensus::Parameters,
     DbT: WalletRead<AccountId = AccountUuid, Error = SqliteClientError>,
@@ -206,10 +206,8 @@ where
         }
         .into());
     }
-    let usk = UnifiedSpendingKey::from_parts(None, Some(key.clone()), None)
-        .map_err(ImportError::Derivation)?;
-    match db.get_account_for_ufvk(&usk.to_unified_full_viewing_key())? {
-        None => Ok(usk),
+    match db.get_account_for_ufvk(&sapling_usk(key)?.to_unified_full_viewing_key())? {
+        None => Ok(()),
         Some(account) => {
             let id = account.id().expose_uuid();
             let is_stored = config
@@ -256,16 +254,44 @@ where
     DbT: WalletWrite + WalletRead<AccountId = AccountUuid, Error = SqliteClientError>,
 {
     let config = WalletConfig::read(wallet_dir)?;
-    let usk = check_importable(db, params, &config, key_network, key)?;
+    check_importable(db, params, &config, key_network, key)?;
     WalletConfig::store_sapling_key(wallet_dir, recipients, key)?;
+    create_key_account(db, name, key, birthday)
+}
+
+/// Creates the account of a Sapling spending key that the wallet config holds.
+///
+/// Preconditions: The config of the wallet `db` holds `key`.
+///
+/// Inputs: `db` is the wallet database; `name` is the name of the account; `key` is the key;
+/// `birthday` is the birthday of the account.
+///
+/// Outputs: the account. An error if the wallet has an account with the viewing key of `key`,
+/// or another wallet error.
+///
+/// Side effects: creates the account in the wallet database.
+pub(crate) fn create_key_account<DbT>(
+    db: &mut DbT,
+    name: &str,
+    key: &ExtendedSpendingKey,
+    birthday: &AccountBirthday,
+) -> anyhow::Result<AccountUuid>
+where
+    DbT: WalletWrite + WalletRead<AccountId = AccountUuid, Error = SqliteClientError>,
+{
     let account = db.import_account_ufvk(
         name,
-        &usk.to_unified_full_viewing_key(),
+        &sapling_usk(key)?.to_unified_full_viewing_key(),
         birthday,
         AccountPurpose::Spending { derivation: None },
         None,
     )?;
     Ok(account.id())
+}
+
+/// Returns the unified spending key that holds only `key`.
+fn sapling_usk(key: &ExtendedSpendingKey) -> Result<UnifiedSpendingKey, ImportError> {
+    UnifiedSpendingKey::from_parts(None, Some(key.clone()), None).map_err(ImportError::Derivation)
 }
 
 #[cfg(test)]
