@@ -30,10 +30,10 @@ pub(crate) enum SendManualError {
     #[error("input {0} appears more than once in the --input list")]
     DuplicateInput(InputRef),
     #[error(
-        "input {input} belongs to account {account}, which has no full viewing key or is not \
-         derived from a seed"
+        "input {input} belongs to account {account}, for which the wallet holds no spending key \
+         that can spend the input"
     )]
-    AccountWithoutSeed { input: InputRef, account: Uuid },
+    AccountWithoutKey { input: InputRef, account: Uuid },
     #[error("input {input} belongs to account {account}, whose seed is not the wallet's mnemonic")]
     SeedMismatch { input: InputRef, account: Uuid },
     #[error("cannot derive the {pool} key of account {account}")]
@@ -48,10 +48,10 @@ pub(crate) enum SendManualError {
     InvalidSeed,
     #[error(
         "after NU6.3, Orchard change needs a spend signed with the key of change account \
-         {account}, but the account is not derived from a seed; pass --change-pool or \
-         --change-address to pay the change elsewhere"
+         {account}, but the wallet holds no Orchard spending key for that account; pass \
+         --change-pool or --change-address to pay the change elsewhere"
     )]
-    ChangeAccountWithoutSeed { account: Uuid },
+    ChangeAccountWithoutKey { account: Uuid },
     #[error(
         "after NU6.3, Orchard change needs a spend signed with the key of change account \
          {account}, but the account's seed is not the wallet's mnemonic; pass --change-pool or \

@@ -3,7 +3,10 @@
 
 use std::collections::HashMap;
 
-use sapling::prover::mock::{MockOutputProver, MockSpendProver};
+use sapling::{
+    prover::mock::{MockOutputProver, MockSpendProver},
+    zip32::ExtendedSpendingKey,
+};
 use secrecy::ExposeSecret as _;
 use transparent::address::TransparentAddress;
 use zcash_client_backend::{
@@ -46,6 +49,8 @@ use super::{
     resolve::resolve_inputs,
     spelling::{InputPool, InputRef, OutputPool, OutputSpec},
 };
+
+use crate::spend_authority::KeyStore;
 
 type State = TestState<BlockCache, TestDb, LocalNetwork>;
 
@@ -138,7 +143,7 @@ fn outputs_above_the_inputs_are_a_shortfall() {
     let req = request(orchard_inputs(&st), vec![transparent_output(&st, 70_000)]);
     let params = *st.network();
     assert!(matches!(
-        prepare(st.wallet_mut().db_mut(), &params, &req),
+        prepare(st.wallet_mut().db_mut(), &params, &[], &req),
         Err(SendManualError::Shortfall { .. })
     ));
 }
@@ -153,7 +158,7 @@ fn a_repeated_input_is_refused() {
     );
     let params = *st.network();
     assert!(matches!(
-        prepare(st.wallet_mut().db_mut(), &params, &req),
+        prepare(st.wallet_mut().db_mut(), &params, &[], &req),
         Err(SendManualError::DuplicateInput(_))
     ));
 }
@@ -169,7 +174,7 @@ fn an_input_of_an_unknown_transaction_is_refused() {
     let req = request(vec![input], vec![transparent_output(&st, 1_000)]);
     let params = *st.network();
     assert!(matches!(
-        prepare(st.wallet_mut().db_mut(), &params, &req),
+        prepare(st.wallet_mut().db_mut(), &params, &[], &req),
         Err(SendManualError::UnknownInput(_))
     ));
 }
@@ -217,13 +222,13 @@ fn inputs_of_two_accounts_need_a_change_account() {
     let params = *st.network();
     let mut req = request(inputs, vec![transparent_output(&st, 10_000)]);
     assert!(matches!(
-        prepare(st.wallet_mut().db_mut(), &params, &req),
+        prepare(st.wallet_mut().db_mut(), &params, &[], &req),
         Err(SendManualError::AmbiguousChangeAccount)
     ));
 
     req.change_account = Some(second);
     req.change_pool = Some(OutputPool::Orchard);
-    let prepared = prepare(st.wallet_mut().db_mut(), &params, &req).unwrap();
+    let prepared = prepare(st.wallet_mut().db_mut(), &params, &[], &req).unwrap();
     // 2 Orchard spends and 1 change output: 2 actions; 1 P2PKH output: 1 action.
     // 3 actions * 5 000 = 15 000; change 100 000 - 10 000 - 15 000 = 75 000.
     assert_eq!(prepared.settlement.fee, z(15_000));
@@ -244,8 +249,8 @@ fn a_seed_that_is_not_the_wallets_is_refused() {
     let mut st = funded_orchard(60_000);
     let req = request(orchard_inputs(&st), vec![transparent_output(&st, 10_000)]);
     let params = *st.network();
-    let prepared = prepare(st.wallet_mut().db_mut(), &params, &req).unwrap();
-    let other_seed = secrecy::SecretVec::new(vec![42u8; 32]);
+    let prepared = prepare(st.wallet_mut().db_mut(), &params, &[], &req).unwrap();
+    let other_seed = KeyStore::from_parts(Some(secrecy::SecretVec::new(vec![42u8; 32])), vec![]);
     assert!(matches!(
         prepared.sign(
             st.wallet().db(),
@@ -355,15 +360,17 @@ fn internal_orchard_address(st: &State, account: AccountUuid) -> orchard::Addres
         .address_at(0u32, zip32::Scope::Internal)
 }
 
-fn seed(st: &State) -> secrecy::SecretVec<u8> {
-    secrecy::SecretVec::new(st.test_seed().unwrap().expose_secret().clone())
+/// The keys of a wallet with the test seed and the imported Sapling keys `sapling`.
+fn keys(st: &State, sapling: Vec<ExtendedSpendingKey>) -> KeyStore {
+    let seed = secrecy::SecretVec::new(st.test_seed().unwrap().expose_secret().clone());
+    KeyStore::from_parts(Some(seed), sapling)
 }
 
 fn sign(st: &State, prepared: &super::Prepared<LocalNetwork>) -> Transaction {
     prepared
         .sign(
             st.wallet().db(),
-            &seed(st),
+            &keys(st, vec![]),
             &MockSpendProver,
             &MockOutputProver,
         )
@@ -380,7 +387,7 @@ fn orchard_note_with_one_confirmation_pays_and_returns_change() {
     let account = st.test_account().unwrap().id();
     let req = request(orchard_inputs(&st), vec![transparent_output(&st, 10_000)]);
     let params = *st.network();
-    let prepared = prepare(st.wallet_mut().db_mut(), &params, &req).unwrap();
+    let prepared = prepare(st.wallet_mut().db_mut(), &params, &[], &req).unwrap();
     // 1 Orchard spend and 1 change output: 2 actions; 1 P2PKH output: 1 action.
     // 3 actions * 5 000 = 15 000.
     assert_eq!(prepared.settlement.fee, z(15_000));
@@ -419,7 +426,7 @@ fn sapling_notes_of_both_scopes_build_and_sign() {
 
     let req = request(inputs.clone(), vec![transparent_output(&st, 10_000)]);
     let params = *st.network();
-    let prepared = prepare(st.wallet_mut().db_mut(), &params, &req).unwrap();
+    let prepared = prepare(st.wallet_mut().db_mut(), &params, &[], &req).unwrap();
     // 2 Sapling spends and 2 Sapling outputs (change and padding): 2 actions; 1 P2PKH output:
     // 1 action. 3 actions * 5 000 = 15 000; change 100 000 - 10 000 - 15 000 = 75 000.
     assert_eq!(prepared.settlement.fee, z(15_000));
@@ -463,7 +470,7 @@ fn a_legacy_transparent_coin_builds_and_signs() {
     let mut req = request(vec![input.clone()], vec![transparent_output(&st, 10_000)]);
     req.change_pool = Some(OutputPool::Orchard);
     let params = *st.network();
-    let prepared = prepare(st.wallet_mut().db_mut(), &params, &req).unwrap();
+    let prepared = prepare(st.wallet_mut().db_mut(), &params, &[], &req).unwrap();
     // 1 P2PKH input (150 bytes) and 1 P2PKH output: 1 action; 1 Orchard change output: 2
     // actions. 3 actions * 5 000 = 15 000; change 100 000 - 10 000 - 15 000 = 75 000.
     assert_eq!(prepared.settlement.fee, z(15_000));
@@ -495,7 +502,7 @@ fn a_change_address_receives_the_change() {
     let change_address = TransparentAddress::PublicKeyHash([9; 20]);
     req.change_address = Some(Address::Transparent(change_address).encode(st.network()));
     let params = *st.network();
-    let prepared = prepare(st.wallet_mut().db_mut(), &params, &req).unwrap();
+    let prepared = prepare(st.wallet_mut().db_mut(), &params, &[], &req).unwrap();
     // 1 Orchard spend: 2 actions; 2 P2PKH outputs: 2 actions. 4 actions * 5 000 = 20 000;
     // change 60 000 - 10 000 - 20 000 = 30 000.
     assert_eq!(prepared.settlement.fee, z(20_000));
@@ -515,7 +522,7 @@ fn transparent_change_pays_the_internal_default_address() {
     let mut req = request(orchard_inputs(&st), vec![transparent_output(&st, 10_000)]);
     req.change_pool = Some(OutputPool::Transparent);
     let params = *st.network();
-    let prepared = prepare(st.wallet_mut().db_mut(), &params, &req).unwrap();
+    let prepared = prepare(st.wallet_mut().db_mut(), &params, &[], &req).unwrap();
     // 1 Orchard spend: 2 actions; 2 P2PKH outputs: 2 actions. 4 actions * 5 000 = 20 000;
     // change 60 000 - 10 000 - 20 000 = 30 000.
     assert_eq!(prepared.settlement.fee, z(20_000));
@@ -542,7 +549,7 @@ fn an_anchor_below_an_input_is_refused() {
     let mut req = request(orchard_inputs(&st), vec![transparent_output(&st, 10_000)]);
     req.anchor_height = Some(mined - 1);
     let params = *st.network();
-    let e = prepare(st.wallet_mut().db_mut(), &params, &req);
+    let e = prepare(st.wallet_mut().db_mut(), &params, &[], &req);
     assert!(
         matches!(e, Err(SendManualError::AnchorBelowInput { anchor, .. }) if anchor == mined - 1)
     );
@@ -559,7 +566,7 @@ fn the_default_anchor_is_below_the_target_height() {
     let mut req = request(orchard_inputs(&st), vec![transparent_output(&st, 10_000)]);
     req.target_height = Some(mined + 1);
     let params = *st.network();
-    let prepared = prepare(st.wallet_mut().db_mut(), &params, &req).unwrap();
+    let prepared = prepare(st.wallet_mut().db_mut(), &params, &[], &req).unwrap();
     assert_eq!(prepared.shape.anchors.orchard.map(|(h, _)| h), Some(mined));
 }
 
@@ -572,7 +579,7 @@ fn zip317_change_too_small_for_its_own_fee_is_refused() {
     // Without change: 1 Orchard spend (2 actions) and 1 P2PKH output (1): 15 000. With Sapling
     // change: 2 more Sapling outputs (change and padding): 25 000. 20 000 remains.
     assert!(matches!(
-        prepare(st.wallet_mut().db_mut(), &params, &req),
+        prepare(st.wallet_mut().db_mut(), &params, &[], &req),
         Err(SendManualError::ChangeTooSmall {
             remainder: 20_000,
             fee_with_change: 25_000,
@@ -587,7 +594,7 @@ fn zip317_remainder_equal_to_the_fee_without_change_builds_without_change() {
     let mut req = request(orchard_inputs(&st), vec![transparent_output(&st, 10_000)]);
     req.change_pool = Some(OutputPool::Sapling);
     let params = *st.network();
-    let prepared = prepare(st.wallet_mut().db_mut(), &params, &req).unwrap();
+    let prepared = prepare(st.wallet_mut().db_mut(), &params, &[], &req).unwrap();
     // 1 Orchard spend (2 actions) and 1 P2PKH output (1): 15 000, the whole remainder.
     assert_eq!(prepared.settlement.fee, z(15_000));
     assert_eq!(prepared.settlement.change, None);
@@ -604,7 +611,7 @@ fn explicit_zero_fee_builds_and_signs() {
     let mut req = request(orchard_inputs(&st), vec![transparent_output(&st, 10_000)]);
     req.fee = Some(Zatoshis::ZERO);
     let params = *st.network();
-    let prepared = prepare(st.wallet_mut().db_mut(), &params, &req).unwrap();
+    let prepared = prepare(st.wallet_mut().db_mut(), &params, &[], &req).unwrap();
     let tx = sign(&st, &prepared);
     assert_eq!(orchard_value_balance(&tx), 10_000);
     assert_eq!(
@@ -621,7 +628,7 @@ fn dust_change_builds_signs_and_is_reported() {
     let mut req = request(orchard_inputs(&st), vec![transparent_output(&st, 58_000)]);
     req.fee = Some(z(1_000));
     let params = *st.network();
-    let prepared = prepare(st.wallet_mut().db_mut(), &params, &req).unwrap();
+    let prepared = prepare(st.wallet_mut().db_mut(), &params, &[], &req).unwrap();
     assert_eq!(
         prepared.uneconomic_change(),
         Some(super::UneconomicChange {
@@ -664,7 +671,7 @@ fn a_spent_note_of_an_unenhanced_transaction_is_not_spendable() {
     let req = request(vec![input], vec![transparent_output(&st, 1_000)]);
     let params = *st.network();
     assert!(matches!(
-        prepare(st.wallet_mut().db_mut(), &params, &req),
+        prepare(st.wallet_mut().db_mut(), &params, &[], &req),
         Err(SendManualError::InputNotSpendable(_))
     ));
 }
@@ -720,7 +727,7 @@ fn after_nu6_3_orchard_change_pairs_with_a_signed_spend() {
     let account = st.test_account().unwrap().id();
     let req = request(orchard_inputs(&st), vec![transparent_output(&st, 10_000)]);
     let params = *st.network();
-    let prepared = prepare(st.wallet_mut().db_mut(), &params, &req).unwrap();
+    let prepared = prepare(st.wallet_mut().db_mut(), &params, &[], &req).unwrap();
     assert_eq!(prepared.shape.orchard_change_account(), Some(account));
     // The spend pairs with a fabricated output and the change with a fabricated spend: 2
     // actions; 1 P2PKH output: 1 action. 3 actions * 5 000 = 15 000.
@@ -752,7 +759,7 @@ fn after_nu6_3_a_change_account_without_inputs_signs_its_change() {
     let mut req = request(orchard_inputs(&st), vec![transparent_output(&st, 10_000)]);
     req.change_account = Some(second);
     let params = *st.network();
-    let prepared = prepare(st.wallet_mut().db_mut(), &params, &req).unwrap();
+    let prepared = prepare(st.wallet_mut().db_mut(), &params, &[], &req).unwrap();
     let tx = sign(&st, &prepared);
     assert_eq!(orchard_value_balance(&tx), 25_000);
     assert_eq!(
@@ -785,8 +792,8 @@ fn after_nu6_3_a_change_account_without_a_seed_is_refused() {
     let mut req = request(orchard_inputs(&st), vec![transparent_output(&st, 10_000)]);
     req.change_account = Some(imported);
     assert!(matches!(
-        prepare(st.wallet_mut().db_mut(), &params, &req),
-        Err(SendManualError::ChangeAccountWithoutSeed { account }) if account == imported.expose_uuid()
+        prepare(st.wallet_mut().db_mut(), &params, &[], &req),
+        Err(SendManualError::ChangeAccountWithoutKey { account }) if account == imported.expose_uuid()
     ));
 }
 
@@ -817,8 +824,154 @@ fn an_input_of_an_account_without_a_seed_is_refused_before_signing() {
     // `prepare` is the whole of a dry run, which needs no seed.
     let req = request(inputs, vec![transparent_output(&st, 10_000)]);
     assert!(matches!(
-        prepare(st.wallet_mut().db_mut(), &params, &req),
-        Err(SendManualError::AccountWithoutSeed { account, .. }) if account == imported.expose_uuid()
+        prepare(st.wallet_mut().db_mut(), &params, &[], &req),
+        Err(SendManualError::AccountWithoutKey { account, .. }) if account == imported.expose_uuid()
+    ));
+}
+
+/// Imports the viewing key of `usk` as an account named "imported".
+fn import(st: &mut State, usk: &UnifiedSpendingKey) -> AccountUuid {
+    let birthday = st.test_account().unwrap().birthday().clone();
+    st.wallet_mut()
+        .import_account_ufvk(
+            "imported",
+            &usk.to_unified_full_viewing_key(),
+            &birthday,
+            AccountPurpose::Spending { derivation: None },
+            None,
+        )
+        .unwrap()
+        .id()
+}
+
+/// Mines and scans a Sapling note of `value` zatoshis for `key`.
+fn fund_sapling(st: &mut State, key: &ExtendedSpendingKey, value: u64) {
+    let viewing_key = key.to_diversifiable_full_viewing_key();
+    let (h, _, _) = st.generate_next_block(&viewing_key, AddressType::DefaultExternal, z(value));
+    st.scan_cached_blocks(h, 1);
+}
+
+#[test]
+fn a_wallet_without_a_seed_signs_with_an_imported_sapling_key() {
+    let mut st = wallet_on(TestBuilder::<(), ()>::DEFAULT_NETWORK);
+    let params = *st.network();
+    let key = ExtendedSpendingKey::master(&[9; 32]).unwrap();
+    let usk = UnifiedSpendingKey::from_parts(None, Some(key.clone()), None).unwrap();
+    let imported = import(&mut st, &usk);
+    fund_sapling(&mut st, &key, 100_000);
+    let req = request(
+        shielded_inputs(&st, imported, ShieldedPool::Sapling),
+        vec![transparent_output(&st, 10_000)],
+    );
+    let viewing_keys = [key.to_diversifiable_full_viewing_key()];
+    let prepared = prepare(st.wallet_mut().db_mut(), &params, &viewing_keys, &req).unwrap();
+    assert_eq!(prepared.signing_accounts(), [imported]);
+    let tx = prepared
+        .sign(
+            st.wallet().db(),
+            &KeyStore::from_parts(None, vec![key]),
+            &MockSpendProver,
+            &MockOutputProver,
+        )
+        .unwrap();
+    assert_eq!(tx.sapling_bundle().unwrap().shielded_spends().len(), 1);
+    assert!(tx.orchard_bundle().is_none());
+    record_and_check_inputs_spent(&mut st, &req, &tx);
+}
+
+#[test]
+fn one_transaction_spends_with_the_seed_and_with_an_imported_key() {
+    let mut st = wallet_on(TestBuilder::<(), ()>::DEFAULT_NETWORK);
+    let params = *st.network();
+    let derived = st.test_account().unwrap().id();
+    let key = ExtendedSpendingKey::master(&[9; 32]).unwrap();
+    let usk = UnifiedSpendingKey::from_parts(None, Some(key.clone()), None).unwrap();
+    let imported = import(&mut st, &usk);
+    fund_orchard(&mut st, 60_000);
+    fund_sapling(&mut st, &key, 100_000);
+    let inputs = [
+        orchard_inputs(&st),
+        shielded_inputs(&st, imported, ShieldedPool::Sapling),
+    ]
+    .concat();
+    assert_eq!(inputs.len(), 2);
+    let mut req = request(inputs, vec![transparent_output(&st, 10_000)]);
+    req.change_account = Some(derived);
+    req.change_pool = Some(OutputPool::Orchard);
+    let viewing_keys = [key.to_diversifiable_full_viewing_key()];
+    let prepared = prepare(st.wallet_mut().db_mut(), &params, &viewing_keys, &req).unwrap();
+    let mut signers = prepared.signing_accounts();
+    let mut expected = vec![derived, imported];
+    signers.sort_by_key(|account| account.expose_uuid());
+    expected.sort_by_key(|account| account.expose_uuid());
+    assert_eq!(signers, expected);
+    let tx = prepared
+        .sign(
+            st.wallet().db(),
+            &keys(&st, vec![key]),
+            &MockSpendProver,
+            &MockOutputProver,
+        )
+        .unwrap();
+    assert_eq!(tx.sapling_bundle().unwrap().shielded_spends().len(), 1);
+    assert!(orchard_value_balance(&tx) != 0);
+    record_and_check_inputs_spent(&mut st, &req, &tx);
+}
+
+#[test]
+fn an_imported_sapling_key_does_not_spend_an_orchard_note_of_its_account() {
+    let mut st = wallet_on(TestBuilder::<(), ()>::DEFAULT_NETWORK);
+    let params = *st.network();
+    let usk = UnifiedSpendingKey::from_seed(&params, &[0x11; 32], zip32::AccountId::ZERO).unwrap();
+    let imported = import(&mut st, &usk);
+    let ufvk = usk.to_unified_full_viewing_key();
+    let (h, _, _) = st.generate_next_block(
+        ufvk.orchard().unwrap(),
+        AddressType::DefaultExternal,
+        z(60_000),
+    );
+    st.scan_cached_blocks(h, 1);
+    fund_sapling(&mut st, usk.sapling().unwrap(), 60_000);
+    let viewing_keys = [ufvk.sapling().unwrap().clone()];
+    let outputs = vec![transparent_output(&st, 10_000)];
+
+    let orchard = shielded_inputs(&st, imported, ShieldedPool::Orchard);
+    assert!(matches!(
+        prepare(
+            st.wallet_mut().db_mut(),
+            &params,
+            &viewing_keys,
+            &request(orchard, outputs.clone())
+        ),
+        Err(SendManualError::AccountWithoutKey { account, .. }) if account == imported.expose_uuid()
+    ));
+
+    let sapling = shielded_inputs(&st, imported, ShieldedPool::Sapling);
+    assert!(
+        prepare(
+            st.wallet_mut().db_mut(),
+            &params,
+            &viewing_keys,
+            &request(sapling, outputs)
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn a_seed_account_is_refused_when_the_wallet_has_no_seed() {
+    let mut st = funded_orchard(60_000);
+    let req = request(orchard_inputs(&st), vec![transparent_output(&st, 10_000)]);
+    let params = *st.network();
+    let prepared = prepare(st.wallet_mut().db_mut(), &params, &[], &req).unwrap();
+    assert!(matches!(
+        prepared.sign(
+            st.wallet().db(),
+            &KeyStore::from_parts(None, vec![]),
+            &MockSpendProver,
+            &MockOutputProver
+        ),
+        Err(SendManualError::WalletWithoutSeed)
     ));
 }
 
@@ -827,7 +980,7 @@ fn a_transaction_file_is_never_overwritten() {
     let mut st = funded_orchard(60_000);
     let req = request(orchard_inputs(&st), vec![transparent_output(&st, 10_000)]);
     let params = *st.network();
-    let prepared = prepare(st.wallet_mut().db_mut(), &params, &req).unwrap();
+    let prepared = prepare(st.wallet_mut().db_mut(), &params, &[], &req).unwrap();
     let tx = sign(&st, &prepared);
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("tx.bin");
