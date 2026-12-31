@@ -25,7 +25,7 @@ use zcash_client_sqlite::{
 use zcash_primitives::block::BlockHash;
 use zcash_primitives::merkle_tree::HashSer;
 use zcash_protocol::{
-    consensus::{BlockHeight, Parameters},
+    consensus::{BlockHeight, NetworkUpgrade, Parameters},
     zip315,
 };
 
@@ -49,9 +49,6 @@ use {
     zcash_protocol::value::Zatoshis,
     zcash_script::script,
 };
-
-#[cfg(feature = "tui")]
-use zcash_protocol::consensus::NetworkUpgrade;
 
 #[cfg(feature = "tui")]
 use crate::tui::Tui;
@@ -231,9 +228,12 @@ impl Command {
                             return Ok(false);
                         }
 
-                        let chain_state =
-                            download_chain_state(client, scan_range.block_range().start - 1)
-                                .await?;
+                        let chain_state = download_chain_state(
+                            client,
+                            params,
+                            scan_range.block_range().start - 1,
+                        )
+                        .await?;
 
                         // Scan the downloaded blocks and check for scanning errors that
                         // indicate the wallet's chain tip is out of sync with blockchain
@@ -332,7 +332,8 @@ impl Command {
                 }
 
                 let chain_state =
-                    download_chain_state(client, scan_range.block_range().start - 1).await?;
+                    download_chain_state(client, params, scan_range.block_range().start - 1)
+                        .await?;
 
                 // Scan the downloaded blocks.
                 let scan_ranges_updated = scan_blocks(
@@ -661,31 +662,55 @@ async fn download_blocks(
     Ok(block_meta)
 }
 
-/// The block at height 1 names the genesis block with a hash of the wrong length.
+/// The server gave a block whose previous-block hash has the wrong length.
 #[derive(Debug, thiserror::Error)]
-#[error("the server gave a previous-block hash of {0} bytes for the block at height 1")]
-struct GenesisHashLength(usize);
+#[error("the server gave a previous-block hash of {length} bytes for the block at height {height}")]
+struct PrevHashLength {
+    height: BlockHeight,
+    length: usize,
+}
 
-async fn download_chain_state(
+/// Gets the chain state from which to scan the block after `block_height`.
+///
+/// # Preconditions
+/// None.
+///
+/// # Inputs
+/// - `client`: the connection to the server.
+/// - `params`: the network that the server follows.
+/// - `block_height`: the height of the last block before the scan range.
+///
+/// # Outputs
+/// The hash and the note commitment trees of the chain as of the block at `block_height`.
+/// Returns an error if a request to the server fails, or if the response of the server is
+/// malformed.
+///
+/// # Side effects
+/// Sends one request to the server. The request shows `block_height` to the server.
+async fn download_chain_state<P: Parameters>(
     client: &mut CompactTxStreamerClient<Channel>,
+    params: &P,
     block_height: BlockHeight,
 ) -> Result<ChainState, anyhow::Error> {
-    // The server gives no tree state for the genesis block: a block ID with height 0 names
-    // no block, and the node has no note commitment tree there. The trees are empty at
-    // that height, so the wallet builds the chain state itself. A scan starts there on a
-    // chain where Sapling is active from height 1, as on regtest.
-    if block_height == BlockHeight::from_u32(0) {
-        let first = client
+    // The server gives no tree state for a block below Sapling activation, which includes
+    // the genesis block. The note commitment trees are empty there, so the wallet builds
+    // the chain state itself. The next block names the hash of the block at `block_height`.
+    if !params.is_nu_active(NetworkUpgrade::Sapling, block_height) {
+        let next_height = block_height + 1;
+        let next = client
             .get_block(BlockId {
-                height: 1,
+                height: next_height.into(),
                 hash: vec![],
             })
             .await?
             .into_inner();
-        let genesis = BlockHash::try_from_slice(&first.prev_hash)
-            .ok_or(GenesisHashLength(first.prev_hash.len()))?;
-        return Ok(ChainState::empty(block_height, genesis));
+        let block_hash = BlockHash::try_from_slice(&next.prev_hash).ok_or(PrevHashLength {
+            height: next_height,
+            length: next.prev_hash.len(),
+        })?;
+        return Ok(ChainState::empty(block_height, block_hash));
     }
+
     let tree_state = client
         .get_tree_state(BlockId {
             height: block_height.into(),
