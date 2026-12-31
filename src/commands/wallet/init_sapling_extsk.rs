@@ -7,7 +7,8 @@ use super::{
     init_fvk::network_of_key,
 };
 use crate::{
-    config::WalletConfig, data::init_dbs, remote::ConnectionArgs, sapling_key::decode_sapling_key,
+    config::WalletConfig, data::init_dbs, helpers::identity::recipients_for_identity_file,
+    remote::ConnectionArgs, sapling_key::decode_sapling_key,
 };
 
 // Options accepted for the `init-sapling-extsk` command
@@ -51,7 +52,7 @@ impl Command {
 
         let mut client = self.connection.connect(params, wallet_dir.as_ref()).await?;
         let birthday = key_birthday(&mut client, &params, self.birthday).await?;
-        let recipients = init::recipients_or_generate(&self.identity).await?;
+        let recipients = recipients_for_identity_file(self.identity, "the spending key")?;
 
         WalletConfig::init_without_mnemonic(wallet_dir.as_ref(), birthday.height(), params)?;
         let mut db_data = init_dbs(params, wallet_dir.as_ref())?;

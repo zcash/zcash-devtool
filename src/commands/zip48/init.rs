@@ -1,5 +1,4 @@
-use std::fs;
-use std::io::{self, Write};
+use std::io;
 
 use age::secrecy::{ExposeSecret, SecretString};
 use bip0039::{Count, English, Mnemonic};
@@ -10,6 +9,7 @@ use zcash_protocol::consensus::{self, Parameters};
 use crate::{
     config::WalletConfig,
     data::{Network, init_dbs},
+    helpers::identity::recipients_for_identity_file,
 };
 
 // Options accepted for the `zip48 init` command
@@ -34,28 +34,7 @@ impl Command {
     pub(crate) fn run(self, wallet_dir: Option<String>) -> Result<(), anyhow::Error> {
         let params = self.network;
 
-        let recipients = if fs::exists(&self.identity)? {
-            age::IdentityFile::from_file(self.identity)?.to_recipients()?
-        } else {
-            eprintln!("Generating a new age identity to encrypt the mnemonic phrase");
-            let identity = age::x25519::Identity::generate();
-            let recipient = identity.to_public();
-
-            // Write it to the provided path so we have it for next time.
-            let mut f = fs::File::create_new(self.identity)?;
-            f.write_all(
-                format!(
-                    "# created: {}\n",
-                    chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-                )
-                .as_bytes(),
-            )?;
-            f.write_all(format!("# public key: {recipient}\n").as_bytes())?;
-            f.write_all(format!("{}\n", identity.to_string().expose_secret()).as_bytes())?;
-            f.flush()?;
-
-            vec![Box::new(recipient) as _]
-        };
+        let recipients = recipients_for_identity_file(self.identity, "the mnemonic phrase")?;
 
         // Parse or create the wallet's mnemonic phrase.
         let mnemonic = if self.new {

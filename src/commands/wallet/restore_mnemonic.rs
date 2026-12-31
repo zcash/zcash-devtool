@@ -1,13 +1,14 @@
-use age::secrecy::ExposeSecret;
 use bip0039::{English, Mnemonic};
 use clap::Args;
-use secrecy::{ExposeSecret as _, SecretString, SecretVec, Zeroize};
-use tokio::io::AsyncWriteExt;
+use secrecy::{ExposeSecret, SecretString, SecretVec, Zeroize};
 
 use zcash_client_backend::proto::service;
 use zcash_protocol::consensus::{NetworkUpgrade, Parameters};
 
-use crate::{config::WalletConfig, data::Network, remote::ConnectionArgs};
+use crate::{
+    config::WalletConfig, data::Network, helpers::identity::recipients_for_identity_file,
+    remote::ConnectionArgs,
+};
 
 // Options accepted for the `restore-mnemonic` command
 #[derive(Debug, Args)]
@@ -82,31 +83,7 @@ impl Command {
             .try_into()
             .expect("block heights must fit into u32");
 
-        let recipients = if tokio::fs::try_exists(&opts.identity).await? {
-            age::IdentityFile::from_file(opts.identity)?.to_recipients()?
-        } else {
-            eprintln!("Generating a new age identity to encrypt the mnemonic phrase");
-            let identity = age::x25519::Identity::generate();
-            let recipient = identity.to_public();
-
-            // Write it to the provided path so we have it for next time.
-            let mut f = tokio::fs::File::create_new(opts.identity).await?;
-            f.write_all(
-                format!(
-                    "# created: {}\n",
-                    chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-                )
-                .as_bytes(),
-            )
-            .await?;
-            f.write_all(format!("# public key: {recipient}\n").as_bytes())
-                .await?;
-            f.write_all(format!("{}\n", identity.to_string().expose_secret()).as_bytes())
-                .await?;
-            f.flush().await?;
-
-            vec![Box::new(recipient) as _]
-        };
+        let recipients = recipients_for_identity_file(opts.identity, "the mnemonic phrase")?;
 
         // Read the mnemonic phrase to restore from. `rpassword` requires a
         // controlling terminal (it prompts and reads via /dev/tty, failing
