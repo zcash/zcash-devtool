@@ -631,6 +631,8 @@ async fn download_blocks(
             let encoded = block.encode_to_vec();
             let mut block_file = File::create(get_block_path(fsblockdb_root, &meta)).await?;
             block_file.write_all(&encoded).await?;
+            // Without a flush, the write can still be pending when the scanner reads the file.
+            block_file.flush().await?;
 
             #[cfg(feature = "tui")]
             if let Some(handle) = tui_handle {
