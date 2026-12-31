@@ -85,6 +85,34 @@ If you want to run with debug or trace logging:
 ```
 RUST_LOG=debug cargo run --release -- wallet -w <wallet_dir> <command>
 ```
+### Spend from a Sapling spending key without a seed
+
+Some zcashd wallets exported their Sapling keys with `z_exportkey`, and some paper wallets print
+such a key. The key starts with `secret-extended-key-main1`. To make a wallet from the key alone:
+
+```
+zcash-devtool wallet -w <wallet_dir> init-sapling-extsk --name <name> -i <identity_file> -s zecrocks
+zcash-devtool wallet -w <wallet_dir> sync -s zecrocks
+```
+
+The command prompts for the key, encrypts it to the age identity and stores it in the wallet
+config. It creates the identity file if the file does not exist. Keep the identity file: without
+it, the wallet cannot spend. The wallet has no mnemonic, so also keep your copy of the key.
+
+If you know that the key received no funds before some height, give that height with
+`--birthday`. Without this option, the first sync scans every block since Sapling activation,
+which takes a long time on Mainnet.
+
+Each key is one account. If you hold several keys, import the others into the same wallet before
+you sync. `import-sapling-extsk` also adds a key to a wallet that has a mnemonic:
+
+```
+zcash-devtool wallet -w <wallet_dir> import-sapling-extsk --name <name> -i <identity_file> -s zecrocks
+```
+
+`wallet send`, `wallet pay` and `wallet send-manual` then spend from the account. The `pczt`
+commands cannot sign with an imported key.
+
 ### Bonsai on NU8 Testnet and regtest
 
 Use `wallet bonsai` with a seed-derived wallet and the age identity used when creating or restoring it. NU8 activates at block 4,726,000 on public Testnet. For a new regtest wallet, set `nu8` in the file passed to `wallet init --activation-heights`. For an existing wallet, update `nu8` in the `[activation_heights]` table of its `keys.toml`. The node and wallet must use the same activation height. Network upgrades activate in order, so every upgrade before `nu8` also needs a height, and that height is no greater than the height of `nu8`. The wallet refuses a file or a table that gives an upgrade a height while an earlier upgrade is absent or is `"never"`.

@@ -53,12 +53,12 @@ pub(crate) struct Command {
     connection: ConnectionArgs,
 }
 
-/// A wrong option of `init-fvk`.
+/// A wrong option of a command that creates a wallet from a key.
 #[cfg(feature = "regtest_support")]
 #[derive(Debug, thiserror::Error)]
 enum InitFvkError {
-    /// `--activation-heights` was given with a viewing key of Mainnet or Testnet.
-    #[error("--activation-heights is only valid with a regtest viewing key")]
+    /// `--activation-heights` was given with a key of Mainnet or Testnet.
+    #[error("--activation-heights is only valid with a regtest key")]
     ActivationHeightsNotRegtest,
 }
 
@@ -82,25 +82,11 @@ impl Command {
                 },
             )?;
 
-        #[cfg(feature = "regtest_support")]
-        if network_type != NetworkType::Regtest && opts.activation_heights.is_some() {
-            return Err(InitFvkError::ActivationHeightsNotRegtest.into());
-        }
-        let network = match network_type {
-            NetworkType::Main => Network::Main,
-            NetworkType::Test => Network::Test,
+        let network = network_of_key(
+            network_type,
             #[cfg(feature = "regtest_support")]
-            NetworkType::Regtest => match &opts.activation_heights {
-                Some(path) => Network::Regtest(crate::data::load_activation_heights(path)?),
-                None => Network::default_regtest(),
-            },
-            #[cfg(not(feature = "regtest_support"))]
-            NetworkType::Regtest => {
-                return Err(anyhow!(
-                    "the regtest network requires the `regtest_support` feature"
-                ));
-            }
-        };
+            opts.activation_heights.as_deref(),
+        )?;
 
         let mut client = opts
             .connection
@@ -151,5 +137,42 @@ impl Command {
         wallet_db.import_account_ufvk(&opts.name, &ufvk, &birthday, purpose, None)?;
 
         Ok(())
+    }
+}
+
+/// Returns the network of a wallet that a command creates from a key.
+///
+/// Preconditions: None.
+///
+/// Inputs: `network_type` is the network that the encoding of the key names;
+/// `activation_heights` is the path of a regtest activation heights file, if any.
+///
+/// Outputs: the network. For a regtest key without `activation_heights`, the network has the
+/// built-in default heights. An error if `activation_heights` is given for a key of another
+/// network, if the file is not valid, or if the tool is built without regtest support.
+///
+/// Side effects: None.
+pub(crate) fn network_of_key(
+    network_type: NetworkType,
+    #[cfg(feature = "regtest_support")] activation_heights: Option<&std::path::Path>,
+) -> anyhow::Result<Network> {
+    #[cfg(feature = "regtest_support")]
+    if network_type != NetworkType::Regtest && activation_heights.is_some() {
+        return Err(InitFvkError::ActivationHeightsNotRegtest.into());
+    }
+    match network_type {
+        NetworkType::Main => Ok(Network::Main),
+        NetworkType::Test => Ok(Network::Test),
+        #[cfg(feature = "regtest_support")]
+        NetworkType::Regtest => match activation_heights {
+            Some(path) => Ok(Network::Regtest(crate::data::load_activation_heights(
+                path,
+            )?)),
+            None => Ok(Network::default_regtest()),
+        },
+        #[cfg(not(feature = "regtest_support"))]
+        NetworkType::Regtest => Err(anyhow!(
+            "the regtest network requires the `regtest_support` feature"
+        )),
     }
 }
