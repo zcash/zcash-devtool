@@ -31,7 +31,9 @@ impl Command {
         if holds_key {
             println!(
                 "The wallet config keeps the encrypted Sapling spending key of the account. To \
-                 restore the account, import the key again with `wallet import-sapling-extsk`."
+                 restore the account, import the key again with `wallet import-sapling-extsk`. If \
+                 you have no other copy of the key, save the `ciphertext` of its `[[sapling_extsk]]` \
+                 entry in `keys.toml` to a file, and decrypt it with `age -d -i <identity_file>`."
             );
         }
 

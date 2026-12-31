@@ -57,7 +57,11 @@ pub(crate) enum ImportError {
     #[error("the wallet already holds this key, as account {0}")]
     AlreadyImported(Uuid),
     /// The account of the key is derived from a seed.
-    #[error("this is the Sapling key of account {0}, which is derived from a seed")]
+    #[error(
+        "this is the Sapling key of account {0}, which is derived from a seed; if the seed is \
+         the wallet's mnemonic, the wallet can already spend from the account; if not, delete \
+         the account with `wallet delete-account {0}`, then import the key again"
+    )]
     DerivedAccount(Uuid),
     /// The wallet views the funds of the key, and cannot make its account a spending account.
     #[error(
@@ -294,7 +298,8 @@ fn sapling_usk(key: &ExtendedSpendingKey) -> Result<UnifiedSpendingKey, ImportEr
     UnifiedSpendingKey::from_parts(None, Some(key.clone()), None).map_err(ImportError::Derivation)
 }
 
-#[cfg(test)]
+// `LocalNetwork`, the network of the test wallet, is a regtest network.
+#[cfg(all(test, feature = "regtest_support"))]
 mod tests {
     use super::*;
 
@@ -324,22 +329,10 @@ mod tests {
                 .with_account_from_sapling_activation(BlockHash([0; 32]))
                 .build();
             let dir = tempfile::tempdir().unwrap();
-            let network = match st.network().network_type() {
-                NetworkType::Regtest => {
-                    #[cfg(feature = "regtest_support")]
-                    {
-                        Network::default_regtest()
-                    }
-                    #[cfg(not(feature = "regtest_support"))]
-                    unimplemented!()
-                }
-                NetworkType::Test => Network::Test,
-                NetworkType::Main => Network::Main,
-            };
             WalletConfig::init_without_mnemonic(
                 Some(dir.path()),
                 BlockHeight::from_u32(1),
-                network,
+                Network::default_regtest(),
             )
             .unwrap();
             Self {
@@ -479,6 +472,9 @@ mod tests {
             w.refusal(w.network_type(), &derived),
             ImportError::DerivedAccount(account) if account == id.expose_uuid()
         ));
+        let message = ImportError::DerivedAccount(id.expose_uuid()).to_string();
+        assert!(message.contains("can already spend"), "{message}");
+        assert!(message.contains("wallet delete-account"), "{message}");
     }
 
     #[test]

@@ -85,6 +85,7 @@ If you want to run with debug or trace logging:
 ```
 RUST_LOG=debug cargo run --release -- wallet -w <wallet_dir> <command>
 ```
+
 ### Spend from a Sapling spending key without a seed
 
 Some zcashd wallets exported their Sapling keys with `z_exportkey`, and some paper wallets print
@@ -110,8 +111,8 @@ you sync. `import-sapling-extsk` also adds a key to a wallet that has a mnemonic
 zcash-devtool wallet -w <wallet_dir> import-sapling-extsk --name <name> -i <identity_file> -s zecrocks
 ```
 
-`wallet send`, `wallet pay` and `wallet send-manual` then spend from the account. The `pczt`
-commands cannot sign with an imported key.
+`wallet send`, `wallet pay`, `wallet fan-out` and `wallet send-manual` then spend from the
+account. The `pczt` commands cannot sign with an imported key.
 
 `wallet reset` restores the account of every imported key, with its name and birthday.
 
