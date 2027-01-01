@@ -15,7 +15,7 @@ use tonic::transport::Channel;
 
 use transparent::address::TransparentAddress;
 use zcash_client_backend::{
-    data_api::{WalletRead as _, WalletWrite as _, chain::ChainState},
+    data_api::{WalletRead, WalletWrite, chain::ChainState},
     proto::service::{self, compact_tx_streamer_client::CompactTxStreamerClient},
 };
 use zcash_client_sqlite::{
@@ -51,8 +51,9 @@ pub(crate) enum ZewifCommandError {
     InvalidTreeState(std::io::Error),
     /// The importer rejected the document.
     Import(ZewifImportError<std::convert::Infallible>),
-    /// A wallet-database operation after the import failed.
-    Database(SqliteClientError),
+    /// The accounts were imported, but the wallet database did not accept their standalone
+    /// transparent keys.
+    RegisterKeys(SqliteClientError),
     /// The accounts in the report of the importer are not the accounts that it can import
     /// from the document.
     UnexpectedReport,
@@ -79,9 +80,11 @@ impl fmt::Display for ZewifCommandError {
                 write!(f, "Invalid tree state received from server: {e}")
             }
             ZewifCommandError::Import(e) => write!(f, "ZeWIF import failed: {e}"),
-            ZewifCommandError::Database(e) => {
-                write!(f, "Wallet database operation failed after import: {e}")
-            }
+            ZewifCommandError::RegisterKeys(e) => write!(
+                f,
+                "The accounts were imported, but their standalone transparent keys were not \
+                 registered: {e}"
+            ),
             ZewifCommandError::UnexpectedReport => write!(
                 f,
                 "The accounts were imported, but their standalone transparent keys were not \
@@ -106,7 +109,7 @@ impl std::error::Error for ZewifCommandError {
             ZewifCommandError::Rpc(e) => Some(e),
             ZewifCommandError::InvalidTreeState(e) => Some(e),
             ZewifCommandError::Import(e) => Some(e),
-            ZewifCommandError::Database(e) => Some(e),
+            ZewifCommandError::RegisterKeys(e) => Some(e),
             ZewifCommandError::NoWallets
             | ZewifCommandError::NoAccounts
             | ZewifCommandError::SaplingActivationUnknown
@@ -533,34 +536,58 @@ fn imported_accounts<'a>(
         .collect()
 }
 
-/// Registers, for watching, the transparent public keys recorded on imported
-/// accounts' addresses, marking their addresses as exposed as of
-/// `exposure_height`. Returns the number of addresses registered.
+/// What [`register_watch_pubkeys`] did with the standalone transparent keys of a document.
+#[derive(Debug, Default)]
+struct WatchRegistration {
+    /// The number of addresses that the wallet now watches.
+    registered: usize,
+    /// The number of addresses that another account of the wallet already had. They stay with
+    /// that account.
+    of_other_accounts: usize,
+    /// The number of public keys that are not in compressed form. The wallet derives addresses
+    /// only from compressed keys, so to register such a key would watch an address that zcashd
+    /// never used.
+    uncompressed: usize,
+}
+
+/// Registers the standalone transparent public keys of imported accounts, so that the wallet
+/// watches their addresses.
 ///
-/// Chain queries are made by address, but an address only enters the query
-/// set through a wallet address row, and rows for addresses outside an
-/// account's own derivation are created by public key; the document records
-/// each such address's public key for this purpose. Addresses the document
-/// records as HD-derived — and any address the account's viewing keys
-/// already derive — are skipped: the gap-limit machinery watches those, and
-/// force-exposing one beyond the gap could hide funded addresses from seed
-/// recovery. Uncompressed public keys are skipped with a warning: the wallet
-/// derives addresses only from the compressed form, so registering one would
-/// watch an address zcashd never used.
-fn register_watch_pubkeys<P: Parameters + zip315::Parameters>(
-    db_data: &mut WalletDb<rusqlite::Connection, P, SystemClock, UnwrapErr<SysRng>>,
-    document: &::zewif::Zewif,
-    report: &ZewifImportReport,
+/// The wallet looks for the outputs of an address only if the address has a row in the wallet
+/// database. Such a row exists for each address that the wallet derives from the viewing keys
+/// of an account. For any other address, the wallet creates the row from the public key.
+///
+/// The function does not register an address that the document marks as derived, or that the
+/// viewing keys of the account derive. To mark such an address as exposed could hide funded
+/// addresses from a recovery from the seed, if the address is beyond the gap limit.
+///
+/// - Preconditions: `wdb` is the handle of an open transaction, so that the caller can discard
+///   the changes after an error.
+/// - Inputs: `accounts` are the accounts of the document with their identifiers in the wallet.
+///   `exposure_height` is the height from which the registered addresses count as exposed.
+/// - Outputs: the numbers of registered and of omitted addresses, or the error of the wallet
+///   database.
+/// - Side effects: creates the address rows, and marks the addresses as exposed.
+fn register_watch_pubkeys<DbT>(
+    wdb: &mut DbT,
+    accounts: &[(&::zewif::Account, AccountUuid)],
     exposure_height: BlockHeight,
-) -> Result<usize, ZewifCommandError> {
-    let mut registered = 0usize;
-    let mut skipped_uncompressed = 0usize;
-    for (account, account_uuid) in imported_accounts(document, report)? {
-        let derived: std::collections::HashSet<TransparentReceiver> = db_data
-            .get_transparent_receivers(account_uuid, true, false)
-            .map_err(ZewifCommandError::Database)?
-            .into_keys()
-            .collect();
+) -> Result<WatchRegistration, SqliteClientError>
+where
+    DbT: WalletRead<AccountId = AccountUuid, Error = SqliteClientError> + WalletWrite,
+{
+    let mut owners = HashMap::<TransparentReceiver, AccountUuid>::new();
+    for account_uuid in wdb.get_account_ids()? {
+        owners.extend(
+            wdb.get_transparent_receivers(account_uuid, true, true)?
+                .into_keys()
+                .map(|address| (address, account_uuid)),
+        );
+    }
+
+    let mut result = WatchRegistration::default();
+    for (account, account_uuid) in accounts {
+        let derived = wdb.get_transparent_receivers(*account_uuid, true, false)?;
 
         let mut pubkeys = Vec::new();
         let mut to_expose = Vec::new();
@@ -580,32 +607,56 @@ fn register_watch_pubkeys<P: Parameters + zip315::Parameters>(
             match secp256k1::PublicKey::from_slice(pubkey.as_slice()) {
                 Ok(pk) if pubkey.as_slice().len() == 33 => {
                     let address = TransparentReceiver::from(TransparentAddress::from_pubkey(&pk));
-                    if derived.contains(&address) {
+                    if derived.contains_key(&address) {
+                        continue;
+                    }
+                    if *owners.entry(address).or_insert(*account_uuid) != *account_uuid {
+                        result.of_other_accounts += 1;
                         continue;
                     }
                     pubkeys.push(pk);
                     to_expose.push((address, exposure_height));
                 }
-                _ => skipped_uncompressed += 1,
+                _ => result.uncompressed += 1,
             }
         }
         if !pubkeys.is_empty() {
-            db_data
-                .import_standalone_transparent_pubkeys(account_uuid, &pubkeys)
-                .map_err(ZewifCommandError::Database)?;
-            db_data
-                .mark_transparent_addresses_exposed(&to_expose)
-                .map_err(ZewifCommandError::Database)?;
-            registered += pubkeys.len();
+            wdb.import_standalone_transparent_pubkeys(*account_uuid, &pubkeys)?;
+            wdb.mark_transparent_addresses_exposed(&to_expose)?;
+            result.registered += pubkeys.len();
         }
     }
-    if skipped_uncompressed > 0 {
+    Ok(result)
+}
+
+/// Prints what [`register_watch_pubkeys`] did, with a `WARNING:` line for each kind of omitted
+/// address.
+///
+/// - Preconditions: none.
+/// - Inputs: the numbers to print.
+/// - Outputs: none.
+/// - Side effects: prints to standard output.
+fn print_watch_registration(registration: &WatchRegistration) {
+    let WatchRegistration {
+        registered,
+        of_other_accounts,
+        uncompressed,
+    } = registration;
+    if *registered > 0 {
+        println!("Registered {registered} transparent address(es) for watching");
+    }
+    if *of_other_accounts > 0 {
         println!(
-            "WARNING: skipped {skipped_uncompressed} transparent public key(s) not in \
-             compressed form; the wallet derives addresses only from compressed keys",
+            "WARNING: {of_other_accounts} transparent address(es) already belong to another \
+             account of this wallet, and stay with that account",
         );
     }
-    Ok(registered)
+    if *uncompressed > 0 {
+        println!(
+            "WARNING: skipped {uncompressed} transparent public key(s) not in compressed form; \
+             the wallet derives addresses only from compressed keys",
+        );
+    }
 }
 
 /// Imports a prepared (view-only) ZeWIF document into the wallet database,
@@ -631,11 +682,14 @@ pub(crate) fn import_prepared<P: Parameters + zip315::Parameters>(
     let exposure_height = min_birthday_height(db_data.params(), document);
     let report = zcash_client_sqlite::zewif::import_wallet(db_data, document, &mut DiscardSecrets)
         .map_err(ZewifCommandError::Import)?;
-    let watch_registered = register_watch_pubkeys(db_data, document, &report, exposure_height)?;
     print_report(&report);
-    if watch_registered > 0 {
-        println!("Registered {watch_registered} transparent address(es) for watching");
-    }
+
+    // `import_wallet` commits a transaction of its own, so the registration needs a second one.
+    let accounts = imported_accounts(document, &report)?;
+    let registration = db_data
+        .transactionally(|wdb| register_watch_pubkeys(wdb, &accounts, exposure_height))
+        .map_err(ZewifCommandError::RegisterKeys)?;
+    print_watch_registration(&registration);
 
     if report.imported_accounts.is_empty() {
         return Err(ZewifCommandError::NothingImported {
@@ -1118,6 +1172,37 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(watched, [[false, true, false], [false, false, true]]);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_key_that_another_account_watches_does_not_interrupt_the_import() {
+        let (dir, mut db) = test_wallet_db("watch-conflict");
+        let mut import = |account| {
+            let doc = document(vec![account]);
+            let prepared = prepare_document(&doc, &DocumentEnrichments::default());
+            import_prepared(&mut db, &prepared)
+                .map(|report| report.imported_accounts[0].account_uuid)
+        };
+
+        let mut existing = ufvk_account_at("existing", 0);
+        let shared = add_standalone_taddr(&mut existing, 0x11);
+        let existing = import(existing).unwrap();
+
+        let mut new = ufvk_account_at("new", 1);
+        add_standalone_taddr(&mut new, 0x11);
+        let own = add_standalone_taddr(&mut new, 0x22);
+        let new = import(new).unwrap();
+
+        let watches = |account, address| {
+            db.get_transparent_receivers(account, true, true)
+                .unwrap()
+                .contains_key(address)
+        };
+        assert!(watches(existing, &shared));
+        assert!(!watches(new, &shared));
+        assert!(watches(new, &own));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
