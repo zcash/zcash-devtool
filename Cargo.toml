@@ -61,7 +61,12 @@ zip321 = "=0.12.0-pre.0"
 # `wallet init-zewif` / `wallet import-zewif` commands. The `zewif` feature of
 # `zcash_client_sqlite` must accept the same version, so that the types of the
 # two crates agree.
-zewif = "1.0.0-rc.4"
+zewif = { version = "1.0.0-rc.4", features = ["encryption"] }
+
+# Reads zcashd `wallet.dat` files, for the `zcashd-to-zewif` command. On Unix
+# platforms its build script compiles a vendored Berkeley DB `db_dump`; elsewhere
+# the command requires a `db_dump` executable on the `PATH`.
+zewif-zcashd = "0.1.0-rc.10"
 
 # CLI
 clap = { version = "4.5", features = ["derive", "string", "unstable-styles"] }

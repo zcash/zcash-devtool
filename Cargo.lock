@@ -888,6 +888,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "block-padding"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "710f1dd022ef4e93f8a438b4ba958de7f64308434fa6a87104481645cc30068b"
+dependencies = [
+ "hybrid-array",
+]
+
+[[package]]
 name = "bls12_381"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -932,6 +941,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09dc0086e469182132244e9b8d313a0742e1132da43a08c24b9dd3c18e0faf3a"
 dependencies = [
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "bridgetree"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1080abb1c19c25ea06e2bfa0f1c85393dcf5f01a14fc9736d4150f2b1ce3c06"
+dependencies = [
+ "incrementalmerkletree",
 ]
 
 [[package]]
@@ -3678,6 +3696,7 @@ version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8c0d789294fb457b791f7797a04478704788f30b407e5d0b01deaa846572d9f"
 dependencies = [
+ "block-padding",
  "hybrid-array",
 ]
 
@@ -10032,6 +10051,7 @@ dependencies = [
  "zcash_script",
  "zcash_transparent",
  "zewif",
+ "zewif-zcashd",
  "zip32",
  "zip321",
 ]
@@ -10482,9 +10502,46 @@ version = "1.0.0-rc.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7931dcdabce9a6b23d0ee5af0f01ef13e155296bb83191a4c12054df2b925e88"
 dependencies = [
+ "age",
  "hex",
  "minicbor",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "zewif-zcashd"
+version = "0.1.0-rc.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cbc3fc027576db928c4de18d3600c6706c9cf2d7b6d1130c27afb7241802c727"
+dependencies = [
+ "aes",
+ "bech32 0.12.0",
+ "bip0039",
+ "bitflags 2.13.2",
+ "blake2b_simd",
+ "bridgetree",
+ "bs58",
+ "byteorder",
+ "cbc",
+ "chrono",
+ "hex",
+ "incrementalmerkletree",
+ "orchard",
+ "ripemd 0.2.0",
+ "sapling-crypto",
+ "secp256k1",
+ "secrecy 0.8.0",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+ "zcash_address",
+ "zcash_encoding",
+ "zcash_keys",
+ "zcash_primitives",
+ "zcash_protocol",
+ "zcash_transparent",
+ "zeroize",
+ "zewif",
+ "zip32",
 ]
 
 [[package]]

@@ -63,6 +63,9 @@ pub(crate) enum Command {
     Keystone(commands::Keystone),
 
     CreateMultisigAddress(commands::create_multisig_address::Command),
+
+    /// Export the contents of a zcashd `wallet.dat` file as a ZeWIF interchange file
+    ZcashdToZewif(commands::zcashd_to_zewif::Command),
 }
 
 fn main() -> Result<(), anyhow::Error> {
@@ -303,6 +306,7 @@ fn main() -> Result<(), anyhow::Error> {
             },
 
             Command::CreateMultisigAddress(command) => command.run(),
+            Command::ZcashdToZewif(command) => command.run().await,
         }
     })
 }

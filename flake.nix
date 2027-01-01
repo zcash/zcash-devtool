@@ -77,6 +77,7 @@
                 ./Cargo.toml
                 ./Cargo.lock
                 ./src
+                ./tests/fixtures
               ];
             };
             cargoLock.lockFile = ./Cargo.lock;
