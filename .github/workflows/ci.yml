@@ -39,19 +39,23 @@ jobs:
       - name: Verify working directory is clean (excluding lockfile)
         run: git diff --exit-code ':!Cargo.lock'
 
-  regtest-support:
-    name: Build, test, and lint with regtest_support
+  regtest-test:
+    name: Test with regtest_support
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Build with regtest_support
-        run: cargo build --features regtest_support
       # The migration tests create many zero-knowledge proofs, which are slow unless the compiler
       # optimizes the dependencies. The setting keeps debug assertions and overflow checks.
       - name: Test with regtest_support
         run: >-
           cargo test --features regtest_support
           --config 'profile.dev.package."*".opt-level=2'
+
+  regtest-clippy:
+    name: Clippy with regtest_support
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
       - name: Clippy with regtest_support
         run: cargo clippy --all-targets --features regtest_support -- -D warnings
 
@@ -100,7 +104,8 @@ jobs:
     needs:
       - build
       - build-latest
-      - regtest-support
+      - regtest-test
+      - regtest-clippy
       - clippy
       - fmt
       - nix
