@@ -82,9 +82,18 @@
             };
             cargoLock.lockFile = ./Cargo.lock;
 
-            nativeBuildInputs = nativeBuildInputs pkgs;
+            nativeBuildInputs = nativeBuildInputs pkgs ++ [ pkgs.makeWrapper ];
             buildInputs = buildInputs pkgs;
             doCheck = false;
+
+            # `zcashd-to-zewif` runs the `db_dump` program that the build script of
+            # `zewif-zcashd` compiles. The program stays in the build directory, which does
+            # not exist after the build, so the package needs a copy of it on the `PATH`.
+            postInstall = ''
+              db_dump=$(find target -path '*/build/zewif-zcashd-*/out/db_dump' -type f -print -quit)
+              install -Dm755 "$db_dump" "$out/libexec/zcash-devtool/db_dump"
+              wrapProgram "$out/bin/zcash-devtool" --prefix PATH : "$out/libexec/zcash-devtool"
+            '';
 
             meta.mainProgram = manifest.name;
           };
@@ -98,11 +107,20 @@
         in
         {
           build = package;
+          # The installed program can read a zcashd wallet without the build directory.
+          export = pkgsFor.${system}.runCommand "zcash-devtool-export" { } ''
+            ${lib.getExe package} zcashd-to-zewif \
+              ${./tests/fixtures/zcashd/plaintext-regtest-wallet.dat} wallet.zewif \
+              --identity identity.txt --export-height 500
+            test -s wallet.zewif
+            touch "$out"
+          '';
           test = package.overrideAttrs {
             pname = "zcash-devtool-tests";
             dontBuild = true;
             doCheck = true;
             cargoCheckFeatures = [ "regtest_support" ];
+            postInstall = "";
             installPhase = ''
               runHook preInstall
               touch "$out"
