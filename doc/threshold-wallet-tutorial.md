@@ -485,8 +485,8 @@ The wallet and the device exchange data as QR codes:
 - `pczt to-qr` draws a file as an animated QR code in the terminal, and the member scans
   it with the camera of the device.
 - `pczt from-qr` and `keystone read-accounts` read the animated QR code that the device
-  shows, with a camera of the computer. They need a build with the `pczt-qr` feature:
-  `cargo build --locked --features regtest_support,pczt-qr`. The terminal shows the camera
+  shows, with a camera of the computer. They need a build with the `qr-scan` feature:
+  `cargo build --locked --features regtest_support,qr-scan`. The terminal shows the camera
   image with a frame in the middle. Hold the device so that it fills the frame. The frame
   is green while the command sees a code, and the command ends when it has read all parts.
 

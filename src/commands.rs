@@ -14,7 +14,7 @@ pub(crate) mod wallet;
 pub(crate) mod zcashd_to_zewif;
 pub(crate) mod zip48;
 
-#[cfg(feature = "pczt-qr")]
+#[cfg(feature = "qr-scan")]
 pub(crate) mod keystone;
 
 #[derive(Debug, Args)]
@@ -57,7 +57,7 @@ pub(crate) struct Migration {
     pub(crate) command: migration::Command,
 }
 
-#[cfg(feature = "pczt-qr")]
+#[cfg(feature = "qr-scan")]
 #[derive(Debug, Args)]
 pub(crate) struct Keystone {
     /// Path to a wallet directory

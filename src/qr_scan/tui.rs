@@ -6,8 +6,8 @@ use ratatui::{
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 
-use super::{ScanProgress, half_block_pixels, tui::logger_event_for_key, tui::logger_widget};
-use crate::tui;
+use super::{ScanProgress, half_block_pixels};
+use crate::tui::{self, logger_event_for_key, logger_widget};
 
 type RgbImage = image::ImageBuffer<image::Rgb<u8>, Vec<u8>>;
 

@@ -16,6 +16,8 @@ mod config;
 mod data;
 mod error;
 mod helpers;
+#[cfg(feature = "qr-scan")]
+mod qr_scan;
 mod remote;
 mod sapling_key;
 mod socks;
@@ -59,7 +61,7 @@ pub(crate) enum Command {
     Migration(commands::Migration),
 
     /// Emulate a Keystone device
-    #[cfg(feature = "pczt-qr")]
+    #[cfg(feature = "qr-scan")]
     Keystone(commands::Keystone),
 
     CreateMultisigAddress(commands::create_multisig_address::Command),
@@ -87,7 +89,7 @@ fn main() -> Result<(), anyhow::Error> {
             tui_logger::init_logger(level_filter.parse().unwrap())?;
             Some(tui_logger::TuiTracingSubscriberLayer)
         }
-        #[cfg(feature = "pczt-qr")]
+        #[cfg(feature = "qr-scan")]
         Some(Command::Pczt(commands::Pczt {
             command:
                 commands::pczt::Command::ToQr(commands::pczt::qr::Send { tui: true, .. })
@@ -241,7 +243,7 @@ fn main() -> Result<(), anyhow::Error> {
                 commands::pczt::Command::SendWithoutStoring(command) => {
                     command.run(wallet_dir).await
                 }
-                #[cfg(feature = "pczt-qr")]
+                #[cfg(feature = "qr-scan")]
                 commands::pczt::Command::ToQr(command) => {
                     command
                         .run(
@@ -251,9 +253,9 @@ fn main() -> Result<(), anyhow::Error> {
                         )
                         .await
                 }
-                #[cfg(feature = "pczt-qr")]
+                #[cfg(feature = "qr-scan")]
                 commands::pczt::Command::ToQrBatch(command) => command.run(shutdown).await,
-                #[cfg(feature = "pczt-qr")]
+                #[cfg(feature = "qr-scan")]
                 commands::pczt::Command::FromQr(command) => {
                     command
                         .run(
@@ -263,7 +265,7 @@ fn main() -> Result<(), anyhow::Error> {
                         )
                         .await
                 }
-                #[cfg(feature = "pczt-qr")]
+                #[cfg(feature = "qr-scan")]
                 commands::pczt::Command::FromQrBatch(command) => {
                     command
                         .run(
@@ -273,7 +275,7 @@ fn main() -> Result<(), anyhow::Error> {
                         )
                         .await
                 }
-                #[cfg(feature = "pczt-qr")]
+                #[cfg(feature = "qr-scan")]
                 commands::pczt::Command::BatchSign(command) => {
                     command
                         .run(
@@ -294,7 +296,7 @@ fn main() -> Result<(), anyhow::Error> {
                 commands::migration::Command::Advance(command) => command.run(wallet_dir).await,
                 commands::migration::Command::Cancel(command) => command.run(wallet_dir),
             },
-            #[cfg(feature = "pczt-qr")]
+            #[cfg(feature = "qr-scan")]
             Command::Keystone(commands::Keystone {
                 wallet_dir,
                 command,

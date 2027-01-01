@@ -18,8 +18,8 @@ use zcash_keys::{
 use zcash_protocol::consensus::{self, BlockHeight, NetworkType, NetworkUpgrade, Parameters};
 
 use super::init;
-#[cfg(feature = "pczt-qr")]
-use crate::commands::pczt::qr::{ScanOptions, scan_text};
+#[cfg(feature = "qr-scan")]
+use crate::qr_scan::{ScanOptions, scan_text};
 use crate::{
     ShutdownListener, config::WalletConfig, data::Network, remote::ConnectionArgs,
     sapling_key::decode_sapling_key, spend_authority::imported_sapling_viewing_key,
@@ -57,23 +57,23 @@ pub(crate) struct KeySource {
     ///
     /// The QR code holds the text of the key and nothing else. The terminal shows the camera
     /// feed. The scan goes on until it finds a Sapling extended spending key.
-    #[cfg(feature = "pczt-qr")]
+    #[cfg(feature = "qr-scan")]
     #[arg(long)]
     from_qr: bool,
 
     /// Select the camera whose name contains this text (case-insensitive)
-    #[cfg(feature = "pczt-qr")]
+    #[cfg(feature = "qr-scan")]
     #[arg(long, requires = "from_qr")]
     camera: Option<String>,
 
     /// The duration in milliseconds to wait between scans for QR codes
-    #[cfg(feature = "pczt-qr")]
+    #[cfg(feature = "qr-scan")]
     #[arg(long, requires = "from_qr", default_value_t = 500,
         value_parser = clap::value_parser!(u64).range(1..))]
     interval: u64,
 
     /// Don't show the camera feed in the terminal
-    #[cfg(feature = "pczt-qr")]
+    #[cfg(feature = "qr-scan")]
     #[arg(long, requires = "from_qr")]
     no_preview: bool,
 }
@@ -94,10 +94,10 @@ impl KeySource {
     /// from stdin.
     pub(crate) async fn read(
         self,
-        #[cfg_attr(not(feature = "pczt-qr"), allow(unused_mut, unused_variables))]
+        #[cfg_attr(not(feature = "qr-scan"), allow(unused_mut, unused_variables))]
         mut shutdown: ShutdownListener,
     ) -> anyhow::Result<Option<(NetworkType, ExtendedSpendingKey)>> {
-        #[cfg(feature = "pczt-qr")]
+        #[cfg(feature = "qr-scan")]
         if self.from_qr {
             eprintln!("Show the QR code of the Sapling extended spending key to the camera.");
             return scan_text(

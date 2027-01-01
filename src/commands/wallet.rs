@@ -51,7 +51,7 @@ pub(crate) enum Command {
     /// Initialise a new light wallet, without a seed, from a Sapling extended spending key
     ///
     /// The command prompts for the key, or reads one line from stdin when stdin is not a
-    /// terminal. In a build with the `pczt-qr` feature, `--from-qr` reads the key from a QR code
+    /// terminal. In a build with the `qr-scan` feature, `--from-qr` reads the key from a QR code
     /// with a camera.
     InitSaplingExtsk(init_sapling_extsk::Command),
 
@@ -77,7 +77,7 @@ pub(crate) enum Command {
     /// Import a Sapling extended spending key as a new account of an existing wallet
     ///
     /// The command prompts for the key, or reads one line from stdin when stdin is not a
-    /// terminal. In a build with the `pczt-qr` feature, `--from-qr` reads the key from a QR code
+    /// terminal. In a build with the `qr-scan` feature, `--from-qr` reads the key from a QR code
     /// with a camera.
     ImportSaplingExtsk(import_sapling_extsk::Command),
 
