@@ -1424,6 +1424,24 @@ mod tests {
         assert_eq!(wallet.get_account_ids().unwrap().len(), 1);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn init_zewif_does_not_replace_a_dangling_symbolic_link() {
+        for name in ["keys.toml", "data.sqlite"] {
+            let directory = tempfile::tempdir().unwrap();
+            let wallet_dir = directory.path().join("wallet");
+            std::fs::create_dir_all(&wallet_dir).unwrap();
+            let link = wallet_dir.join(name);
+            std::os::unix::fs::symlink("missing", &link).unwrap();
+
+            let doc = document(vec![ufvk_account("new")]);
+            run_command(directory.path(), "init-zewif", &doc, &["--offline"])
+                .await
+                .unwrap_err();
+            assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("missing"));
+        }
+    }
+
     #[test]
     fn derived_transparent_addresses_are_not_reregistered() {
         let (dir, mut db) = test_wallet_db("watch-derived");

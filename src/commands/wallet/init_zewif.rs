@@ -1,6 +1,7 @@
 use anyhow::anyhow;
 use clap::Args;
 use std::{
+    ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -66,6 +67,26 @@ enum CreateWalletError {
     },
 }
 
+/// Returns an error if a directory has an entry with the given name.
+///
+/// - Preconditions: none.
+/// - Inputs: the directory, and the name of the entry.
+/// - Outputs: [`CreateWalletError::Exists`] if the entry exists. A symbolic link is an entry
+///   even if its target does not exist. [`CreateWalletError::Io`] if the directory cannot be
+///   read.
+/// - Side effects: none.
+fn check_absent(directory: &Path, name: &OsStr) -> Result<(), CreateWalletError> {
+    let path = directory.join(name);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => Err(CreateWalletError::Exists(path)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(CreateWalletError::Io {
+            directory: directory.to_owned(),
+            source,
+        }),
+    }
+}
+
 /// Moves the files of a complete wallet into its directory.
 ///
 /// - Preconditions: the two directories are in the same file system. No process has a file in
@@ -92,10 +113,7 @@ fn move_wallet(from: &Path, to: &Path) -> Result<(), CreateWalletError> {
     names.sort_by_key(|name| name == KEYS_FILE);
 
     for name in &names {
-        let target = to.join(name);
-        if target.try_exists().map_err(io_error)? {
-            return Err(CreateWalletError::Exists(target));
-        }
+        check_absent(to, name)?;
     }
     for (moved, name) in names.iter().enumerate() {
         if let Err(source) = fs::rename(from.join(name), to.join(name)) {
@@ -116,10 +134,7 @@ impl Command {
         assert!(self.view_only);
 
         let (wallet_path, _) = get_db_paths(wallet_dir.as_ref());
-        let config_path = wallet_path.join(KEYS_FILE);
-        if config_path.try_exists()? {
-            return Err(CreateWalletError::Exists(config_path).into());
-        }
+        check_absent(&wallet_path, KEYS_FILE.as_ref())?;
 
         let document = read_zewif_file(&self.path)?;
         let network = document_network(&document)?;
