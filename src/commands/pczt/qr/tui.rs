@@ -1,4 +1,3 @@
-use crossterm::event::KeyCode;
 use futures_util::FutureExt;
 use ratatui::{
     prelude::*,
@@ -6,10 +5,9 @@ use ratatui::{
 };
 use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info, warn};
-use tui_logger::{TuiLoggerLevelOutput, TuiLoggerSmartWidget};
 
 use super::render_qr;
-use crate::tui;
+use crate::tui::{self, logger_event_for_key, logger_widget};
 
 pub(super) struct AppHandle {
     action_tx: mpsc::UnboundedSender<Action>,
@@ -176,44 +174,6 @@ impl Action {
             _ => None,
         }
     }
-}
-
-/// Maps a key to the log pane event it triggers, if any.
-pub(super) fn logger_event_for_key(code: KeyCode) -> Option<tui_logger::TuiWidgetEvent> {
-    match code {
-        KeyCode::Char(' ') => Some(tui_logger::TuiWidgetEvent::SpaceKey),
-        KeyCode::Up => Some(tui_logger::TuiWidgetEvent::UpKey),
-        KeyCode::Down => Some(tui_logger::TuiWidgetEvent::DownKey),
-        KeyCode::Left => Some(tui_logger::TuiWidgetEvent::LeftKey),
-        KeyCode::Right => Some(tui_logger::TuiWidgetEvent::RightKey),
-        KeyCode::Char('+') => Some(tui_logger::TuiWidgetEvent::PlusKey),
-        KeyCode::Char('-') => Some(tui_logger::TuiWidgetEvent::MinusKey),
-        KeyCode::Char('h') => Some(tui_logger::TuiWidgetEvent::HideKey),
-        KeyCode::Char('f') => Some(tui_logger::TuiWidgetEvent::FocusKey),
-        KeyCode::PageUp => Some(tui_logger::TuiWidgetEvent::PrevPageKey),
-        KeyCode::PageDown => Some(tui_logger::TuiWidgetEvent::NextPageKey),
-        KeyCode::Esc => Some(tui_logger::TuiWidgetEvent::EscapeKey),
-        _ => None,
-    }
-}
-
-/// Builds the log pane, with entries colored by level.
-pub(super) fn logger_widget(state: &tui_logger::TuiWidgetState) -> TuiLoggerSmartWidget<'_> {
-    TuiLoggerSmartWidget::default()
-        .title_log("Log Entries")
-        .title_target("Log Target Selector")
-        .style_error(Style::default().fg(Color::Red))
-        .style_debug(Style::default().fg(Color::Green))
-        .style_warn(Style::default().fg(Color::Yellow))
-        .style_trace(Style::default().fg(Color::Magenta))
-        .style_info(Style::default().fg(Color::Cyan))
-        .output_separator(':')
-        .output_timestamp(Some("%H:%M:%S".to_string()))
-        .output_level(Some(TuiLoggerLevelOutput::Abbreviated))
-        .output_target(true)
-        .output_file(true)
-        .output_line(true)
-        .state(state)
 }
 
 /// Returns a `width` by `height` rectangle centered in `area`, clipped to `area`.

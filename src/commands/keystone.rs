@@ -195,7 +195,7 @@ fn encode_for_network(
 impl ReadAccounts {
     pub(crate) async fn run(self, mut shutdown: ShutdownListener) -> Result<(), anyhow::Error> {
         eprintln!("Show the Zcash account QR codes of the hardware signer to the camera.");
-        let Some(bytes) = super::pczt::qr::scan_ur(
+        let Some(bytes) = crate::qr_scan::scan_ur(
             UR_ZCASH_ACCOUNTS,
             self.camera.as_deref(),
             self.interval,

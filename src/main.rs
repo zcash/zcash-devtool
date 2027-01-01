@@ -16,6 +16,8 @@ mod config;
 mod data;
 mod error;
 mod helpers;
+#[cfg(feature = "pczt-qr")]
+mod qr_scan;
 mod remote;
 mod sapling_key;
 mod socks;

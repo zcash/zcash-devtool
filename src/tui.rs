@@ -13,13 +13,17 @@ use crossterm::{
     terminal::{EnterAlternateScreen, LeaveAlternateScreen},
 };
 use futures_util::{FutureExt, StreamExt};
-use ratatui::backend::CrosstermBackend as Backend;
+use ratatui::{
+    backend::CrosstermBackend as Backend,
+    style::{Color, Style},
+};
 use tokio::{
     sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::error;
+use tui_logger::{TuiLoggerLevelOutput, TuiLoggerSmartWidget};
 
 #[derive(Clone, Debug)]
 pub enum Event {
@@ -249,4 +253,42 @@ impl Drop for Tui {
     fn drop(&mut self) {
         self.exit().unwrap();
     }
+}
+
+/// Maps a key to the log pane event it triggers, if any.
+pub(crate) fn logger_event_for_key(code: KeyCode) -> Option<tui_logger::TuiWidgetEvent> {
+    match code {
+        KeyCode::Char(' ') => Some(tui_logger::TuiWidgetEvent::SpaceKey),
+        KeyCode::Up => Some(tui_logger::TuiWidgetEvent::UpKey),
+        KeyCode::Down => Some(tui_logger::TuiWidgetEvent::DownKey),
+        KeyCode::Left => Some(tui_logger::TuiWidgetEvent::LeftKey),
+        KeyCode::Right => Some(tui_logger::TuiWidgetEvent::RightKey),
+        KeyCode::Char('+') => Some(tui_logger::TuiWidgetEvent::PlusKey),
+        KeyCode::Char('-') => Some(tui_logger::TuiWidgetEvent::MinusKey),
+        KeyCode::Char('h') => Some(tui_logger::TuiWidgetEvent::HideKey),
+        KeyCode::Char('f') => Some(tui_logger::TuiWidgetEvent::FocusKey),
+        KeyCode::PageUp => Some(tui_logger::TuiWidgetEvent::PrevPageKey),
+        KeyCode::PageDown => Some(tui_logger::TuiWidgetEvent::NextPageKey),
+        KeyCode::Esc => Some(tui_logger::TuiWidgetEvent::EscapeKey),
+        _ => None,
+    }
+}
+
+/// Builds the log pane, with entries colored by level.
+pub(crate) fn logger_widget(state: &tui_logger::TuiWidgetState) -> TuiLoggerSmartWidget<'_> {
+    TuiLoggerSmartWidget::default()
+        .title_log("Log Entries")
+        .title_target("Log Target Selector")
+        .style_error(Style::default().fg(Color::Red))
+        .style_debug(Style::default().fg(Color::Green))
+        .style_warn(Style::default().fg(Color::Yellow))
+        .style_trace(Style::default().fg(Color::Magenta))
+        .style_info(Style::default().fg(Color::Cyan))
+        .output_separator(':')
+        .output_timestamp(Some("%H:%M:%S".to_string()))
+        .output_level(Some(TuiLoggerLevelOutput::Abbreviated))
+        .output_target(true)
+        .output_file(true)
+        .output_line(true)
+        .state(state)
 }

@@ -19,7 +19,7 @@ use zcash_protocol::consensus::{self, BlockHeight, NetworkType, NetworkUpgrade, 
 
 use super::init;
 #[cfg(feature = "pczt-qr")]
-use crate::commands::pczt::qr::{ScanOptions, scan_text};
+use crate::qr_scan::{ScanOptions, scan_text};
 use crate::{
     ShutdownListener, config::WalletConfig, data::Network, remote::ConnectionArgs,
     sapling_key::decode_sapling_key, spend_authority::imported_sapling_viewing_key,
