@@ -27,6 +27,15 @@ use crate::{config::get_wallet_network, remote::ConnectionArgs, wallet_db::open_
 // Options accepted for the `enhance` command
 #[derive(Debug, Args)]
 pub(crate) struct Command {
+    /// Enhance only this transaction, instead of the transactions that the wallet has
+    /// outstanding data requests for.
+    ///
+    /// The command fetches the transaction from the server, decrypts it with every viewing
+    /// key that the wallet holds, and stores it, even if the wallet did not ask for it.
+    #[arg(long)]
+    #[arg(value_parser = TxId::from_hex)]
+    txid: Option<TxId>,
+
     #[command(flatten)]
     connection: ConnectionArgs,
 }
@@ -88,8 +97,57 @@ impl Command {
         // - Fetch transactions in parallel, with timing noise.
         let mut client = self.connection.connect(params, wallet_dir.as_ref()).await?;
 
-        run_enhance(&mut client, &params, &mut db_data).await
+        match self.txid {
+            Some(txid) => enhance_transaction(&mut client, &params, &mut db_data, txid).await,
+            None => run_enhance(&mut client, &params, &mut db_data).await,
+        }
     }
+}
+
+/// Gets the height of the chain tip that the wallet knows.
+///
+/// - Preconditions: None.
+/// - Inputs: `db_data` is the wallet.
+/// - Outputs: the height of the chain tip. An error if the wallet has no chain height, or if
+///   the wallet cannot be read.
+/// - Side effects: None.
+fn wallet_chain_tip<P: Parameters + zip315::Parameters + Clone>(
+    db_data: &WalletDb<rusqlite::Connection, P, SystemClock, UnwrapErr<SysRng>>,
+) -> Result<BlockHeight, anyhow::Error> {
+    db_data.chain_height()?.ok_or_else(|| {
+        anyhow!("Chain height must be available to perform transaction enhancement.")
+    })
+}
+
+/// Fetches one transaction and stores it in the wallet, whether or not the wallet has a data
+/// request for it.
+///
+/// - Preconditions: None.
+/// - Inputs: `client` is a connection to a lightwalletd server. `params` is the wallet's
+///   network. `db_data` is the wallet. `txid` names the transaction.
+/// - Outputs: `Ok(())` when the wallet has stored the transaction. An error if the wallet has
+///   no chain height, if the server does not recognize `txid` or returns another error, or if
+///   the wallet cannot store the transaction.
+/// - Side effects: fetches the transaction from the server; stores it in the wallet; logs the
+///   result. If the server does not recognize `txid`, the wallet is not changed.
+async fn enhance_transaction<P: Parameters + zip315::Parameters + Clone>(
+    client: &mut CompactTxStreamerClient<Channel>,
+    params: &P,
+    db_data: &mut WalletDb<rusqlite::Connection, P, SystemClock, UnwrapErr<SysRng>>,
+    txid: TxId,
+) -> Result<(), anyhow::Error> {
+    let chain_tip = wallet_chain_tip(db_data)?;
+    let (tx, mined_height) = fetch_transaction(client, params, chain_tip, txid)
+        .await?
+        .ok_or_else(|| anyhow!("The server does not recognize the txid {txid}."))?;
+
+    decrypt_and_store_transaction(params, db_data, &tx, mined_height)?;
+    match mined_height {
+        Some(height) => info!("Stored tx {txid} mined in block {height}"),
+        None => info!("Stored tx {txid} (no mined height reported)"),
+    }
+
+    Ok(())
 }
 
 /// Services the wallet's transaction data requests until none is left that this run has not
@@ -108,9 +166,7 @@ pub(crate) async fn run_enhance<P: Parameters + zip315::Parameters + Clone>(
     params: &P,
     db_data: &mut WalletDb<rusqlite::Connection, P, SystemClock, UnwrapErr<SysRng>>,
 ) -> Result<(), anyhow::Error> {
-    let chain_tip = db_data.chain_height()?.ok_or_else(|| {
-        anyhow!("Chain height must be available to perform transaction enhancement.")
-    })?;
+    let chain_tip = wallet_chain_tip(db_data)?;
     let mut satisfied_requests = BTreeSet::new();
     loop {
         let mut new_request_encountered = false;
