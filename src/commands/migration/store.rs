@@ -1,18 +1,13 @@
 use std::fmt;
 
-use rusqlite::Connection;
-
-use zcash_client_sqlite::AccountUuid;
-use zcash_client_sqlite::pool_migration::orchard_ironwood::PoolMigrations;
-use zcash_client_sqlite::util::SystemClock;
 use zcash_pool_migration::engine::{
     MigrationState, MigrationTransaction, MigrationTransferId, MigrationTxState, PoolMigrationRead,
     PoolMigrationWrite, ProvedTransaction,
 };
-use zcash_pool_migration::pools::crossing::OrchardToIronwood;
+use zcash_pool_migration::pools::crossing::Crossing;
 use zcash_pool_migration::satisfiability::{ReorgSettleDepth, StepSatisfiability};
 use zcash_protocol::TxId;
-use zcash_protocol::consensus::{BlockHeight, Parameters};
+use zcash_protocol::consensus::BlockHeight;
 
 /// Why the commit-path scratch store could not answer.
 #[derive(Debug)]
@@ -52,31 +47,32 @@ impl std::error::Error for ScratchStoreError {}
 /// This is the COMMIT path's store only. Committing asks a store to report the migration in
 /// progress and to persist the one it builds, and nothing else; the drive path, which does need a
 /// chain view (to prove, to sweep in-flight transactions, and to put candidates to the
-/// satisfiability oracle), uses [`migration_store`] instead.
-#[derive(Default)]
-pub(crate) struct InMemoryStore {
-    state: Option<MigrationState<OrchardToIronwood>>,
+/// satisfiability oracle), uses [`WalletCrossing::store`] instead.
+///
+/// [`WalletCrossing::store`]: super::crossing::WalletCrossing::store
+pub(crate) struct InMemoryStore<C: Crossing> {
+    state: Option<MigrationState<C>>,
 }
 
-impl From<Option<MigrationState<OrchardToIronwood>>> for InMemoryStore {
-    fn from(state: Option<MigrationState<OrchardToIronwood>>) -> Self {
+impl<C: Crossing> From<Option<MigrationState<C>>> for InMemoryStore<C> {
+    fn from(state: Option<MigrationState<C>>) -> Self {
         Self { state }
     }
 }
 
-impl PoolMigrationRead for InMemoryStore {
+impl<C: Crossing> PoolMigrationRead for InMemoryStore<C> {
     type Error = ScratchStoreError;
-    type Crossing = OrchardToIronwood;
+    type Crossing = C;
 
-    fn get_migration(&self) -> Result<Option<MigrationState<OrchardToIronwood>>, Self::Error> {
+    fn get_migration(&self) -> Result<Option<MigrationState<C>>, Self::Error> {
         Ok(self.state.clone())
     }
 
     fn check_step_satisfiability(
         &self,
-        _tx: &MigrationTransaction<OrchardToIronwood>,
+        _tx: &MigrationTransaction<C>,
         _settle: ReorgSettleDepth,
-    ) -> Result<StepSatisfiability<OrchardToIronwood>, Self::Error> {
+    ) -> Result<StepSatisfiability<C>, Self::Error> {
         Err(ScratchStoreError::NoChainView)
     }
 
@@ -89,11 +85,8 @@ impl PoolMigrationRead for InMemoryStore {
     }
 }
 
-impl PoolMigrationWrite for InMemoryStore {
-    fn replace_migration(
-        &mut self,
-        state: &MigrationState<OrchardToIronwood>,
-    ) -> Result<(), Self::Error> {
+impl<C: Crossing> PoolMigrationWrite for InMemoryStore<C> {
+    fn replace_migration(&mut self, state: &MigrationState<C>) -> Result<(), Self::Error> {
         self.state = Some(state.clone());
         Ok(())
     }
@@ -114,7 +107,7 @@ impl PoolMigrationWrite for InMemoryStore {
 
     fn store_proved_transaction(
         &mut self,
-        state: &mut MigrationState<OrchardToIronwood>,
+        state: &mut MigrationState<C>,
         proven: ProvedTransaction,
     ) -> Result<(), Self::Error> {
         // The contract's whole content for a store with no wallet tables of its own: record the
@@ -122,48 +115,4 @@ impl PoolMigrationWrite for InMemoryStore {
         proven.apply(state);
         self.replace_migration(state)
     }
-}
-
-/// The real SQLite pool-migration store over `conn`, scoped to `account`.
-///
-/// `PoolMigrations` is account-scoped (it resolves `account` to its `accounts` row up front), so
-/// the caller must know the account before it can reach a migration. The network parameters and
-/// clock are what the store's wallet-side records need, and are required for any WRITE through
-/// it; the returned store borrows `conn` mutably, so a `WalletDb` over the same connection must
-/// be dropped first and re-created afterwards.
-pub(crate) fn migration_store<P: Parameters>(
-    params: P,
-    conn: &mut Connection,
-    account: AccountUuid,
-) -> anyhow::Result<PoolMigrations<&mut Connection, P, SystemClock>> {
-    Ok(PoolMigrations::for_account(
-        params,
-        SystemClock,
-        conn,
-        account,
-    )?)
-}
-
-/// Loads the persisted migration from the real SQLite store over `conn`, scoped to `account`.
-///
-/// A shared borrow: reading a migration writes nothing, so a caller that only reports on one
-/// never has to hand the store write access.
-pub(crate) fn load_migration<P: Parameters>(
-    params: P,
-    conn: &Connection,
-    account: AccountUuid,
-) -> anyhow::Result<Option<MigrationState<OrchardToIronwood>>> {
-    Ok(PoolMigrations::for_account(params, SystemClock, conn, account)?.get_migration()?)
-}
-
-/// Persists a migration to the real SQLite store over `conn`, scoped to `account`, replacing any
-/// existing one.
-pub(crate) fn persist_migration<P: Parameters>(
-    params: P,
-    conn: &mut Connection,
-    account: AccountUuid,
-    state: &MigrationState<OrchardToIronwood>,
-) -> anyhow::Result<()> {
-    migration_store(params, conn, account)?.replace_migration(state)?;
-    Ok(())
 }

@@ -1,102 +1,108 @@
 use anyhow::anyhow;
 use clap::Args;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
-use uuid::Uuid;
+use rusqlite::Connection;
 
-use zcash_client_backend::data_api::{
-    Account as _, InputSource, WalletRead, wallet::TargetHeight,
-    wallet::input_selection::LockFilter,
-};
-use zcash_client_sqlite::{WalletDb, util::SystemClock};
 use zcash_pool_migration::{
-    engine::{MigrationBackend, plan_migration},
-    scheduling::SchedulingParams,
+    engine::{MigrationBackend as _, MigrationPlan, plan_migration},
+    pools::crossing::{OrchardToIronwood, SaplingToIronwood},
+    wallet::WalletMigration,
 };
-use zcash_protocol::ShieldedPool;
-use zcash_protocol::consensus::BlockHeight;
-use zcash_protocol::value::Zatoshis;
+use zcash_protocol::{
+    consensus::Parameters,
+    zip315::{self, TargetHeight},
+};
 
-use crate::{
-    commands::select_account, config::get_wallet_network, wallet_db::open_wallet_connection,
+use crate::{config::get_wallet_network, wallet_db::open_wallet_connection};
+
+use super::{
+    account::{Adapter, MigrationAccount, wallet_db},
+    crossing::{MigrationTarget, SourcePool, WalletCrossing},
+    store::InMemoryStore,
 };
 
 /// Options accepted for the `migration plan` command.
 #[derive(Debug, Args)]
 pub(crate) struct Command {
-    /// The UUID of the account to preview a migration for
-    account_id: Option<Uuid>,
+    #[command(flatten)]
+    target: MigrationTarget,
 }
 
-/// A read-only [`MigrationBackend`] over a wallet, with no spending capability. `plan_migration`
-/// is pure orchestration ("no cryptography, and nothing is built, signed, or persisted" per its
-/// doc comment), so previewing a migration needs no spending key -- unlike `WalletMigration`,
-/// which bundles one from construction for the commit path.
-struct PlanBackend<'a, W: WalletRead + InputSource> {
-    wallet: &'a W,
-    account: <W as InputSource>::AccountId,
-}
-
-impl<'a, W> MigrationBackend for PlanBackend<'a, W>
+/// Plans the migration of the notes that `adapter` reads.
+///
+/// - Preconditions: none.
+/// - Inputs: `params` is the network of the wallet.
+/// - Outputs: the plan, and the height of the next block, which is the target height at which
+///   the engine must build the plan. An error if the wallet is not synced, if
+///   [`WalletCrossing::REQUIRED_UPGRADE`] is not active at that height, or if the account has
+///   nothing to migrate.
+/// - Side effects: none.
+pub(super) fn plan_for_next_block<C, P>(
+    params: &P,
+    adapter: &Adapter<'_, '_, C, P>,
+) -> anyhow::Result<(MigrationPlan, TargetHeight)>
 where
-    W: WalletRead + InputSource,
+    C: WalletCrossing,
+    P: Parameters + zip315::Parameters + 'static,
 {
-    type Error = anyhow::Error;
-    type Crossing = zcash_pool_migration::pools::crossing::OrchardToIronwood;
-
-    fn spendable_source_note_values(&self) -> Result<Vec<Zatoshis>, Self::Error> {
-        let tip = self
-            .wallet
-            .chain_height()
-            .map_err(|_| anyhow!("wallet read failed"))?
-            .ok_or_else(|| anyhow!("wallet is not synced"))?;
-        let target = TargetHeight::from(u32::from(tip) + 1);
-        let received = self
-            .wallet
-            .select_unspent_notes(
-                self.account,
-                &[ShieldedPool::Orchard],
-                target,
-                &[],
-                LockFilter::Unfiltered,
-            )
-            .map_err(|_| anyhow!("note selection failed"))?;
-        received
-            .orchard()
-            .iter()
-            .map(|rn| {
-                Zatoshis::from_u64(rn.note().value().inner())
-                    .map_err(|e| anyhow!("note value out of range: {e}"))
-            })
-            .collect()
+    let next_block = adapter.chain_tip_height().map_err(|e| anyhow!("{e}"))? + 1;
+    if !params.is_nu_active(C::REQUIRED_UPGRADE, next_block) {
+        let activation = params
+            .activation_height(C::REQUIRED_UPGRADE)
+            .map_or("no activation height on this network".to_owned(), |h| {
+                format!("activation height {h}")
+            });
+        return Err(anyhow!(
+            "a migration {} is not possible before {}, which has {activation}; the next block \
+             has height {next_block}",
+            C::LABEL,
+            C::REQUIRED_UPGRADE,
+        ));
     }
+    let plan =
+        plan_migration(params, adapter, &mut UnwrapErr(SysRng)).map_err(|e| anyhow!("{e}"))?;
+    Ok((plan, TargetHeight::from(next_block)))
+}
 
-    fn chain_tip_height(&self) -> Result<BlockHeight, Self::Error> {
-        self.wallet
-            .chain_height()
-            .map_err(|_| anyhow!("wallet read failed"))?
-            .ok_or_else(|| anyhow!("wallet is not synced"))
-    }
-
-    fn scheduling_params(&self) -> SchedulingParams {
-        SchedulingParams::new_with_default_distributions(self.wallet.anchor_retention_interval())
-    }
+/// Plans a migration of the notes of `account`.
+///
+/// - Preconditions: none.
+/// - Inputs: `params` is the network of the wallet, and `conn` is a connection to its database.
+/// - Outputs: the plan. An error if the wallet is not synced, if
+///   [`WalletCrossing::REQUIRED_UPGRADE`] is not active at the height of the next block, or if
+///   the account has nothing to migrate.
+/// - Side effects: none.
+pub(super) fn plan<C, P>(
+    params: P,
+    conn: &mut Connection,
+    account: &MigrationAccount,
+) -> anyhow::Result<MigrationPlan>
+where
+    C: WalletCrossing,
+    P: Parameters + zip315::Parameters + Copy + 'static,
+{
+    let wallet = wallet_db(params, conn);
+    let store = InMemoryStore::<C>::from(None);
+    let adapter: Adapter<'_, '_, C, P> =
+        WalletMigration::new(&wallet, account.id, account.ufvk.clone(), store);
+    plan_for_next_block(&params, &adapter).map(|(plan, _)| plan)
 }
 
 impl Command {
     pub(crate) fn run(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
+        match self.target.pool {
+            SourcePool::Orchard => self.run_for::<OrchardToIronwood>(wallet_dir),
+            SourcePool::Sapling => self.run_for::<SaplingToIronwood>(wallet_dir),
+        }
+    }
+
+    fn run_for<C: WalletCrossing>(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
         let params = get_wallet_network(wallet_dir.as_ref())?;
         let mut conn = open_wallet_connection(wallet_dir.as_ref())?;
-        let wallet_db =
-            WalletDb::from_connection(&mut conn, params, SystemClock, UnwrapErr(SysRng));
-        let account = select_account(&wallet_db, self.account_id)?;
-        let backend = PlanBackend {
-            wallet: &wallet_db,
-            account: account.id(),
-        };
+        let account = MigrationAccount::select(params, &mut conn, self.target.account_id)?;
+        let plan = plan::<C, _>(params, &mut conn, &account)?;
 
-        let mut rng = UnwrapErr(SysRng);
-        let plan = plan_migration(&params, &backend, &mut rng).map_err(|e| anyhow!("{e}"))?;
-
+        println!("Migration: {}", C::LABEL);
         println!("Note split:");
         println!("  Crossing values: {:?}", plan.crossing_values());
         println!("Funding notes ({}):", plan.funding_notes().len());
