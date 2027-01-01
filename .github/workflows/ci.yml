@@ -24,7 +24,9 @@ jobs:
   build-latest:
     name: Build latest on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    continue-on-error: true
+    # Only the Ubuntu build blocks a merge. GitHub reports a failed job that has
+    # `continue-on-error` to `required-checks` as a success.
+    continue-on-error: ${{ matrix.os != 'ubuntu-latest' }}
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest, macOS-latest]
@@ -90,3 +92,24 @@ jobs:
         run: nix flake check --print-build-logs
       - name: Build package
         run: nix build --no-link
+
+  # This is the only job that the merge requirements ruleset needs to name. Add each
+  # new job that must pass before a merge to `needs`.
+  required-checks:
+    name: Required status checks have passed
+    needs:
+      - build
+      - build-latest
+      - regtest-support
+      - clippy
+      - fmt
+      - nix
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Determine whether all required jobs succeeded
+        run: |
+          echo "${NEEDS}" | jq -e '[ .[].result == "success" ] | all'
+        env:
+          NEEDS: ${{ toJSON(needs) }}
