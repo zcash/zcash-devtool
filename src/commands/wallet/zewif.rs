@@ -53,6 +53,9 @@ pub(crate) enum ZewifCommandError {
     Import(ZewifImportError<std::convert::Infallible>),
     /// A wallet-database operation after the import failed.
     Database(SqliteClientError),
+    /// The accounts in the report of the importer are not the accounts that it can import
+    /// from the document.
+    UnexpectedReport,
     /// The importer imported none of the document's accounts.
     NothingImported { document_account_count: usize },
 }
@@ -79,6 +82,11 @@ impl fmt::Display for ZewifCommandError {
             ZewifCommandError::Database(e) => {
                 write!(f, "Wallet database operation failed after import: {e}")
             }
+            ZewifCommandError::UnexpectedReport => write!(
+                f,
+                "The accounts were imported, but their standalone transparent keys were not \
+                 registered: the importer reported other accounts than the document contains"
+            ),
             ZewifCommandError::NothingImported {
                 document_account_count,
             } => write!(
@@ -102,6 +110,7 @@ impl std::error::Error for ZewifCommandError {
             ZewifCommandError::NoWallets
             | ZewifCommandError::NoAccounts
             | ZewifCommandError::SaplingActivationUnknown
+            | ZewifCommandError::UnexpectedReport
             | ZewifCommandError::NothingImported { .. } => None,
         }
     }
@@ -480,6 +489,50 @@ fn print_report(report: &ZewifImportReport) {
     }
 }
 
+/// Pairs each imported account of a document with its identifier in the wallet.
+///
+/// The names of accounts cannot identify them, because a ZeWIF document can contain accounts
+/// with empty and with equal names.
+///
+/// - Preconditions: `report` describes the import of `document`, and `document` contains no
+///   secret store. Without one, the importer imports exactly the accounts that have a unified
+///   or a Sapling viewing key.
+/// - Inputs: the document, and the report of its import. The report lists the imported
+///   accounts in the order of the document.
+/// - Outputs: the imported accounts, in the order of the document. Returns
+///   [`ZewifCommandError::UnexpectedReport`] if the number or the names of the accounts in
+///   the report differ from those in the document.
+/// - Side effects: none.
+fn imported_accounts<'a>(
+    document: &'a ::zewif::Zewif,
+    report: &ZewifImportReport,
+) -> Result<Vec<(&'a ::zewif::Account, AccountUuid)>, ZewifCommandError> {
+    let importable = document
+        .wallets()
+        .iter()
+        .flat_map(|wallet| wallet.accounts())
+        .filter(|account| match account.viewing_key() {
+            ::zewif::AccountViewingKey::Ufvk(_) | ::zewif::AccountViewingKey::SaplingExtFvk(_) => {
+                true
+            }
+            ::zewif::AccountViewingKey::SproutViewingKey(_)
+            | ::zewif::AccountViewingKey::TransparentAddressSet => false,
+        })
+        .collect::<Vec<_>>();
+    if importable.len() != report.imported_accounts.len() {
+        return Err(ZewifCommandError::UnexpectedReport);
+    }
+    importable
+        .into_iter()
+        .zip(&report.imported_accounts)
+        .map(|(account, imported)| {
+            (account.name() == imported.name)
+                .then_some((account, imported.account_uuid))
+                .ok_or(ZewifCommandError::UnexpectedReport)
+        })
+        .collect()
+}
+
 /// Registers, for watching, the transparent public keys recorded on imported
 /// accounts' addresses, marking their addresses as exposed as of
 /// `exposure_height`. Returns the number of addresses registered.
@@ -500,62 +553,50 @@ fn register_watch_pubkeys<P: Parameters + zip315::Parameters>(
     report: &ZewifImportReport,
     exposure_height: BlockHeight,
 ) -> Result<usize, ZewifCommandError> {
-    let accounts_by_name: HashMap<&str, AccountUuid> = report
-        .imported_accounts
-        .iter()
-        .map(|account| (account.name.as_str(), account.account_uuid))
-        .collect();
-
     let mut registered = 0usize;
     let mut skipped_uncompressed = 0usize;
-    for wallet in document.wallets() {
-        for account in wallet.accounts() {
-            let Some(account_uuid) = accounts_by_name.get(account.name()).copied() else {
+    for (account, account_uuid) in imported_accounts(document, report)? {
+        let derived: std::collections::HashSet<TransparentReceiver> = db_data
+            .get_transparent_receivers(account_uuid, true, false)
+            .map_err(ZewifCommandError::Database)?
+            .into_keys()
+            .collect();
+
+        let mut pubkeys = Vec::new();
+        let mut to_expose = Vec::new();
+        for address in account.addresses() {
+            let ::zewif::ProtocolAddress::Transparent(taddr) = address.address() else {
                 continue;
             };
-            let derived: std::collections::HashSet<TransparentReceiver> = db_data
-                .get_transparent_receivers(account_uuid, true, false)
-                .map_err(ZewifCommandError::Database)?
-                .into_keys()
-                .collect();
-
-            let mut pubkeys = Vec::new();
-            let mut to_expose = Vec::new();
-            for address in account.addresses() {
-                let ::zewif::ProtocolAddress::Transparent(taddr) = address.address() else {
-                    continue;
-                };
-                if matches!(
-                    taddr.spend_authority(),
-                    Some(::zewif::transparent::TransparentSpendAuthority::Derived(_))
-                ) {
-                    continue;
-                }
-                let Some(pubkey) = taddr.pubkey() else {
-                    continue;
-                };
-                match secp256k1::PublicKey::from_slice(pubkey.as_slice()) {
-                    Ok(pk) if pubkey.as_slice().len() == 33 => {
-                        let address =
-                            TransparentReceiver::from(TransparentAddress::from_pubkey(&pk));
-                        if derived.contains(&address) {
-                            continue;
-                        }
-                        pubkeys.push(pk);
-                        to_expose.push((address, exposure_height));
+            if matches!(
+                taddr.spend_authority(),
+                Some(::zewif::transparent::TransparentSpendAuthority::Derived(_))
+            ) {
+                continue;
+            }
+            let Some(pubkey) = taddr.pubkey() else {
+                continue;
+            };
+            match secp256k1::PublicKey::from_slice(pubkey.as_slice()) {
+                Ok(pk) if pubkey.as_slice().len() == 33 => {
+                    let address = TransparentReceiver::from(TransparentAddress::from_pubkey(&pk));
+                    if derived.contains(&address) {
+                        continue;
                     }
-                    _ => skipped_uncompressed += 1,
+                    pubkeys.push(pk);
+                    to_expose.push((address, exposure_height));
                 }
+                _ => skipped_uncompressed += 1,
             }
-            if !pubkeys.is_empty() {
-                db_data
-                    .import_standalone_transparent_pubkeys(account_uuid, &pubkeys)
-                    .map_err(ZewifCommandError::Database)?;
-                db_data
-                    .mark_transparent_addresses_exposed(&to_expose)
-                    .map_err(ZewifCommandError::Database)?;
-                registered += pubkeys.len();
-            }
+        }
+        if !pubkeys.is_empty() {
+            db_data
+                .import_standalone_transparent_pubkeys(account_uuid, &pubkeys)
+                .map_err(ZewifCommandError::Database)?;
+            db_data
+                .mark_transparent_addresses_exposed(&to_expose)
+                .map_err(ZewifCommandError::Database)?;
+            registered += pubkeys.len();
         }
     }
     if skipped_uncompressed > 0 {
@@ -613,19 +654,33 @@ mod tests {
 
     use crate::data::Network;
 
-    /// A deterministic test UFVK for the test network.
+    /// The UFVK of the first account of a fixed seed, for the test network.
     fn test_ufvk() -> UnifiedFullViewingKey {
+        test_ufvk_at(0)
+    }
+
+    /// The UFVK of the account with the given ZIP 32 index of a fixed seed, for the test
+    /// network.
+    fn test_ufvk_at(account_index: u32) -> UnifiedFullViewingKey {
         let mnemonic = <Mnemonic<English>>::from_entropy([0xAB; 32]).unwrap();
         let seed = mnemonic.to_seed("");
-        UnifiedSpendingKey::from_seed(&Network::Test, &seed, zip32::AccountId::ZERO)
+        let account_index = zip32::AccountId::try_from(account_index).unwrap();
+        UnifiedSpendingKey::from_seed(&Network::Test, &seed, account_index)
             .unwrap()
             .to_unified_full_viewing_key()
     }
 
-    /// An account backed by a UFVK, with a birthday height set.
+    /// An account backed by [`test_ufvk`], with a birthday height set.
     fn ufvk_account(name: &str) -> ::zewif::Account {
+        ufvk_account_at(name, 0)
+    }
+
+    /// An account backed by [`test_ufvk_at`], with a birthday height set.
+    fn ufvk_account_at(name: &str, account_index: u32) -> ::zewif::Account {
         let mut account = ::zewif::Account::new(::zewif::AccountViewingKey::Ufvk(
-            ::zewif::UnifiedFullViewingKey::new(test_ufvk().encode(&Network::Test).unwrap()),
+            ::zewif::UnifiedFullViewingKey::new(
+                test_ufvk_at(account_index).encode(&Network::Test).unwrap(),
+            ),
         ));
         account.set_name(name);
         account.set_birthday_height(::zewif::BlockHeight::from(2_600_000u32));
@@ -980,8 +1035,14 @@ mod tests {
 
     /// A transparent address paired with the public key that derives it.
     fn standalone_taddr() -> (TransparentAddress, ::zewif::transparent::Address) {
+        standalone_taddr_of(0x11)
+    }
+
+    /// The P2PKH address of the spending key whose bytes all have the given value, and its
+    /// ZeWIF form with the public key.
+    fn standalone_taddr_of(key_byte: u8) -> (TransparentAddress, ::zewif::transparent::Address) {
         use zcash_keys::encoding::AddressCodec as _;
-        let sk = secp256k1::SecretKey::from_secret_bytes([0x11; 32]).unwrap();
+        let sk = secp256k1::SecretKey::from_secret_bytes([key_byte; 32]).unwrap();
         let pk = sk.public_key();
         let taddr = TransparentAddress::from_pubkey(&pk);
         let mut zaddr = ::zewif::transparent::Address::new(taddr.encode(&Network::Test));
@@ -1015,6 +1076,48 @@ mod tests {
             .get_transparent_receivers(account_uuid, true, false)
             .unwrap();
         assert!(!derived.contains_key(&taddr.into()));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Adds to an account the address of [`standalone_taddr_of`], and returns that address.
+    fn add_standalone_taddr(account: &mut ::zewif::Account, key_byte: u8) -> TransparentReceiver {
+        let (taddr, zaddr) = standalone_taddr_of(key_byte);
+        account.add_address(::zewif::Address::new(
+            ::zewif::ProtocolAddress::Transparent(zaddr),
+        ));
+        taddr.into()
+    }
+
+    #[test]
+    fn accounts_with_the_same_name_keep_their_own_watch_keys() {
+        let (dir, mut db) = test_wallet_db("same-name");
+        // ZeWIF permits empty and duplicate account names.
+        let mut skipped = ::zewif::Account::new(::zewif::AccountViewingKey::TransparentAddressSet);
+        let (mut first, mut second) = (ufvk_account_at("", 0), ufvk_account_at("", 1));
+        let addresses = [&mut skipped, &mut first, &mut second]
+            .into_iter()
+            .zip([0x11, 0x22, 0x33])
+            .map(|(account, key_byte)| add_standalone_taddr(account, key_byte))
+            .collect::<Vec<_>>();
+        let doc = document(vec![skipped, first, second]);
+
+        let prepared = prepare_document(&doc, &DocumentEnrichments::default());
+        let report = import_prepared(&mut db, &prepared).unwrap();
+        let watched = report
+            .imported_accounts
+            .iter()
+            .map(|account| {
+                let receivers = db
+                    .get_transparent_receivers(account.account_uuid, true, true)
+                    .unwrap();
+                addresses
+                    .iter()
+                    .map(|address| receivers.contains_key(address))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(watched, [[false, true, false], [false, false, true]]);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
