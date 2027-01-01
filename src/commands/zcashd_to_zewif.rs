@@ -779,14 +779,10 @@ mod tests {
         assert!(!directory.path().join("wallet.zewif").exists());
     }
 
-    /// Exports a zcashd wallet, and makes a view-only wallet of this tool from the file. The
-    /// import does not need the identity to which the spending keys are encrypted.
+    /// Exports a zcashd wallet, and makes a wallet of this tool from the file. Returns the
+    /// directory of the new wallet.
     #[cfg(feature = "regtest_support")]
-    #[tokio::test]
-    async fn init_zewif_imports_the_exported_file() {
-        use zcash_client_backend::data_api::WalletRead;
-
-        let directory = tempfile::tempdir().unwrap();
+    async fn export_and_import(directory: &tempfile::TempDir, key_options: &[&str]) -> String {
         let path = |name| directory.path().join(name).to_str().unwrap().to_owned();
         let heights = path("heights.toml");
         std::fs::write(
@@ -796,34 +792,88 @@ mod tests {
              nu7 = \"never\"\nnu8 = \"never\"\n",
         )
         .unwrap();
-        run_export(&directory, &["--activation-heights", &heights])
+        run_export(directory, &["--activation-heights", &heights])
             .await
             .unwrap();
 
         let wallet_dir = path("wallet");
+        let file = path("wallet.zewif");
         let arguments = [
             "zcash-devtool",
             "wallet",
             "--wallet-dir",
             &wallet_dir,
             "init-zewif",
-            &path("wallet.zewif"),
+            &file,
             "--activation-heights",
             &heights,
-            "--view-only",
             "--offline",
         ];
-        match MyOptions::try_parse_from(arguments).unwrap().command {
+        match MyOptions::try_parse_from(arguments.iter().chain(key_options))
+            .unwrap()
+            .command
+        {
             Some(crate::Command::Wallet(crate::commands::Wallet {
                 wallet_dir,
                 command: crate::commands::wallet::Command::InitZewif(command),
             })) => command.run(wallet_dir).await.unwrap(),
             other => panic!("unexpected command {other:?}"),
         }
+        wallet_dir
+    }
 
+    /// The view-only import does not need the identity to which the spending keys are encrypted.
+    #[cfg(feature = "regtest_support")]
+    #[tokio::test]
+    async fn init_zewif_imports_the_exported_file() {
+        use zcash_client_backend::data_api::WalletRead;
+
+        let directory = tempfile::tempdir().unwrap();
+        let wallet_dir = export_and_import(&directory, &["--view-only"]).await;
         let wallet =
             crate::wallet_db::open_wallet_db(Some(&wallet_dir), Network::default_regtest(), (), ())
                 .unwrap();
         assert!(!wallet.get_account_ids().unwrap().is_empty());
+    }
+
+    #[cfg(feature = "regtest_support")]
+    #[tokio::test]
+    async fn init_zewif_with_keys_can_spend_from_the_accounts_of_the_zcashd_wallet() {
+        use crate::{config::WalletConfig, spend_authority::KeyStore};
+        use zcash_client_backend::data_api::{Account as _, WalletRead};
+
+        let directory = tempfile::tempdir().unwrap();
+        let identity = directory.path().join("identity.txt");
+        let identity = identity.to_str().unwrap().to_owned();
+        let wallet_dir = export_and_import(&directory, &["--identity", &identity]).await;
+        let network = Network::default_regtest();
+        let wallet = crate::wallet_db::open_wallet_db(Some(&wallet_dir), network, (), ()).unwrap();
+        let accounts: Vec<_> = wallet
+            .get_account_ids()
+            .unwrap()
+            .into_iter()
+            .map(|id| wallet.get_account(id).unwrap().unwrap())
+            .collect();
+        let identities = age::IdentityFile::from_file(identity)
+            .unwrap()
+            .into_identities()
+            .unwrap();
+        let config = WalletConfig::read(Some(&wallet_dir)).unwrap();
+        let store = KeyStore::for_accounts(&config, &identities, &accounts).unwrap();
+        let spendable: Vec<_> = accounts
+            .iter()
+            .filter(|account| store.authority(&network, *account).is_ok())
+            .map(|account| account.name().unwrap())
+            .collect();
+
+        let document = read_zewif_file(&directory.path().join("wallet.zewif")).unwrap();
+        let spending: Vec<_> = document.wallets()[0]
+            .accounts()
+            .iter()
+            .filter(|account| account.purpose() == Some(AccountPurpose::Spending))
+            .map(|account| account.name())
+            .collect();
+        assert_eq!(spending, ["zcashd legacy sapling 0", "Legacy"]);
+        assert_eq!(spendable, spending);
     }
 }

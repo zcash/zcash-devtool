@@ -6,7 +6,9 @@ use std::{
 };
 
 use age::pq;
+use proptest::prelude::*;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
+use sapling::zip32::ExtendedSpendingKey;
 use zcash_client_backend::data_api::{
     Account as _, AccountPurpose, AccountSource, WalletRead as _,
 };
@@ -22,7 +24,7 @@ use crate::{
     commands::wallet::import_zewif::IncompleteImport,
     config::{AddedKeys, HeldKeysError, WalletConfig},
     data::Network,
-    spend_authority::{KeyStore, SpendAuthority},
+    spend_authority::{KeyStore, SpendAuthority, derives},
     testing::{seed, usk},
 };
 
@@ -81,7 +83,7 @@ impl Imports {
         std::fs::read_to_string(self.path("wallet").join("keys.toml")).unwrap()
     }
 
-    fn db(&self) -> WalletDb<rusqlite::Connection, Network, SystemClock, UnwrapErr<SysRng>> {
+    fn db(&self) -> Db {
         crate::wallet_db::open_wallet_db(
             Some(&self.path("wallet")),
             NETWORK,
@@ -92,8 +94,7 @@ impl Imports {
     }
 
     /// The accounts of the wallet by name, each with its identifier, and whether the wallet can
-    /// spend from it. Checks that the database marks an account as spending exactly if the wallet
-    /// holds the key of its viewing key.
+    /// spend from it.
     fn accounts(&self) -> BTreeMap<String, (AccountUuid, bool)> {
         let db = self.db();
         let config = WalletConfig::read(Some(self.path("wallet"))).unwrap();
@@ -102,35 +103,11 @@ impl Imports {
         } else {
             vec![]
         };
-        db.get_account_ids()
-            .unwrap()
-            .into_iter()
-            .map(|id| {
-                let account = db.get_account(id).unwrap().unwrap();
-                let marked = match account.source() {
-                    AccountSource::Derived { .. } => true,
-                    AccountSource::Imported { purpose, .. } => {
-                        matches!(purpose, AccountPurpose::Spending { .. })
-                    }
-                };
-                let authority = KeyStore::for_accounts(&config, &identities, [&account])
-                    .unwrap()
-                    .authority(&NETWORK, &account);
-                assert_eq!(marked, authority.is_ok(), "{:?}", account.source());
-                if let Ok(SpendAuthority::Seed { usk, .. } | SpendAuthority::SaplingKey { usk }) =
-                    authority
-                {
-                    let held = usk.to_unified_full_viewing_key();
-                    let ufvk = account.ufvk().unwrap();
-                    assert!(
-                        held.sapling().map(|key| key.to_bytes())
-                            == ufvk.sapling().map(|key| key.to_bytes())
-                    );
-                    assert_eq!(held.has_orchard(), ufvk.has_orchard());
-                }
-                (account.name().unwrap().to_owned(), (id, marked))
-            })
-            .collect()
+        let accounts = wallet_accounts(&db);
+        checked_accounts(
+            &accounts,
+            &KeyStore::for_accounts(&config, &identities, &accounts).unwrap(),
+        )
     }
 
     /// The names of the accounts of the wallet, and whether the wallet can spend from each.
@@ -140,6 +117,45 @@ impl Imports {
             .map(|(name, (_, spendable))| (name, spendable))
             .collect()
     }
+}
+
+type Db = WalletDb<rusqlite::Connection, Network, SystemClock, UnwrapErr<SysRng>>;
+
+fn wallet_accounts(db: &Db) -> Vec<Account> {
+    db.get_account_ids()
+        .unwrap()
+        .into_iter()
+        .map(|id| db.get_account(id).unwrap().unwrap())
+        .collect()
+}
+
+/// The accounts of a wallet by name, each with its identifier, and whether the wallet can spend
+/// from it. Checks that the database marks an account as spending exactly if `store` has the key of
+/// its viewing key.
+fn checked_accounts(
+    accounts: &[Account],
+    store: &KeyStore,
+) -> BTreeMap<String, (AccountUuid, bool)> {
+    accounts
+        .iter()
+        .map(|account| {
+            let marked = match account.source() {
+                AccountSource::Derived { .. } => true,
+                AccountSource::Imported { purpose, .. } => {
+                    matches!(purpose, AccountPurpose::Spending { .. })
+                }
+            };
+            let authority = store.authority(&NETWORK, account);
+            assert_eq!(marked, authority.is_ok(), "{:?}", account.source());
+            if let Ok(SpendAuthority::Seed { usk, .. } | SpendAuthority::SaplingKey { usk }) =
+                authority
+            {
+                assert!(derives(&usk, account.ufvk().unwrap()));
+            }
+            let name = account.name().unwrap().to_owned();
+            (name, (account.id(), marked))
+        })
+        .collect()
 }
 
 fn named(name: &str, mut account: ::zewif::Account) -> ::zewif::Account {
@@ -581,4 +597,172 @@ fn the_report_warns_about_every_kind_of_omitted_key() {
         ..report
     };
     assert_eq!(key_report_lines(&complete, &added).len(), 3);
+}
+
+/// The kinds of account that a document can contain.
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    /// The viewing key of a whole account.
+    Unified,
+    /// Transparent addresses only.
+    Addresses,
+    /// The Sapling item of the viewing key of a whole account, as a unified viewing key.
+    SaplingItem,
+    /// The Sapling key at a legacy address index, as a unified viewing key.
+    LegacyUnified,
+    /// The Sapling key at a legacy address index.
+    LegacySapling,
+    /// A Sapling key without a seed.
+    Imported,
+}
+
+/// An account of a generated document.
+#[derive(Clone, Debug)]
+struct Generated {
+    kind: Kind,
+    seed: u8,
+    purpose: Option<::zewif::AccountPurpose>,
+    /// Whether the secret store has the Sapling key of the account.
+    has_key: bool,
+}
+
+impl Generated {
+    /// The account, and its Sapling key. `position` distinguishes the keys of the accounts of one
+    /// document.
+    fn build(&self, position: u8) -> (::zewif::Account, ExtendedSpendingKey) {
+        let index = u32::from(position);
+        let whole = usk(NETWORK, &seed(self.seed), index);
+        let of_account = || Some(source(self.seed, index, None));
+        let of_address = || Some(source(self.seed, LEGACY_ACCOUNT, Some(index)));
+        let addresses = ::zewif::AccountViewingKey::TransparentAddressSet;
+        let item = whole.sapling().unwrap().clone();
+        let legacy = legacy_key(self.seed, index);
+        let imported = sapling_key(100 + position);
+        let (mut account, key) = match self.kind {
+            Kind::Unified => (account(ufvk_of(&whole), of_account()), item),
+            Kind::Addresses => (account(addresses, of_account()), item),
+            Kind::SaplingItem => (account(sapling_ufvk(&item), of_account()), item),
+            Kind::LegacyUnified => (account(sapling_ufvk(&legacy), of_address()), legacy),
+            Kind::LegacySapling => (sapling_account(&legacy, of_address()), legacy),
+            Kind::Imported => (sapling_account(&imported, None), imported),
+        };
+        account.set_name(position.to_string());
+        if let Some(purpose) = self.purpose {
+            account.set_purpose(purpose);
+        }
+        (account, key)
+    }
+
+    /// Whether the wallet can spend from the account after an import, or `None` if the import
+    /// leaves out the account.
+    fn spendable(&self, seeds: &[u8]) -> Option<bool> {
+        let has_seed = seeds.contains(&self.seed);
+        let may_spend = self.purpose != Some(::zewif::AccountPurpose::ViewOnly);
+        match self.kind {
+            Kind::Unified => Some(has_seed),
+            Kind::Addresses => has_seed.then_some(true),
+            // The importer derives the whole account, whatever the document says about it.
+            Kind::SaplingItem => Some(has_seed || (self.has_key && may_spend)),
+            Kind::LegacyUnified | Kind::LegacySapling => {
+                Some((has_seed || self.has_key) && may_spend)
+            }
+            Kind::Imported => Some(self.has_key && may_spend),
+        }
+    }
+}
+
+fn arb_account() -> impl Strategy<Value = Generated> {
+    let kind = prop_oneof![
+        Just(Kind::Unified),
+        Just(Kind::Addresses),
+        Just(Kind::SaplingItem),
+        Just(Kind::LegacyUnified),
+        Just(Kind::LegacySapling),
+        Just(Kind::Imported),
+    ];
+    let purpose = prop_oneof![
+        Just(None),
+        Just(Some(::zewif::AccountPurpose::Spending)),
+        Just(Some(::zewif::AccountPurpose::ViewOnly)),
+    ];
+    (kind, 1u8..=3, purpose, any::<bool>()).prop_map(|(kind, seed, purpose, has_key)| Generated {
+        kind,
+        seed,
+        purpose,
+        has_key,
+    })
+}
+
+/// A new wallet database in `directory`, a copy of one that the tests create once.
+fn new_database(directory: &Path) -> Db {
+    static EMPTY: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+        let directory = tempfile::tempdir().unwrap();
+        let wallet_dir = directory.path().to_str().unwrap().to_owned();
+        drop(crate::data::init_dbs(NETWORK, Some(&wallet_dir)).unwrap());
+        std::fs::read(directory.path().join("data.sqlite")).unwrap()
+    });
+    std::fs::write(directory.join("data.sqlite"), &*EMPTY).unwrap();
+    crate::wallet_db::open_wallet_db(Some(&directory), NETWORK, SystemClock, UnwrapErr(SysRng))
+        .unwrap()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    #[test]
+    fn a_wallet_marks_an_account_as_spending_exactly_if_it_holds_the_key(
+        generated in prop::collection::vec(arb_account(), 1..6),
+        seeds in prop::sample::subsequence(vec![1u8, 2, 3], 0..=3),
+    ) {
+        let (accounts, keys): (Vec<_>, Vec<_>) = (0u8..)
+            .zip(&generated)
+            .map(|(position, account)| account.build(position))
+            .unzip();
+        let held: Vec<_> = generated
+            .iter()
+            .zip(&keys)
+            .filter(|(account, _)| account.has_key)
+            .map(|(_, key)| key)
+            .collect();
+        let secrets = store(seeds.iter().map(|byte| raw_seed(*byte)).collect(), &held);
+        let document = document(accounts);
+        let plan = plan_import(&NETWORK, &document, Some(&secrets)).unwrap();
+        let prepared = prepare_document(&document, &plan, &DocumentEnrichments::default());
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut db = new_database(directory.path());
+        let imported = import_prepared(&mut db, &prepared, &plan);
+
+        let expected: BTreeMap<_, _> = generated
+            .iter()
+            .enumerate()
+            .filter_map(|(position, account)| {
+                Some((position.to_string(), account.spendable(&seeds)?))
+            })
+            .collect();
+        let stored = KeyStore::from_parts(
+            plan.keys.seeds.iter().map(|seed| seed.seed().unwrap()).collect(),
+            plan.keys.sapling.clone(),
+        );
+        let actual = checked_accounts(&wallet_accounts(&db), &stored);
+        let marks: BTreeMap<_, _> = actual
+            .iter()
+            .map(|(name, (_, spendable))| (name.clone(), *spendable))
+            .collect();
+        prop_assert_eq!(&marks, &expected);
+        match imported {
+            // The report lists the same accounts.
+            Ok(outcome) => {
+                let listed: BTreeMap<_, _> = outcome.keys.unwrap().spendable.into_iter().collect();
+                let spendable: BTreeMap<_, _> = actual
+                    .into_iter()
+                    .filter(|(_, (_, spendable))| *spendable)
+                    .map(|(name, (id, _))| (name, id))
+                    .collect();
+                prop_assert_eq!(listed, spendable);
+            }
+            Err(ZewifCommandError::NothingImported { .. }) => prop_assert!(expected.is_empty()),
+            Err(error) => return Err(TestCaseError::fail(error.to_string())),
+        }
+    }
 }

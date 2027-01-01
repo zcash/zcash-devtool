@@ -239,6 +239,8 @@ python3 tests/bonsai_regtest.py --devtool target/debug/zcash-devtool \
 
 `tests/sapling_extsk_regtest.py` tests a wallet without a seed, with the same toolchain and the same arguments as `tests/bonsai_regtest.py`. The script creates the wallet from one Sapling spending key and imports a second key. The script then spends from both accounts, resets the wallet, and deletes and imports an account again. The script activates NU8 at height 110, because [ZIP 219](https://zips.z.cash/zip-0219) permits no transaction that adds value to the Sapling pool from NU8 on.
 
+`tests/zewif_spending_regtest.py` tests the import of a zcashd wallet with its spending keys, with the same toolchain and the same arguments. It also needs `db_dump` from Berkeley DB in `PATH`. The script exports a zcashd wallet file, makes a wallet from it, spends from its accounts, and resets the wallet. It then imports the same accounts into a wallet that has another seed. There, one `send-manual` transaction spends post-quantum coins of both seeds.
+
 ### Post-quantum threshold wallets on NU8 Testnet and regtest
 
 `wallet bonsai multisig` sets up a k-of-n threshold wallet of Bonsai keys, as the draft Revision 1 of ZIP 48 specifies it, and shows its `tu` addresses.
