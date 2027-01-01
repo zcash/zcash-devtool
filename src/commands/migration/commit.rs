@@ -234,7 +234,7 @@ impl Command {
     }
 
     fn run_signed<C: WalletCrossing>(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
-        let mut config = WalletConfig::read(wallet_dir.as_ref())?;
+        let config = WalletConfig::read(wallet_dir.as_ref())?;
         let params = config.network();
         let _lock = MigrationLock::acquire(wallet_dir.as_ref())?;
         let mut conn = open_wallet_connection(wallet_dir.as_ref())?;
@@ -243,7 +243,7 @@ impl Command {
             .identity
             .as_deref()
             .ok_or_else(|| anyhow!("An age identity is required to sign a migration in-process"))?;
-        let usk = account.decrypt_spending_key(&mut config, identity)?;
+        let usk = account.decrypt_spending_key(&config, identity)?;
 
         let state = build_signed::<C, _>(params, &mut conn, &account, &usk)?;
         persist(params, &mut conn, &account, &state)

@@ -42,6 +42,14 @@ pub(crate) enum SpendAuthorityError {
     Derivation(DerivationError),
 }
 
+/// The account spends with an imported Sapling key, and the command needs the seed of the account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the account spends with an imported Sapling spending key; this command needs an account that \
+     is derived from a seed"
+)]
+pub(crate) struct SeedRequired;
+
 /// Returns the viewing key of the imported Sapling spending key from which an account can spend.
 ///
 /// Preconditions: None.
@@ -255,6 +263,23 @@ impl SpendAuthority {
         }
     }
 
+    /// Returns the keys of an account that is derived from a seed.
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs: None.
+    ///
+    /// Outputs: the unified spending key of the account and its seed.
+    /// [`SeedRequired`] if the account spends with an imported Sapling key.
+    ///
+    /// Side effects: None.
+    pub(crate) fn into_seed_keys(self) -> Result<(UnifiedSpendingKey, Seed), SeedRequired> {
+        match self {
+            SpendAuthority::Seed { usk, seed } => Ok((*usk, seed)),
+            SpendAuthority::SaplingKey { .. } => Err(SeedRequired),
+        }
+    }
+
     /// Returns the keys with which the wallet backend signs a transaction of the account.
     ///
     /// Preconditions: `self` is the authority of `account`.
@@ -309,12 +334,12 @@ mod tests {
         },
         util::SystemClock,
     };
-    use zcash_keys::{address::Address, keys::zcashd::LegacyAddressIndex};
+    use zcash_keys::address::Address;
     use zcash_primitives::block::BlockHash;
     use zcash_protocol::{
         PoolType, consensus::BlockHeight, local_consensus::LocalNetwork, value::Zatoshis,
     };
-    use zip32::{AccountId, ChildIndex};
+    use zip32::ChildIndex;
     use zip321::{Payment, TransactionRequest};
 
     use crate::{
@@ -322,6 +347,7 @@ mod tests {
         config::NewKeys,
         data::Network,
         seed::{PhraseLanguage, SeedMaterial},
+        testing::{derived_from, seed, usk},
     };
 
     type State = TestState<BlockCache, TestDb, LocalNetwork>;
@@ -342,31 +368,6 @@ mod tests {
             st.test_seed().unwrap().expose_secret().clone(),
         ))
         .unwrap()
-    }
-
-    fn seed(byte: u8) -> Seed {
-        Seed::from_bytes(SecretVec::new(vec![byte; 32])).unwrap()
-    }
-
-    /// The purpose of an account that is derived from `seed`.
-    fn derived_from(
-        seed: &Seed,
-        account: u32,
-        legacy_address_index: Option<u32>,
-    ) -> AccountPurpose {
-        AccountPurpose::Spending {
-            derivation: Some(Zip32Derivation::new(
-                *seed.fingerprint(),
-                AccountId::try_from(account).unwrap(),
-                legacy_address_index.map(|index| LegacyAddressIndex::try_from(index).unwrap()),
-            )),
-        }
-    }
-
-    /// The unified spending key of the first account of `seed`.
-    fn first_usk(st: &State, seed: &Seed) -> UnifiedSpendingKey {
-        UnifiedSpendingKey::from_seed(st.network(), seed.bytes().expose_secret(), AccountId::ZERO)
-            .unwrap()
     }
 
     /// A Sapling-only unified spending key with the Sapling key of `usk`.
@@ -517,7 +518,7 @@ mod tests {
     fn an_account_whose_seed_does_not_derive_its_viewing_key_has_no_authority() {
         let mut st = wallet();
         let (right, wrong) = (seed(1), seed(2));
-        let usk = first_usk(&st, &right);
+        let usk = usk(*st.network(), &right, 0);
         let wrong_seed = import(&mut st, &usk, derived_from(&wrong, 0, None));
         let store = KeyStore::from_parts(vec![right, wrong], vec![]);
         assert!(matches!(
@@ -537,12 +538,7 @@ mod tests {
     fn a_legacy_sapling_address_of_zcashd_spends_only_with_its_own_key() {
         let mut st = wallet();
         let seed = seed(1);
-        let parent = UnifiedSpendingKey::from_seed(
-            st.network(),
-            seed.bytes().expose_secret(),
-            AccountId::try_from(0x7FFF_FFFF).unwrap(),
-        )
-        .unwrap();
+        let parent = usk(*st.network(), &seed, 0x7FFF_FFFF);
         let key = parent
             .sapling()
             .unwrap()
@@ -566,7 +562,7 @@ mod tests {
     fn a_sapling_account_of_a_seed_spends_with_its_own_key_or_with_the_seed() {
         let mut st = wallet();
         let seed = seed(1);
-        let usk = only_sapling(&first_usk(&st, &seed));
+        let usk = only_sapling(&usk(*st.network(), &seed, 0));
         let account = import(&mut st, &usk, derived_from(&seed, 0, None));
         let key = usk.sapling().unwrap().clone();
 
@@ -586,7 +582,7 @@ mod tests {
     fn an_account_with_an_orchard_key_and_a_seed_does_not_spend_with_a_sapling_key() {
         let mut st = wallet();
         let seed = seed(1);
-        let usk = first_usk(&st, &seed);
+        let usk = usk(*st.network(), &seed, 0);
         let account = import(&mut st, &usk, derived_from(&seed, 0, None));
         let store = KeyStore::from_parts(vec![], vec![usk.sapling().unwrap().clone()]);
         assert!(matches!(
@@ -648,10 +644,10 @@ mod tests {
         .unwrap();
         let config = WalletConfig::read(Some(dir.path())).unwrap();
 
-        let usk = first_usk(&st, &own);
-        let of_mnemonic = import(&mut st, &usk, derived_from(&own, 0, None));
-        let usk = first_usk(&st, &seed(1));
-        let of_seed = import(&mut st, &usk, derived_from(&seed(1), 0, None));
+        let key = usk(*st.network(), &own, 0);
+        let of_mnemonic = import(&mut st, &key, derived_from(&own, 0, None));
+        let key = usk(*st.network(), &seed(1), 0);
+        let of_seed = import(&mut st, &key, derived_from(&seed(1), 0, None));
         let of_key = import(&mut st, &sapling_usk(9), IMPORTED_KEY);
 
         for (id, account, others) in [
