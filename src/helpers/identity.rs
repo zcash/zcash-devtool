@@ -107,6 +107,18 @@ mod tests {
         assert_eq!(plaintext, b"secret");
     }
 
+    #[test]
+    fn a_new_identity_file_gets_its_parent_directories() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory
+            .path()
+            .join("a")
+            .join("wallet")
+            .join("identity.txt");
+        recipients_for_identity_file(path.to_str().unwrap().to_owned(), "a test").unwrap();
+        assert!(path.is_file());
+    }
+
     #[cfg(unix)]
     #[test]
     fn only_the_owner_can_access_a_new_identity_file() {
