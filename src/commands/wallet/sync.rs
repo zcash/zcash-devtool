@@ -92,14 +92,29 @@ impl Command {
         let mut db_data =
             open_wallet_db(wallet_dir.as_ref(), params, SystemClock, UnwrapErr(SysRng))?;
         let mut db_cache = FsBlockDb::for_path(fsblockdb_root).map_err(error::Error::from)?;
-        let mut client = self.connection.connect(params, wallet_dir.as_ref()).await?;
+        let Some(mut client) = shutdown
+            .interruptible(self.connection.connect(params, wallet_dir.as_ref()))
+            .await
+            .transpose()?
+        else {
+            return Ok(());
+        };
 
         // A threshold wallet whose policy this wallet accepted gets its wallet account
         // before the scan, so that this run finds its coins. The scan of the other
         // accounts needs no policy account, so it runs even if registration fails.
-        if let Err(error) =
-            ensure_policy_accounts(&mut db_data, params, &client, wallet_dir.as_ref()).await
-        {
+        let Some(registration) = shutdown
+            .interruptible(ensure_policy_accounts(
+                &mut db_data,
+                params,
+                &client,
+                wallet_dir.as_ref(),
+            ))
+            .await
+        else {
+            return Ok(());
+        };
+        if let Err(error) = registration {
             eprintln!(
                 "Warning: cannot register the accepted threshold wallets: {error:#}. `wallet sync` goes on without them, so `wallet balance` does not show their coins."
             );
@@ -126,7 +141,13 @@ impl Command {
 
         // 1) Download note commitment tree data from lightwalletd
         // 2) Pass the commitment tree data to the database.
-        update_subtree_roots(&mut client, &mut db_data).await?;
+        let Some(()) = shutdown
+            .interruptible(update_subtree_roots(&mut client, &mut db_data))
+            .await
+            .transpose()?
+        else {
+            return Ok(());
+        };
 
         #[allow(clippy::too_many_arguments)]
         async fn running<P: Parameters + zip315::Parameters + Send + 'static>(
@@ -141,7 +162,13 @@ impl Command {
         ) -> Result<bool, anyhow::Error> {
             // 3) Download chain tip metadata from lightwalletd
             // 4) Notify the wallet of the updated chain tip.
-            let (_chain_tip, tip_hash) = update_chain_tip(client, db_data).await?;
+            let Some((_chain_tip, tip_hash)) = shutdown
+                .interruptible(update_chain_tip(client, db_data))
+                .await
+                .transpose()?
+            else {
+                return Ok(false);
+            };
 
             // The wallet's `update_chain_tip` intentionally does nothing when the
             // reported tip is below our maximum scanned height: it leaves reorg
@@ -192,7 +219,19 @@ impl Command {
                     account_id,
                     BlockHeight::from(0),
                 );
-                refresh_utxos(params, client, db_data, account_id, BlockHeight::from(0)).await?;
+                let Some(()) = shutdown
+                    .interruptible(refresh_utxos(
+                        params,
+                        client,
+                        db_data,
+                        account_id,
+                        BlockHeight::from(0),
+                    ))
+                    .await
+                    .transpose()?
+                else {
+                    return Ok(false);
+                };
             }
 
             // 5) Get the suggested scan ranges from the wallet database
@@ -223,27 +262,32 @@ impl Command {
                     Some(scan_range) if scan_range.priority() == ScanPriority::Verify => {
                         // Download the blocks in `scan_range` into the block source,
                         // overwriting any existing blocks in this range.
-                        let block_meta = download_blocks(
-                            client,
-                            fsblockdb_root,
-                            db_cache,
-                            scan_range,
-                            shutdown,
-                            #[cfg(feature = "tui")]
-                            tui_handle,
-                        )
-                        .await?;
-
-                        if shutdown.requested() {
+                        let Some(block_meta) = shutdown
+                            .interruptible(download_blocks(
+                                client,
+                                fsblockdb_root,
+                                db_cache,
+                                scan_range,
+                                #[cfg(feature = "tui")]
+                                tui_handle,
+                            ))
+                            .await
+                            .transpose()?
+                        else {
                             return Ok(false);
-                        }
+                        };
 
-                        let chain_state = download_chain_state(
-                            client,
-                            params,
-                            scan_range.block_range().start - 1,
-                        )
-                        .await?;
+                        let Some(chain_state) = shutdown
+                            .interruptible(download_chain_state(
+                                client,
+                                params,
+                                scan_range.block_range().start - 1,
+                            ))
+                            .await
+                            .transpose()?
+                        else {
+                            return Ok(false);
+                        };
 
                         // Scan the downloaded blocks and check for scanning errors that
                         // indicate the wallet's chain tip is out of sync with blockchain
@@ -326,24 +370,32 @@ impl Command {
                 })
             }) {
                 // Download the blocks in `scan_range` into the block source.
-                let block_meta = download_blocks(
-                    client,
-                    fsblockdb_root,
-                    db_cache,
-                    &scan_range,
-                    shutdown,
-                    #[cfg(feature = "tui")]
-                    tui_handle,
-                )
-                .await?;
-
-                if shutdown.requested() {
+                let Some(block_meta) = shutdown
+                    .interruptible(download_blocks(
+                        client,
+                        fsblockdb_root,
+                        db_cache,
+                        &scan_range,
+                        #[cfg(feature = "tui")]
+                        tui_handle,
+                    ))
+                    .await
+                    .transpose()?
+                else {
                     return Ok(false);
-                }
+                };
 
-                let chain_state =
-                    download_chain_state(client, params, scan_range.block_range().start - 1)
-                        .await?;
+                let Some(chain_state) = shutdown
+                    .interruptible(download_chain_state(
+                        client,
+                        params,
+                        scan_range.block_range().start - 1,
+                    ))
+                    .await
+                    .transpose()?
+                else {
+                    return Ok(false);
+                };
 
                 // Scan the downloaded blocks.
                 let scan_ranges_updated = scan_blocks(
@@ -379,7 +431,13 @@ impl Command {
 
             if enhance {
                 info!("Servicing transaction data requests");
-                super::enhance::run_enhance(client, params, db_data).await?;
+                let Some(()) = shutdown
+                    .interruptible(super::enhance::run_enhance(client, params, db_data))
+                    .await
+                    .transpose()?
+                else {
+                    return Ok(false);
+                };
             }
 
             // Scanning can add ranges, such as `FoundNote` ranges, that this pass did not
@@ -594,12 +652,31 @@ fn delete_block_files_above(fsblockdb_root: &Path, height: BlockHeight) {
     }
 }
 
+/// Downloads the blocks of a scan range to the block cache.
+///
+/// # Preconditions
+/// The block cache directory exists.
+///
+/// # Inputs
+/// - `client`: the connection to the server.
+/// - `fsblockdb_root`: the directory that contains the block cache.
+/// - `db_cache`: the metadata database of the block cache.
+/// - `scan_range`: the blocks to download.
+/// - `tui_handle`: the display that shows the progress, if there is one.
+///
+/// # Outputs
+/// The metadata of each downloaded block. Returns an error if the request fails, or if the
+/// function cannot write to the block cache.
+///
+/// # Side effects
+/// Sends one request to the server. Writes one file for each block, and then writes the metadata
+/// of all blocks. If the caller drops the future early, the files stay without metadata. The next
+/// download of the same blocks replaces the files.
 async fn download_blocks(
     client: &mut CompactTxStreamerClient<Channel>,
     fsblockdb_root: &Path,
     db_cache: &FsBlockDb,
     scan_range: &ScanRange,
-    shutdown: &mut ShutdownListener,
     #[cfg(feature = "tui")] tui_handle: Option<&defrag::AppHandle>,
 ) -> Result<Vec<BlockMeta>, anyhow::Error> {
     info!("Fetching {}", scan_range);
@@ -651,17 +728,7 @@ async fn download_blocks(
 
             Ok(meta)
         });
-    tokio::pin!(block_meta_stream);
-
-    let mut block_meta = vec![];
-    while let Some(block) = block_meta_stream.try_next().await? {
-        block_meta.push(block);
-
-        if shutdown.requested() {
-            // Stop fetching blocks; we will exit once we return.
-            break;
-        }
-    }
+    let block_meta: Vec<BlockMeta> = block_meta_stream.try_collect().await?;
 
     db_cache
         .write_block_metadata(&block_meta)
@@ -951,4 +1018,58 @@ async fn refresh_utxos<P: Parameters + zip315::Parameters>(
     }
 
     Ok(())
+}
+
+// `Tui::new` needs a terminal, which a test run may not have.
+#[cfg(all(test, not(feature = "tui")))]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::{
+        config::WalletConfig,
+        data::{Network, init_dbs},
+        remote::{
+            ConnectionMode, Servers,
+            testing::{Response, StalledServer},
+        },
+    };
+
+    #[tokio::test]
+    async fn when_the_user_requests_shutdown_during_a_stalled_request_sync_returns() {
+        let wallet = tempfile::tempdir().unwrap();
+        let wallet_dir = Some(wallet.path().to_str().unwrap().to_owned());
+        init_dbs(Network::Main, wallet_dir.as_ref()).unwrap();
+        WalletConfig::init_without_mnemonic(
+            wallet_dir.as_ref(),
+            BlockHeight::from_u32(500_000),
+            Network::Main,
+        )
+        .unwrap();
+
+        let server = StalledServer::start(Response::Nothing).await;
+        let command = Command {
+            connection: ConnectionArgs {
+                server: Servers::parse(&server.address).unwrap(),
+                connection: ConnectionMode::Direct,
+                disable_tor: false,
+            },
+            enhance: false,
+        };
+        let (signal_tx, signal_rx) = tokio::sync::oneshot::channel();
+        let request_shutdown = async {
+            server.request_received.await.unwrap();
+            signal_tx.send(()).unwrap();
+        };
+
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                command.run(ShutdownListener::from_signal(signal_rx), wallet_dir),
+                request_shutdown,
+            )
+        })
+        .await
+        .expect("sync returns soon after the shutdown request");
+        result.unwrap();
+    }
 }

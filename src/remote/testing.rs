@@ -3,6 +3,7 @@
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::oneshot,
 };
 
 const CLIENT_PREFACE_LENGTH: usize = 24;
@@ -27,6 +28,15 @@ pub(crate) enum Response {
 pub(crate) struct StalledServer {
     /// The `host:port` of the server.
     pub(crate) address: String,
+    /// Receives a value when the first request arrives.
+    #[cfg_attr(
+        feature = "tui",
+        expect(
+            dead_code,
+            reason = "only a test without the `tui` feature reads the field"
+        )
+    )]
+    pub(crate) request_received: oneshot::Receiver<()>,
 }
 
 impl StalledServer {
@@ -40,16 +50,25 @@ impl StalledServer {
     pub(crate) async fn start(response: Response) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
+        let (request_tx, request_received) = oneshot::channel();
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await?;
-            serve(stream, response).await
+            serve(stream, response, request_tx).await
         });
-        Self { address }
+        Self {
+            address,
+            request_received,
+        }
     }
 }
 
 /// Reads frames from `stream` until the client closes it, and sends `response` to each request.
-async fn serve(mut stream: TcpStream, response: Response) -> std::io::Result<()> {
+async fn serve(
+    mut stream: TcpStream,
+    response: Response,
+    request_tx: oneshot::Sender<()>,
+) -> std::io::Result<()> {
+    let mut request_tx = Some(request_tx);
     stream.write_all(&EMPTY_SETTINGS).await?;
     stream.read_exact(&mut [0; CLIENT_PREFACE_LENGTH]).await?;
     loop {
@@ -59,25 +78,29 @@ async fn serve(mut stream: TcpStream, response: Response) -> std::io::Result<()>
         let length = u32::from_be_bytes([0, l0, l1, l2]);
         stream.read_exact(&mut vec![0; length as usize]).await?;
 
-        if kind == HEADERS_FRAME
-            && let Response::HeadersOnly = response
-        {
-            const END_HEADERS: u8 = 4;
-            let [s0, s1, s2, s3] = stream_id;
-            stream
-                .write_all(&[
-                    0,
-                    0,
-                    1,
-                    HEADERS_FRAME,
-                    END_HEADERS,
-                    s0,
-                    s1,
-                    s2,
-                    s3,
-                    STATUS_OK,
-                ])
-                .await?;
+        if kind == HEADERS_FRAME {
+            if let Response::HeadersOnly = response {
+                const END_HEADERS: u8 = 4;
+                let [s0, s1, s2, s3] = stream_id;
+                stream
+                    .write_all(&[
+                        0,
+                        0,
+                        1,
+                        HEADERS_FRAME,
+                        END_HEADERS,
+                        s0,
+                        s1,
+                        s2,
+                        s3,
+                        STATUS_OK,
+                    ])
+                    .await?;
+            }
+            if let Some(request_tx) = request_tx.take() {
+                // A test that does not wait for the request drops the receiver.
+                let _ = request_tx.send(());
+            }
         }
     }
 }

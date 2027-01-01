@@ -330,7 +330,17 @@ impl ShutdownListener {
             }
             let _ = signal_tx.send(());
         });
+        Self::from_signal(signal_rx)
+    }
 
+    /// Creates a listener for a shutdown request from `signal_rx`.
+    ///
+    /// - Preconditions: None.
+    /// - Inputs: `signal_rx` receives a value when the user requests a shutdown. If the sender
+    ///   of `signal_rx` is dropped, the listener reports a shutdown request.
+    /// - Outputs: the listener.
+    /// - Side effects: None.
+    fn from_signal(signal_rx: tokio::sync::oneshot::Receiver<()>) -> Self {
         #[cfg(feature = "tui")]
         let (tui_tx, tui_rx) = tokio::sync::oneshot::channel();
 
@@ -364,5 +374,80 @@ impl ShutdownListener {
             // If either has been triggered, then a shutdown has been requested.
             _ => true,
         }
+    }
+
+    /// Waits until the user requests a shutdown.
+    ///
+    /// - Preconditions: None. The caller can call this method again after it returns.
+    /// - Inputs: None.
+    /// - Outputs: None. The method returns immediately if the user already requested a shutdown.
+    /// - Side effects: None.
+    async fn wait(&mut self) {
+        // A receiver that already gave its value panics if a caller waits for that receiver again.
+        if self.requested() {
+            return;
+        }
+
+        #[cfg(feature = "tui")]
+        tokio::select! {
+            _ = &mut self.signal_rx => {}
+            _ = &mut self.tui_rx => {}
+        }
+        #[cfg(not(feature = "tui"))]
+        let _ = (&mut self.signal_rx).await;
+    }
+
+    /// Runs `work` until it completes or the user requests a shutdown.
+    ///
+    /// - Preconditions: the caller accepts that `work` can stop at any of its `await` points.
+    /// - Inputs: `work` is the future to run.
+    /// - Outputs: the output of `work`, or `None` if the user requested a shutdown first.
+    /// - Side effects: those of `work`. After a shutdown request, the method drops `work`. If
+    ///   the user requested the shutdown before the call, `work` does not start.
+    async fn interruptible<T>(&mut self, work: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            () = self.wait() => None,
+            output = work => Some(output),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ShutdownListener;
+
+    #[tokio::test]
+    async fn when_no_shutdown_is_requested_work_completes() {
+        let (_signal_tx, signal_rx) = tokio::sync::oneshot::channel();
+        let mut shutdown = ShutdownListener::from_signal(signal_rx);
+        assert_eq!(shutdown.interruptible(async { 1 }).await, Some(1));
+        assert!(!shutdown.requested());
+    }
+
+    #[tokio::test]
+    async fn after_a_shutdown_interrupts_work_the_listener_still_reports_the_shutdown() {
+        let (signal_tx, signal_rx) = tokio::sync::oneshot::channel();
+        let mut shutdown = ShutdownListener::from_signal(signal_rx);
+        let (output, ()) = tokio::join!(
+            shutdown.interruptible(std::future::pending::<()>()),
+            async { signal_tx.send(()).unwrap() },
+        );
+        assert_eq!(output, None);
+        assert!(shutdown.requested());
+        assert_eq!(shutdown.interruptible(async { 1 }).await, None);
+    }
+
+    #[cfg(feature = "tui")]
+    #[tokio::test]
+    async fn when_the_user_quits_the_tui_work_stops() {
+        let (_signal_tx, signal_rx) = tokio::sync::oneshot::channel();
+        let mut shutdown = ShutdownListener::from_signal(signal_rx);
+        let quit = shutdown.tui_quit_signal();
+        let (output, ()) = tokio::join!(
+            shutdown.interruptible(std::future::pending::<()>()),
+            async { quit.send(()).unwrap() },
+        );
+        assert_eq!(output, None);
     }
 }
