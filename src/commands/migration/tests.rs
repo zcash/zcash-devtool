@@ -1,6 +1,8 @@
 //! Tests that drive a migration through the functions of the `migration` commands, against the
 //! `zcash_client_backend` test wallet.
 
+use std::collections::VecDeque;
+
 use clap::Parser;
 
 use zcash_client_backend::data_api::{
@@ -22,7 +24,7 @@ use zcash_pool_migration::{
     pools::crossing::{OrchardToIronwood, SaplingToIronwood},
     state::AdvanceStep,
 };
-use zcash_primitives::block::BlockHash;
+use zcash_primitives::{block::BlockHash, transaction::Transaction};
 use zcash_protocol::{
     ShieldedPool,
     consensus::{BlockHeight, NetworkUpgrade, Parameters as _, ZIP212_GRACE_PERIOD},
@@ -38,7 +40,7 @@ use crate::{
 use super::{
     Command,
     account::{ChainView, MigrationAccount, wallet_db},
-    advance::{SigningStep, next_step, prove, record_broadcast, sign},
+    advance::{BroadcastServer, SigningStep, Submission, broadcast, next_step, prove, sign},
     commit::build_signed,
     crossing::{WalletCrossing, command_line},
     lock::{LockError, MigrationLock},
@@ -109,6 +111,41 @@ fn commit<C: WalletCrossing>(st: &mut State) -> MigrationState<C> {
     state
 }
 
+/// A server that gives prepared answers.
+struct TestServer {
+    /// The answers to the requests for the chain tip, in order. The server does not answer a
+    /// request for which this queue holds `None` or nothing.
+    tips: VecDeque<Option<BlockHeight>>,
+    /// The answer to each transaction.
+    answer: Submission,
+    /// The transactions that the server received.
+    received: Vec<Transaction>,
+}
+
+impl TestServer {
+    fn new(tips: impl IntoIterator<Item = Option<BlockHeight>>, answer: Submission) -> Self {
+        Self {
+            tips: tips.into_iter().collect(),
+            answer,
+            received: vec![],
+        }
+    }
+}
+
+impl BroadcastServer for TestServer {
+    async fn tip(&mut self) -> anyhow::Result<BlockHeight> {
+        self.tips
+            .pop_front()
+            .flatten()
+            .ok_or_else(|| anyhow::anyhow!("the server does not answer"))
+    }
+
+    async fn submit(&mut self, tx: &Transaction) -> anyhow::Result<Submission> {
+        self.received.push(tx.clone());
+        Ok(self.answer.clone())
+    }
+}
+
 fn scan_empty_blocks(st: &mut State, count: usize) {
     let heights = (0..count)
         .map(|_| st.generate_empty_block().0)
@@ -136,12 +173,17 @@ fn ironwood_values(st: &State) -> Vec<u64> {
 
 /// Runs the steps of `migration advance` until the migration is complete, and mines each
 /// transaction that a step broadcasts. Returns the number of transactions that a step built.
-fn drive_to_completion<C: WalletCrossing>(st: &mut State) -> usize {
+///
+/// The server rejects the first transaction that it receives, and then does not answer a request
+/// for its chain tip. The function checks that the engine does not offer the transaction again
+/// until the wallet is scanned to the tip that the server reported before the rejection.
+async fn drive_to_completion<C: WalletCrossing>(st: &mut State) -> usize {
     let params = *st.network();
     let account = account(st);
     let usk = st.test_account().unwrap().usk().clone();
     let mut built = 0;
     let mut blocks = 0;
+    let mut rejected = false;
     while blocks < MAX_BLOCKS {
         let conn = st.wallet_mut().conn_mut();
         let chain = ChainView::read(&wallet_db(params, conn)).unwrap();
@@ -164,10 +206,31 @@ fn drive_to_completion<C: WalletCrossing>(st: &mut State) -> usize {
                     built += 1;
                 }
             }
+            AdvanceStep::Broadcast { id } if !rejected => {
+                let answer = Submission::Rejected {
+                    code: -25,
+                    reason: "a test rejection".to_owned(),
+                };
+                let mut server = TestServer::new([Some(chain.scanned + 1), None], answer);
+                let error = broadcast(&mut server, params, conn, &account, &mut state, *id)
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("a test rejection"), "{error}");
+
+                let (advance, _) = next_step::<C, _>(params, conn, &account, chain)
+                    .unwrap()
+                    .expect("a migration is in progress");
+                assert!(matches!(advance.step(), AdvanceStep::Reevaluate));
+                rejected = true;
+                scan_empty_blocks(st, 1);
+                blocks += 1;
+            }
             AdvanceStep::Broadcast { id } => {
-                let tx = C::take_for_broadcast(params, conn, account.id, &state, *id).unwrap();
-                record_broadcast(params, conn, &account, &mut state, *id).unwrap();
-                let (h, _) = st.generate_next_block_from_tx(1, &tx);
+                let mut server = TestServer::new([Some(chain.scanned)], Submission::Accepted);
+                broadcast(&mut server, params, conn, &account, &mut state, *id)
+                    .await
+                    .unwrap();
+                let (h, _) = st.generate_next_block_from_tx(1, &server.received[0]);
                 st.scan_cached_blocks(h, 1);
                 blocks += 1;
             }
@@ -182,8 +245,8 @@ fn drive_to_completion<C: WalletCrossing>(st: &mut State) -> usize {
     panic!("the migration is not complete after {blocks} blocks");
 }
 
-#[test]
-fn a_sapling_migration_runs_to_completion() {
+#[tokio::test]
+async fn a_sapling_migration_runs_to_completion() {
     let mut st = funded::<SaplingPoolTester>(nu8_network());
     let committed = commit::<SaplingToIronwood>(&mut st);
     let planned = committed
@@ -193,14 +256,17 @@ fn a_sapling_migration_runs_to_completion() {
         .count();
     assert!(planned > 0, "the transfer spends a note that is not mined");
 
-    assert_eq!(drive_to_completion::<SaplingToIronwood>(&mut st), planned);
+    assert_eq!(
+        drive_to_completion::<SaplingToIronwood>(&mut st).await,
+        planned
+    );
 
     let crossed = committed.crossing_values().iter().map(|v| v.into_u64());
     assert_eq!(ironwood_values(&st), crossed.collect::<Vec<_>>());
 }
 
-#[test]
-fn an_orchard_migration_runs_to_completion() {
+#[tokio::test]
+async fn an_orchard_migration_runs_to_completion() {
     let mut st = funded::<OrchardPoolTester>(ironwood_active_network());
     let committed = commit::<OrchardToIronwood>(&mut st);
     assert!(
@@ -210,7 +276,7 @@ fn an_orchard_migration_runs_to_completion() {
             .all(|tx| tx.state() == MigrationTxState::Signed)
     );
 
-    assert_eq!(drive_to_completion::<OrchardToIronwood>(&mut st), 0);
+    assert_eq!(drive_to_completion::<OrchardToIronwood>(&mut st).await, 0);
 
     let crossed = committed.crossing_values().iter().map(|v| v.into_u64());
     assert_eq!(ironwood_values(&st), crossed.collect::<Vec<_>>());

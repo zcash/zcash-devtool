@@ -3,7 +3,11 @@ use clap::Args;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use rusqlite::Connection;
 
-use zcash_client_backend::proto::service;
+use tonic::transport::Channel;
+
+use zcash_client_backend::proto::service::{
+    self, compact_tx_streamer_client::CompactTxStreamerClient,
+};
 use zcash_keys::keys::UnifiedSpendingKey;
 use zcash_pool_migration::{
     engine::{
@@ -15,6 +19,7 @@ use zcash_pool_migration::{
     state::{AdvanceStep, ProveTarget, StepKind},
     wallet::WalletMigration,
 };
+use zcash_primitives::transaction::Transaction;
 use zcash_protocol::{
     TxId,
     consensus::{BlockHeight, Parameters},
@@ -23,8 +28,7 @@ use zcash_protocol::{
 };
 
 use crate::{
-    config::WalletConfig, data::Network, error, remote::ConnectionArgs,
-    wallet_db::open_wallet_connection,
+    config::WalletConfig, error, remote::ConnectionArgs, wallet_db::open_wallet_connection,
 };
 
 use super::{
@@ -235,27 +239,106 @@ where
     Ok(())
 }
 
-/// Records that a server accepted the transaction `id`.
+/// The answer of a server to a transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Submission {
+    Accepted,
+    Rejected { code: i32, reason: String },
+}
+
+/// A server that can broadcast the transactions of a migration.
+pub(super) trait BroadcastServer {
+    /// Asks the server for the height of its chain tip.
+    ///
+    /// - Preconditions: none.
+    /// - Inputs: none.
+    /// - Outputs: the height. An error if the server does not answer.
+    /// - Side effects: one request to the server.
+    async fn tip(&mut self) -> anyhow::Result<BlockHeight>;
+
+    /// Sends a transaction to the server.
+    ///
+    /// - Preconditions: none.
+    /// - Inputs: `tx` is the transaction.
+    /// - Outputs: the answer of the server. An error if the server does not answer, in which case
+    ///   it is not known whether the server accepted the transaction.
+    /// - Side effects: one request to the server.
+    async fn submit(&mut self, tx: &Transaction) -> anyhow::Result<Submission>;
+}
+
+impl BroadcastServer for CompactTxStreamerClient<Channel> {
+    async fn tip(&mut self) -> anyhow::Result<BlockHeight> {
+        let tip = self
+            .get_latest_block(service::ChainSpec::default())
+            .await?
+            .into_inner();
+        Ok(BlockHeight::from_u32(u32::try_from(tip.height)?))
+    }
+
+    async fn submit(&mut self, tx: &Transaction) -> anyhow::Result<Submission> {
+        let mut raw_tx = service::RawTransaction::default();
+        tx.write(&mut raw_tx.data)?;
+        let response = self.send_transaction(raw_tx).await?.into_inner();
+        Ok(match response.error_code {
+            0 => Submission::Accepted,
+            code => Submission::Rejected {
+                code,
+                reason: response.error_message,
+            },
+        })
+    }
+}
+
+/// Broadcasts the proved transaction `id`, and stores the outcome.
 ///
-/// - Preconditions: a server accepted the transaction that [`WalletCrossing::take_for_broadcast`]
-///   returned for `id`.
-/// - Inputs: `params` is the network of the wallet, and `conn` is a connection to its database.
-/// - Outputs: none. An error if the database cannot be written.
-/// - Side effects: stores the migration.
-pub(super) fn record_broadcast<C, P>(
+/// - Preconditions: [`next_step`] returned `state` with a step to broadcast `id`. The caller holds
+///   the [`MigrationLock`] of the wallet since before that call.
+/// - Inputs: `server` is the server, `params` is the network of the wallet, and `conn` is a
+///   connection to its database.
+/// - Outputs: the transaction ID. [`error::Error::SendFailed`] if the server rejects the
+///   transaction. Another error if the server does not answer, or if the database cannot be
+///   written.
+/// - Side effects:
+///   - Records the transaction in the wallet as sent, then sends it to the server. If the server
+///     does not answer, the next run of the command sends the same transaction again.
+///   - Stores a rejection with the chain tip of the server. The migration engine does not offer
+///     the transaction again until the wallet is scanned to that height.
+pub(super) async fn broadcast<C, P, S>(
+    server: &mut S,
     params: P,
     conn: &mut Connection,
     account: &MigrationAccount,
     state: &mut MigrationState<C>,
     id: MigrationTransferId,
-) -> anyhow::Result<()>
+) -> anyhow::Result<TxId>
 where
     C: WalletCrossing,
-    P: Parameters,
+    P: Parameters + Copy,
+    S: BroadcastServer,
 {
-    state.mark_broadcast(id);
-    C::store(params, conn, account.id)?.replace_migration(state)?;
-    Ok(())
+    // Ask for the tip before sending, so that a rejection can be stored even if the server does
+    // not answer again.
+    let tip = server.tip().await?;
+    let tx = C::take_for_broadcast(params, conn, account.id, state, id)?;
+    match server.submit(&tx).await? {
+        Submission::Accepted => {
+            state.mark_broadcast(id);
+            C::store(params, conn, account.id)?.replace_migration(state)?;
+            Ok(tx.txid())
+        }
+        Submission::Rejected { code, reason } => {
+            // The server can have received a block since the first request.
+            let tip = server.tip().await.map_or(tip, |latest| latest.max(tip));
+            state.report_broadcast_failure(id, tip);
+            let stored = C::store(params, conn, account.id)
+                .and_then(|mut store| store.replace_migration(state));
+            let rejection = anyhow::Error::from(error::Error::SendFailed { code, reason });
+            Err(match stored {
+                Ok(()) => rejection,
+                Err(e) => rejection.context(format!("the rejection was not stored: {e}")),
+            })
+        }
+    }
 }
 
 impl Command {
@@ -305,9 +388,9 @@ impl Command {
                 sign(params, &mut conn, &account, &usk, &mut state, *id, step)?;
             }
             AdvanceStep::Broadcast { id } => {
-                let txid = self
-                    .broadcast(params, wallet_dir, &mut conn, &account, &mut state, *id)
-                    .await?;
+                let mut server = self.connection.connect(params, wallet_dir.as_ref()).await?;
+                let txid =
+                    broadcast(&mut server, params, &mut conn, &account, &mut state, *id).await?;
                 println!("Broadcast transaction {}: {txid}", u32::from(*id));
             }
             AdvanceStep::Replan => {
@@ -379,51 +462,5 @@ impl Command {
             )
         })?;
         account.decrypt_spending_key(config, identity)
-    }
-
-    /// Broadcasts the proved transaction `id`, and stores the outcome.
-    ///
-    /// - Preconditions: [`next_step`] returned `state` with a step to broadcast `id`.
-    /// - Inputs: `params` is the network of the wallet, `wallet_dir` is its directory, and `conn`
-    ///   is a connection to its database.
-    /// - Outputs: the transaction ID. An error if the server is not reachable, or if it refuses
-    ///   the transaction.
-    /// - Side effects: sends the transaction to the server. The wallet records the transaction
-    ///   as sent before that, so a failure in between does not lose it: the next run of the
-    ///   command offers the same transaction again.
-    async fn broadcast<C: WalletCrossing>(
-        &self,
-        params: Network,
-        wallet_dir: Option<String>,
-        conn: &mut Connection,
-        account: &MigrationAccount,
-        state: &mut MigrationState<C>,
-        id: MigrationTransferId,
-    ) -> anyhow::Result<TxId> {
-        // Connect first, so that an unreachable server leaves the wallet unchanged.
-        let mut client = self.connection.connect(params, wallet_dir.as_ref()).await?;
-
-        let tx = C::take_for_broadcast(params, conn, account.id, state, id)?;
-        let mut raw_tx = service::RawTransaction::default();
-        tx.write(&mut raw_tx.data)?;
-        let response = client.send_transaction(raw_tx).await?.into_inner();
-        if response.error_code == 0 {
-            record_broadcast(params, conn, account, state, id)?;
-            return Ok(tx.txid());
-        }
-
-        // The engine withholds the transaction until the wallet has scanned to the tip at which
-        // the server refused it.
-        let tip = client
-            .get_latest_block(service::ChainSpec::default())
-            .await?
-            .into_inner();
-        state.report_broadcast_failure(id, BlockHeight::from_u32(u32::try_from(tip.height)?));
-        C::store(params, conn, account.id)?.replace_migration(state)?;
-        Err(error::Error::SendFailed {
-            code: response.error_code,
-            reason: response.error_message,
-        }
-        .into())
     }
 }
