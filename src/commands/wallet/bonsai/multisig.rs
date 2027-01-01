@@ -93,6 +93,7 @@ pub(crate) mod testing {
         Registration, register,
         tests::{birthday_height, wallet_with_one_account},
     };
+    pub(crate) use super::keys::address;
     pub(crate) use super::messages::tests::vector_policy;
 }
 

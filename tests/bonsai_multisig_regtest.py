@@ -279,6 +279,11 @@ def run(args, directory, services):
         assert account["total"] == shown["value"], (account, shown)
         assert account["pq_spendable"] == 0, account
         assert account["threshold_wallets"] == [shown], account
+        # `list-addresses` shows the addresses of the policy for that account.
+        listed = wallet(name, "list-addresses", shown["account"]).stdout
+        assert f"Address 0: {threshold_address}" in listed, listed
+        listed = wallet(name, "list-addresses", shown["account"], "--receiver", "pq").stdout
+        assert f"Receiver(pq): {threshold_address}" in listed.splitlines(), listed
         line, = (
             line for line in wallet(name, "balance").stdout.splitlines()
             if line.startswith("Threshold wallet ")
