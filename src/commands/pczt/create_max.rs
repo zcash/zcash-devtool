@@ -13,22 +13,19 @@ use zcash_address::ZcashAddress;
 use zcash_client_backend::{
     data_api::{
         Account as _, MaxSpendMode,
-        wallet::{
-            ConfirmationsPolicy, create_pczt_from_proposal, input_selection::LockedInputPolicy,
-            propose_send_max_transfer,
-        },
+        wallet::{ConfirmationsPolicy, create_pczt_from_proposal},
     },
-    fees::StandardFeeRule,
-    proposal::MaxTransactionSize,
     wallet::OvkPolicy,
 };
 use zcash_client_sqlite::util::SystemClock;
-use zcash_protocol::{
-    ShieldedPool,
-    memo::{Memo, MemoBytes},
-};
+use zcash_protocol::memo::{Memo, MemoBytes};
 
-use crate::{commands::select_account, config::WalletConfig, error, wallet_db::open_wallet_db};
+use crate::{
+    commands::{select_account, wallet::propose::propose_send_max},
+    config::WalletConfig,
+    error,
+    wallet_db::open_wallet_db,
+};
 
 // Options accepted for the `pczt create-max` command
 #[derive(Debug, Args)]
@@ -81,25 +78,14 @@ impl Command {
         };
 
         // Create the PCZT.
-        let proposal = propose_send_max_transfer(
+        let proposal = propose_send_max(
             &mut db_data,
-            &params,
             account.id(),
-            &[
-                ShieldedPool::Sapling,
-                ShieldedPool::Orchard,
-                ShieldedPool::Ironwood,
-            ],
-            &StandardFeeRule::Zip317,
             recipient,
             memo,
             mode,
             ConfirmationsPolicy::default(),
-            &LockedInputPolicy::Exclude,
-            MaxTransactionSize::ZIP_273_DEFAULT,
-            None,
-        )
-        .map_err(error::Error::SendMax)?;
+        )?;
 
         let pczt = create_pczt_from_proposal(
             &mut db_data,
