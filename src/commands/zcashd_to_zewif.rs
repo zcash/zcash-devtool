@@ -24,6 +24,7 @@ use zewif_zcashd::{
 };
 
 use crate::{
+    commands::wallet::zewif::network_name,
     data::Network,
     helpers::{identity::recipients_for_identity_file, private_file::create_private_file},
     remote::ConnectionArgs,
@@ -219,20 +220,6 @@ fn prompt_passphrase() -> io::Result<SecretVec<u8>> {
         let passphrase = SecretVec::new(line.trim_end_matches(['\r', '\n']).as_bytes().to_vec());
         line.zeroize();
         Ok(passphrase)
-    }
-}
-
-/// Returns the name of a network, as the `--network` option accepts it.
-///
-/// - Preconditions: none.
-/// - Inputs: the network that a ZeWIF document or a zcashd wallet records.
-/// - Outputs: the name.
-/// - Side effects: none.
-fn network_name(network: &zewif::Network) -> &'static str {
-    match network {
-        zewif::Network::Mainnet => "main",
-        zewif::Network::Testnet => "test",
-        zewif::Network::Regtest(_) => "regtest",
     }
 }
 

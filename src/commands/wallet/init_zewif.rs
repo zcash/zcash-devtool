@@ -9,8 +9,8 @@ use crate::{
 };
 
 use super::zewif::{
-    DocumentEnrichments, document_network, fetch_enrichments, import_prepared, min_birthday_height,
-    prepare_document, read_zewif_file,
+    DocumentEnrichments, check_document, document_network, fetch_enrichments, import_prepared,
+    min_birthday_height, prepare_document, read_zewif_file,
 };
 
 // Options accepted for the `init-zewif` command
@@ -86,6 +86,8 @@ impl Command {
                 ));
             }
         };
+
+        check_document(&params, &document)?;
 
         let enrichments = if self.offline {
             DocumentEnrichments::default()

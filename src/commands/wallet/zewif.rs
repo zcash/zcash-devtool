@@ -26,7 +26,7 @@ use zcash_client_sqlite::{
 };
 use zcash_keys::address::TransparentReceiver;
 use zcash_protocol::{
-    consensus::{BlockHeight, NetworkUpgrade, Parameters},
+    consensus::{BlockHeight, NetworkType, NetworkUpgrade, Parameters},
     zip315,
 };
 
@@ -42,6 +42,13 @@ pub(crate) enum ZewifCommandError {
     NoWallets,
     /// The document contains no accounts.
     NoAccounts,
+    /// The document contains a wallet for another network than that of the devtool wallet.
+    NetworkMismatch {
+        /// The network that the document records.
+        document: &'static str,
+        /// The network of the devtool wallet.
+        wallet: &'static str,
+    },
     /// The network the wallet parameters describe has no Sapling activation
     /// height, so no birthday can be constructed for it.
     SaplingActivationUnknown,
@@ -72,6 +79,10 @@ impl fmt::Display for ZewifCommandError {
             ZewifCommandError::NoAccounts => {
                 write!(f, "The ZeWIF document contains no accounts")
             }
+            ZewifCommandError::NetworkMismatch { document, wallet } => write!(
+                f,
+                "The ZeWIF document contains a {document} wallet, but this is a {wallet} wallet"
+            ),
             ZewifCommandError::SaplingActivationUnknown => {
                 write!(f, "Sapling activation height is not set for this network")
             }
@@ -112,6 +123,7 @@ impl std::error::Error for ZewifCommandError {
             ZewifCommandError::RegisterKeys(e) => Some(e),
             ZewifCommandError::NoWallets
             | ZewifCommandError::NoAccounts
+            | ZewifCommandError::NetworkMismatch { .. }
             | ZewifCommandError::SaplingActivationUnknown
             | ZewifCommandError::UnexpectedReport
             | ZewifCommandError::NothingImported { .. } => None,
@@ -138,6 +150,62 @@ pub(crate) fn document_network(
         .first()
         .map(|wallet| wallet.network())
         .ok_or(ZewifCommandError::NoWallets)
+}
+
+/// Returns the name of a network, as the `--network` options accept it.
+///
+/// - Preconditions: none.
+/// - Inputs: the network that a ZeWIF document or a zcashd wallet records.
+/// - Outputs: the name.
+/// - Side effects: none.
+pub(crate) fn network_name(network: &::zewif::Network) -> &'static str {
+    match network {
+        ::zewif::Network::Mainnet => "main",
+        ::zewif::Network::Testnet => "test",
+        ::zewif::Network::Regtest(_) => "regtest",
+    }
+}
+
+/// Checks that a document contains accounts, and that all of its wallets are for the network
+/// of the devtool wallet.
+///
+/// Call this function before [`fetch_enrichments`], which sends the transaction IDs of the
+/// document to a server of that network.
+///
+/// - Preconditions: none.
+/// - Inputs: `params` is the network of the devtool wallet. `document` is the document to
+///   check.
+/// - Outputs: [`ZewifCommandError::NoAccounts`] if the document contains no accounts, and
+///   [`ZewifCommandError::NetworkMismatch`] if a wallet is for another network. The function
+///   does not compare the activation heights of regtest networks. The importer does so.
+/// - Side effects: none.
+pub(crate) fn check_document<P: Parameters>(
+    params: &P,
+    document: &::zewif::Zewif,
+) -> Result<(), ZewifCommandError> {
+    if document
+        .wallets()
+        .iter()
+        .all(|wallet| wallet.accounts().is_empty())
+    {
+        return Err(ZewifCommandError::NoAccounts);
+    }
+    let expected = match params.network_type() {
+        NetworkType::Main => "main",
+        NetworkType::Test => "test",
+        NetworkType::Regtest => "regtest",
+    };
+    document
+        .wallets()
+        .iter()
+        .map(|wallet| network_name(wallet.network()))
+        .find(|name| *name != expected)
+        .map_or(Ok(()), |name| {
+            Err(ZewifCommandError::NetworkMismatch {
+                document: name,
+                wallet: expected,
+            })
+        })
 }
 
 /// The chain state to attach to an account whose document birthday lacked
@@ -1205,6 +1273,82 @@ mod tests {
         assert!(watches(new, &own));
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Writes a document to a file and runs `wallet <command> <file> --view-only` with it.
+    async fn run_command(
+        directory: &Path,
+        command: &str,
+        document: &::zewif::Zewif,
+        options: &[&str],
+    ) -> Result<(), anyhow::Error> {
+        use crate::commands::{Wallet, wallet::Command};
+        use clap::Parser;
+
+        let file = directory.join("document.zewif");
+        std::fs::write(&file, document.to_bytes().unwrap()).unwrap();
+        let wallet_dir = directory.join("wallet");
+        let arguments = [
+            "zcash-devtool",
+            "wallet",
+            "--wallet-dir",
+            wallet_dir.to_str().unwrap(),
+            command,
+            file.to_str().unwrap(),
+            "--view-only",
+        ];
+        match crate::MyOptions::try_parse_from(arguments.iter().chain(options))?.command {
+            Some(crate::Command::Wallet(Wallet {
+                wallet_dir,
+                command: Command::InitZewif(command),
+            })) => command.run(wallet_dir).await,
+            Some(crate::Command::Wallet(Wallet {
+                wallet_dir,
+                command: Command::ImportZewif(command),
+            })) => command.run(wallet_dir).await,
+            other => panic!("unexpected command {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_document_for_another_network_is_an_error_before_any_connection() {
+        let directory = tempfile::tempdir().unwrap();
+        run_command(
+            directory.path(),
+            "init-zewif",
+            &document(vec![ufvk_account("existing")]),
+            &["--offline"],
+        )
+        .await
+        .unwrap();
+
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let address = server.local_addr().unwrap().to_string();
+
+        // The first wallet is for the network of the destination, and the second is not.
+        let mut doc = document(vec![ufvk_account_at("new", 1)]);
+        doc.add_wallet(::zewif::ZewifWallet::new(::zewif::Network::Mainnet));
+        let tx = unmined_transaction_without_expiry();
+        doc.add_transaction(tx.txid(), tx);
+
+        for (command, path) in [
+            ("import-zewif", directory.path().to_owned()),
+            ("init-zewif", directory.path().join("other")),
+        ] {
+            std::fs::create_dir_all(&path).unwrap();
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                run_command(&path, command, &doc, &["--server", &address]),
+            )
+            .await;
+            assert_eq!(
+                server.accept().map(|_| ()).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock,
+                "{command} connected to the server"
+            );
+            assert!(result.unwrap().is_err());
+        }
     }
 
     #[test]
