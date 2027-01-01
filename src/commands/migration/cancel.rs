@@ -17,7 +17,7 @@ use super::{
 #[derive(Debug, Args)]
 pub(crate) struct Command {
     #[command(flatten)]
-    target: MigrationTarget,
+    pub(super) target: MigrationTarget,
 }
 
 impl Command {
@@ -50,6 +50,7 @@ impl Command {
         let outcome = C::cancel(&mut conn, account_id)
             .map_err(|e| anyhow!("cancelling the migration failed: {e:?}"))?;
 
+        println!("Migration: {}", C::LABEL);
         println!(
             "Released the note reservations of {} transaction(s) that were never broadcast.",
             outcome.released().len()

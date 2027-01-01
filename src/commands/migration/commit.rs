@@ -30,7 +30,7 @@ use crate::{
 
 use super::{
     account::{Adapter, MigrationAccount, wallet_db},
-    crossing::{MigrationTarget, SourcePool, WalletCrossing},
+    crossing::{MigrationTarget, SourcePool, WalletCrossing, command_line},
     plan::plan_for_next_block,
     store::InMemoryStore,
 };
@@ -82,11 +82,13 @@ where
 }
 
 /// Converts a failure of the migration engine to the error that the user sees.
-fn commit_error<E: std::fmt::Display>(error: CommitError<E>) -> anyhow::Error {
+fn commit_error<C: WalletCrossing, E: std::fmt::Display>(error: CommitError<E>) -> anyhow::Error {
     match error {
         CommitError::MigrationInProgress => anyhow!(
-            "a migration is already in progress; use `migration status` or `migration \
-             advance`, not `commit`"
+            "a {} migration is already in progress; use `{}` or `{}`, not `commit`",
+            C::LABEL,
+            command_line::<C>("status"),
+            command_line::<C>("advance")
         ),
         other => anyhow!("{other}"),
     }
@@ -126,7 +128,7 @@ where
         &mut UnwrapErr(SysRng),
         ReplanThreshold::DEFAULT,
     )
-    .map_err(commit_error)
+    .map_err(commit_error::<C, _>)
 }
 
 /// Plans and builds a migration for an external signer. No spending key is involved.
@@ -158,7 +160,7 @@ where
         &mut UnwrapErr(SysRng),
         ReplanThreshold::DEFAULT,
     )
-    .map_err(commit_error)
+    .map_err(commit_error::<C, _>)
 }
 
 /// Writes each transaction to `<out_dir>/<id>.pczt`.

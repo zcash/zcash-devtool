@@ -11,14 +11,14 @@ use crate::{
 
 use super::{
     account::{ChainView, wallet_db},
-    crossing::{MigrationTarget, SourcePool, WalletCrossing},
+    crossing::{MigrationTarget, SourcePool, WalletCrossing, command_line},
 };
 
 /// Options accepted for the `migration status` command.
 #[derive(Debug, Args)]
 pub(crate) struct Command {
     #[command(flatten)]
-    target: MigrationTarget,
+    pub(super) target: MigrationTarget,
 }
 
 impl Command {
@@ -44,7 +44,10 @@ impl Command {
         };
 
         let Some(state) = C::load(&conn, account_id)? else {
-            println!("No migration in progress.");
+            println!(
+                "No {} migration in progress. Use `--pool` to select another source pool.",
+                C::LABEL
+            );
             return Ok(());
         };
 
@@ -124,8 +127,8 @@ impl Command {
             println!("Next: nothing -- the migration has reached a terminal status.");
         } else if state.replan_required() {
             println!(
-                "Next: re-plan -- too much of the planned value can never mine (`migration \
-                 advance` will say so)."
+                "Next: re-plan -- too much of the planned value can never mine (`{}` will say so).",
+                command_line::<C>("advance")
             );
         } else if let Some(tx) = statuses.iter().find(|tx| tx.ready()) {
             let action = match tx.action() {
@@ -135,8 +138,9 @@ impl Command {
                 None => "act on",
             };
             println!(
-                "Next: {action} transaction {} (`migration advance`)",
-                u32::from(tx.id())
+                "Next: {action} transaction {} (`{}`)",
+                u32::from(tx.id()),
+                command_line::<C>("advance")
             );
         } else {
             println!("Next: waiting on dependencies, an anchor boundary, or a scheduled height");

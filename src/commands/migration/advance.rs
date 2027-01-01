@@ -29,7 +29,7 @@ use crate::{
 
 use super::{
     account::{Adapter, ChainView, MigrationAccount, wallet_db},
-    crossing::{MigrationTarget, SourcePool, WalletCrossing},
+    crossing::{MigrationTarget, SourcePool, WalletCrossing, command_line},
     store::InMemoryStore,
 };
 
@@ -43,7 +43,7 @@ const REORG_SETTLE_DEPTH: ReorgSettleDepth = ReorgSettleDepth::new(10);
 #[derive(Debug, Args)]
 pub(crate) struct Command {
     #[command(flatten)]
-    target: MigrationTarget,
+    pub(super) target: MigrationTarget,
 
     /// age identity file to decrypt the mnemonic phrase with. Required only when the next step
     /// signs a transaction: to build a transaction of a Sapling migration, or to rebuild an
@@ -141,7 +141,7 @@ where
             }
             ProveOutcome::MarkedUnsatisfiable { replan_required } => {
                 store.replace_migration(state)?;
-                report_unsatisfiable(id, replan_required);
+                report_unsatisfiable::<C>(id, replan_required);
             }
         }
     }
@@ -149,7 +149,7 @@ where
 }
 
 /// Prints that the transaction `id` can never be mined.
-fn report_unsatisfiable(id: u32, replan_required: bool) {
+fn report_unsatisfiable<C: WalletCrossing>(id: u32, replan_required: bool) {
     println!(
         "Transaction {id} can never mine: an input it spends was seen spent elsewhere. It is \
          marked unsatisfiable, along with everything stranded behind it."
@@ -157,7 +157,8 @@ fn report_unsatisfiable(id: u32, replan_required: bool) {
     if replan_required {
         println!(
             "Enough planned value is now unsatisfiable that the migration must be re-planned; \
-             the next `migration advance` will say so."
+             the next `{}` will say so.",
+            command_line::<C>("advance")
         );
     }
 }
@@ -227,7 +228,7 @@ where
              spends, or a pending transaction spends one of them. Sync further and re-run."
         ),
         (BuildOutcome::MarkedUnsatisfiable { replan_required }, _) => {
-            report_unsatisfiable(id, replan_required);
+            report_unsatisfiable::<C>(id, replan_required);
         }
     }
     Ok(())
@@ -273,7 +274,10 @@ impl Command {
 
         let Some((advance, mut state)) = next_step::<C, _>(params, &mut conn, &account, chain)?
         else {
-            println!("No migration in progress.");
+            println!(
+                "No {} migration in progress. Use `--pool` to select another source pool.",
+                C::LABEL
+            );
             return Ok(());
         };
 
@@ -287,14 +291,14 @@ impl Command {
                 transactions,
             )?,
             AdvanceStep::Build { ids } => {
-                let usk = self.spending_key(&account, &mut config, ids)?;
+                let usk = self.spending_key::<C>(&account, &mut config, ids)?;
                 for id in ids {
                     let step = SigningStep::Build;
                     sign(params, &mut conn, &account, &usk, &mut state, *id, step)?;
                 }
             }
             AdvanceStep::Rebuild { id } => {
-                let usk = self.spending_key(&account, &mut config, &[*id])?;
+                let usk = self.spending_key::<C>(&account, &mut config, &[*id])?;
                 let step = SigningStep::Rebuild;
                 sign(params, &mut conn, &account, &usk, &mut state, *id, step)?;
             }
@@ -307,15 +311,17 @@ impl Command {
             AdvanceStep::Replan => {
                 println!(
                     "Too much of this migration's planned value can never mine, so it must be \
-                     re-planned: run `migration cancel`, then `migration commit` to migrate the \
-                     remaining balance."
+                     re-planned: run `{}`, then `{}` to migrate the remaining balance.",
+                    command_line::<C>("cancel"),
+                    command_line::<C>("commit")
                 );
             }
             AdvanceStep::Reevaluate => {
                 println!(
                     "A node rejected a broadcast of one of this migration's transactions, and \
                      this wallet hasn't scanned far enough to say why. Sync to at least the tip \
-                     that node reported, then re-run `migration advance`."
+                     that node reported, then re-run `{}`.",
+                    command_line::<C>("advance")
                 );
             }
             AdvanceStep::Waiting => {
@@ -353,7 +359,7 @@ impl Command {
     /// - Outputs: the key. An error that names `ids` if the user gave no `--identity` option, or
     ///   an error if the wallet cannot decrypt or derive the key.
     /// - Side effects: reads the identity file.
-    fn spending_key(
+    fn spending_key<C: WalletCrossing>(
         &self,
         account: &MigrationAccount,
         config: &mut WalletConfig,
@@ -366,8 +372,8 @@ impl Command {
                 .collect::<Vec<_>>()
                 .join(", ");
             anyhow!(
-                "transaction(s) {ids} must be built and signed; re-run `migration advance` with \
-                 `--identity <IDENTITY>`"
+                "transaction(s) {ids} must be built and signed; re-run `{} --identity <IDENTITY>`",
+                command_line::<C>("advance")
             )
         })?;
         account.decrypt_spending_key(config, identity)

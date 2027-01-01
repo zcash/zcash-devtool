@@ -3,6 +3,8 @@
 //! Implement [`WalletCrossing`] to let the commands migrate from another source pool. The
 //! commands are generic over it, and [`SourcePool`] is how the user selects one.
 
+use std::fmt;
+
 use clap::{Args, ValueEnum};
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use rusqlite::Connection;
@@ -49,6 +51,29 @@ pub(crate) enum SourcePool {
     Sapling,
 }
 
+impl fmt::Display for SourcePool {
+    /// Writes the value of the `--pool` option that selects this pool.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            SourcePool::Orchard => "orchard",
+            SourcePool::Sapling => "sapling",
+        })
+    }
+}
+
+/// Returns the command line that runs a `migration` subcommand for the crossing `C`.
+///
+/// Use this function for each command that a message tells the user to run. Without the `--pool`
+/// option, a command acts on the Orchard migration of the account.
+///
+/// - Preconditions: none.
+/// - Inputs: `subcommand` is the name of the subcommand.
+/// - Outputs: the command line, without the name of the program.
+/// - Side effects: none.
+pub(crate) fn command_line<C: WalletCrossing>(subcommand: &str) -> String {
+    format!("migration {subcommand} --pool {}", C::POOL)
+}
+
 /// The migration that a command acts on.
 #[derive(Debug, Args)]
 pub(crate) struct MigrationTarget {
@@ -64,6 +89,9 @@ pub(crate) struct MigrationTarget {
 pub(crate) trait WalletCrossing: Preparable<Source: WalletSource> {
     /// The name of the crossing in the output of the commands.
     const LABEL: &'static str;
+
+    /// The value of the `--pool` option that selects the crossing.
+    const POOL: SourcePool;
 
     /// The network upgrade from whose activation height on the transactions of the crossing are
     /// valid.
@@ -210,6 +238,8 @@ where
 impl WalletCrossing for OrchardToIronwood {
     const LABEL: &'static str = "Orchard -> Ironwood";
 
+    const POOL: SourcePool = SourcePool::Orchard;
+
     /// NU6.3 activates the Ironwood pool.
     const REQUIRED_UPGRADE: NetworkUpgrade = NetworkUpgrade::Nu6_3;
 
@@ -276,6 +306,8 @@ impl WalletCrossing for OrchardToIronwood {
 
 impl WalletCrossing for SaplingToIronwood {
     const LABEL: &'static str = "Sapling -> Ironwood";
+
+    const POOL: SourcePool = SourcePool::Sapling;
 
     /// The migration engine spends Sapling notes only in version 7 transactions, which NU8
     /// introduces.

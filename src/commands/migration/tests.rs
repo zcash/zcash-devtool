@@ -1,6 +1,8 @@
 //! Tests that drive a migration through the functions of the `migration` commands, against the
 //! `zcash_client_backend` test wallet.
 
+use clap::Parser;
+
 use zcash_client_backend::data_api::{
     Account as _, InputSource, WalletRead as _,
     chain::ChainState,
@@ -29,12 +31,20 @@ use zcash_protocol::{
 };
 
 use super::{
+    Command,
     account::{ChainView, MigrationAccount, wallet_db},
     advance::{SigningStep, next_step, prove, record_broadcast, sign},
     commit::build_signed,
-    crossing::WalletCrossing,
+    crossing::{WalletCrossing, command_line},
     plan::plan,
 };
+
+/// The `migration` command group as a program.
+#[derive(Debug, Parser)]
+struct TestCli {
+    #[command(subcommand)]
+    command: Command,
+}
 
 type State = TestState<BlockCache, TestDb, LocalNetwork>;
 
@@ -220,6 +230,25 @@ fn a_sapling_migration_needs_nu8() {
     );
 }
 
+/// The command line in a message selects the migration that the message is about.
+#[test]
+fn a_command_line_selects_its_crossing() {
+    fn check<C: WalletCrossing>() {
+        for subcommand in ["status", "advance", "cancel"] {
+            let line = command_line::<C>(subcommand);
+            let target = match TestCli::try_parse_from(line.split(' ')).unwrap().command {
+                Command::Status(command) => command.target,
+                Command::Advance(command) => command.target,
+                Command::Cancel(command) => command.target,
+                command => panic!("unexpected command {command:?}"),
+            };
+            assert_eq!(target.pool, C::POOL);
+        }
+    }
+    check::<OrchardToIronwood>();
+    check::<SaplingToIronwood>();
+}
+
 /// Each source pool has its own store, so a migration of one pool neither hides nor blocks a
 /// migration of the other.
 #[test]
@@ -236,7 +265,13 @@ fn a_migration_belongs_to_its_source_pool() {
     let usk = st.test_account().unwrap().usk().clone();
     let conn = st.wallet_mut().conn_mut();
     assert!(OrchardToIronwood::load(conn, account.id).unwrap().is_none());
-    assert!(build_signed::<SaplingToIronwood, _>(params, conn, &account, &usk).is_err());
+    let error = build_signed::<SaplingToIronwood, _>(params, conn, &account, &usk).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("`migration advance --pool sapling`"),
+        "{error}"
+    );
 
     SaplingToIronwood::cancel(conn, account.id).unwrap();
     assert!(SaplingToIronwood::load(conn, account.id).unwrap().is_none());
