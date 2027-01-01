@@ -18,6 +18,7 @@ mod error;
 mod helpers;
 mod remote;
 mod sapling_key;
+mod seed;
 mod socks;
 mod spend_authority;
 mod ui;
