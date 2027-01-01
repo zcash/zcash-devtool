@@ -14,6 +14,35 @@ use zcash_client_backend::{
     tor,
 };
 
+#[cfg(test)]
+pub(crate) mod testing;
+
+/// The longest time to wait for a connection to a server.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest time to wait for a server to start its response to a request.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The time without data from the server, during a request, after which the client sends a ping.
+/// A gRPC server can close a connection on which a client sends pings too often.
+const PING_INTERVAL: Duration = Duration::from_secs(60);
+/// The longest time to wait for the reply to a ping.
+const PING_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Limits how long a client of `endpoint` waits for a server that does not reply.
+///
+/// - Preconditions: None.
+/// - Inputs: `endpoint` is the server to limit.
+/// - Outputs: `endpoint` with the limits. A request fails if the server does not start its
+///   response within [`RESPONSE_TIMEOUT`]. A response that takes longer to complete does not
+///   fail while the server replies to pings.
+/// - Side effects: None.
+fn with_time_limits(endpoint: Endpoint) -> Endpoint {
+    endpoint
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(RESPONSE_TIMEOUT)
+        .http2_keep_alive_interval(PING_INTERVAL)
+        .keep_alive_timeout(PING_TIMEOUT)
+}
+
 /// Identifies the network behind a lightwallet server.
 ///
 /// - Preconditions: None.
@@ -184,7 +213,7 @@ impl Server<'_> {
     pub(crate) async fn connect_direct(&self) -> anyhow::Result<CompactTxStreamerClient<Channel>> {
         info!("Connecting to {}", self);
 
-        let channel = Channel::from_shared(self.endpoint())?;
+        let channel = with_time_limits(Channel::from_shared(self.endpoint())?);
 
         let channel = if self.use_tls() {
             let tls = ClientTlsConfig::new()
@@ -242,9 +271,7 @@ impl Server<'_> {
 
         let uri: Uri = self.endpoint().parse()?;
 
-        let mut endpoint = Endpoint::from(uri.clone())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30));
+        let mut endpoint = with_time_limits(Endpoint::from(uri.clone()));
 
         // Only add TLS for non-.onion addresses (use_tls already checks for this)
         if self.use_tls() {
@@ -349,4 +376,54 @@ pub(crate) async fn tor_client<P: AsRef<Path>>(
     tokio::fs::create_dir_all(&tor_dir).await?;
 
     Ok(tor::Client::create(&tor_dir, |_| {}).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        testing::{Response, StalledServer},
+        *,
+    };
+
+    /// Longer than each limit of a connection. The tests pause the clock, so no test waits this
+    /// long.
+    const LONG_WAIT: Duration = Duration::from_secs(3600);
+
+    async fn connect(server: &StalledServer) -> CompactTxStreamerClient<Channel> {
+        let servers = Servers::parse(&server.address).unwrap();
+        let server = servers.pick(Network::Main).unwrap();
+        server.connect_direct().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn when_the_server_sends_no_response_a_direct_request_fails() {
+        let server = StalledServer::start(Response::Nothing).await;
+        let mut client = connect(&server).await;
+
+        tokio::time::pause();
+        let response = tokio::time::timeout(
+            LONG_WAIT,
+            client.get_tree_state(service::BlockId::default()),
+        )
+        .await
+        .expect("the client gives up");
+        assert!(response.is_err());
+    }
+
+    #[tokio::test]
+    async fn when_the_connection_dies_during_a_stream_the_stream_fails() {
+        let server = StalledServer::start(Response::HeadersOnly).await;
+        let mut client = connect(&server).await;
+        let mut blocks = client
+            .get_block_range(service::BlockRange::default())
+            .await
+            .unwrap()
+            .into_inner();
+
+        tokio::time::pause();
+        let block = tokio::time::timeout(LONG_WAIT, blocks.message())
+            .await
+            .expect("the client gives up");
+        assert!(block.is_err());
+    }
 }

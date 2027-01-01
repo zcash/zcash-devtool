@@ -141,6 +141,7 @@ tui = [
 [dev-dependencies]
 proptest = "1"
 sapling = { package = "sapling-crypto", version = "0.10", features = ["test-dependencies"] }
+tokio = { version = "1.21.0", features = ["io-util", "net", "sync", "test-util", "time"] }
 
 # Replace with crates.io releases when the librustzcash crates have releases with the policy
 # account API: `WalletWrite::import_account_threshold_policy`,
