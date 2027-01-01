@@ -2,7 +2,11 @@ use anyhow::anyhow;
 use clap::{Args, ValueEnum};
 use uuid::Uuid;
 use zcash_client_backend::data_api::{Account, WalletRead};
-use zcash_keys::address::{Address, UnifiedAddress};
+use zcash_keys::{
+    address::{Address, UnifiedAddress},
+    keys::zip273::{PqKeyIndex, zip48::WalletPolicy},
+};
+use zcash_protocol::consensus::Parameters;
 
 use crate::{
     commands::{default_address_request, select_account},
@@ -32,7 +36,8 @@ enum Receiver {
 // Options accepted for the `list-addresses` command
 #[derive(Debug, Args)]
 pub(crate) struct Command {
-    /// The UUID of the account to list addresses for
+    /// The UUID of the account to list addresses for. For the account of a threshold wallet,
+    /// the command lists the address at each key index of the policy
     account_id: Option<Uuid>,
 
     /// Which receiver(s) to emit. May be repeated to emit several. Defaults to
@@ -47,18 +52,44 @@ pub(crate) struct Command {
     display_qr: bool,
 }
 
+/// Returns the addresses of a threshold wallet, in the order of their key indices.
+///
+/// - Inputs: `params` is the network of the wallet, and `policy` is the policy of the
+///   threshold wallet.
+/// - Outputs: for each key index at which every cosigner has a key, the index and the Unified
+///   Address with only the post-quantum receiver of the policy at that index.
+/// - Side effects: none.
+fn policy_addresses<P: Parameters>(params: &P, policy: &WalletPolicy) -> Vec<(PqKeyIndex, String)> {
+    policy
+        .address_indices()
+        .filter_map(|index| {
+            policy.receiver(index).map(|receiver| {
+                let address = UnifiedAddress::from_zip273_receiver(None, receiver, None, None);
+                (index, address.encode(params))
+            })
+        })
+        .collect()
+}
+
+#[cfg(feature = "qr")]
+fn print_qr(address: &str) -> anyhow::Result<()> {
+    let code = QrCode::new(address)?;
+    let qr = code
+        .render::<unicode::Dense1x2>()
+        .dark_color(unicode::Dense1x2::Light)
+        .light_color(unicode::Dense1x2::Dark)
+        .quiet_zone(true)
+        .build();
+    println!("{}", qr);
+    Ok(())
+}
+
 impl Command {
     pub(crate) fn run(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
         let params = get_wallet_network(wallet_dir.as_ref())?;
         let db_data = open_wallet_db(wallet_dir.as_ref(), params, (), ())?;
 
         let account = select_account(&db_data, self.account_id)?;
-        let (ua, _) = account.uivk().default_address(default_address_request(
-            &db_data,
-            &params,
-            account.id(),
-        )?)?;
-
         // An empty `--receiver` list defaults to the unified address, preserving
         // the historical output.
         let receivers = if self.receiver.is_empty() {
@@ -66,6 +97,49 @@ impl Command {
         } else {
             &self.receiver[..]
         };
+
+        // The account of a threshold wallet has no default address. Its addresses are those of
+        // the policy, and a post-quantum receiver is their only receiver.
+        if let Some(policy) = db_data.get_account_threshold_policy(account.id())? {
+            let addresses = policy_addresses(&params, &policy);
+            for receiver in receivers {
+                match receiver {
+                    Receiver::Unified => {
+                        println!("Account {:?}", account.id());
+                        for (index, address) in &addresses {
+                            println!("     Address {}: {address}", index.to_u32());
+                            #[cfg(feature = "qr")]
+                            if self.display_qr {
+                                print_qr(address)?;
+                            }
+                        }
+                    }
+                    Receiver::Transparent => {
+                        for (_, address) in &addresses {
+                            println!("Receiver(transparent): {address}");
+                        }
+                    }
+                    Receiver::Pq => {
+                        for (_, address) in &addresses {
+                            println!("Receiver(pq): {address}");
+                        }
+                    }
+                    Receiver::Sapling => {
+                        return Err(anyhow!("Account address has no sapling receiver"));
+                    }
+                    Receiver::Orchard => {
+                        return Err(anyhow!("Account address has no orchard receiver"));
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        let (ua, _) = account.uivk().default_address(default_address_request(
+            &db_data,
+            &params,
+            account.id(),
+        )?)?;
 
         for receiver in receivers {
             match receiver {
@@ -76,14 +150,7 @@ impl Command {
 
                     #[cfg(feature = "qr")]
                     if self.display_qr {
-                        let code = QrCode::new(ua_str)?;
-                        let ua_qr = code
-                            .render::<unicode::Dense1x2>()
-                            .dark_color(unicode::Dense1x2::Light)
-                            .light_color(unicode::Dense1x2::Dark)
-                            .quiet_zone(true)
-                            .build();
-                        println!("{}", ua_qr);
+                        print_qr(&ua_str)?;
                     }
                 }
                 Receiver::Transparent => {
@@ -147,5 +214,36 @@ impl Command {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zcash_client_backend::data_api::WalletRead;
+    use zcash_protocol::consensus::TEST_NETWORK;
+
+    use super::policy_addresses;
+    use crate::commands::wallet::bonsai::multisig::testing::{
+        Registration, address, register, vector_policy, wallet_with_one_account,
+    };
+
+    #[test]
+    fn the_account_of_a_threshold_wallet_has_the_addresses_of_its_policy() {
+        let (mut wallet, _, birthday) = wallet_with_one_account();
+        let policy = vector_policy();
+        let Registration::Imported(account) = register(&mut wallet, &policy, &birthday).unwrap()
+        else {
+            panic!("the first call adds the policy account");
+        };
+        let stored = wallet
+            .get_account_threshold_policy(account)
+            .unwrap()
+            .unwrap();
+
+        let addresses = policy_addresses(&TEST_NETWORK, &stored);
+        assert_eq!(addresses.len(), policy.address_count());
+        for (index, listed) in addresses {
+            assert_eq!(Some(listed), address(&policy, index));
+        }
     }
 }

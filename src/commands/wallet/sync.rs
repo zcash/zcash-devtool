@@ -31,6 +31,7 @@ use zcash_protocol::{
 
 use crate::{
     ShutdownListener,
+    commands::wallet::bonsai::multisig::ensure_policy_accounts,
     config::get_wallet_network,
     data::{get_block_path, get_blocks_dir, get_db_paths},
     error,
@@ -38,7 +39,6 @@ use crate::{
     wallet_db::open_wallet_db,
 };
 
-#[cfg(feature = "transparent-inputs")]
 use {
     ::transparent::{
         address::Script,
@@ -93,6 +93,17 @@ impl Command {
             open_wallet_db(wallet_dir.as_ref(), params, SystemClock, UnwrapErr(SysRng))?;
         let mut db_cache = FsBlockDb::for_path(fsblockdb_root).map_err(error::Error::from)?;
         let mut client = self.connection.connect(params, wallet_dir.as_ref()).await?;
+
+        // A threshold wallet whose policy this wallet accepted gets its wallet account
+        // before the scan, so that this run finds its coins. The scan of the other
+        // accounts needs no policy account, so it runs even if registration fails.
+        if let Err(error) =
+            ensure_policy_accounts(&mut db_data, params, &client, wallet_dir.as_ref()).await
+        {
+            eprintln!(
+                "Warning: cannot register the accepted threshold wallets: {error:#}. `wallet sync` goes on without them, so `wallet balance` does not show their coins."
+            );
+        }
 
         #[cfg(feature = "tui")]
         let wallet_birthday = db_data
@@ -175,7 +186,6 @@ impl Command {
             }
 
             // Refresh UTXOs for the accounts in the wallet.
-            #[cfg(feature = "transparent-inputs")]
             for account_id in db_data.get_account_ids()? {
                 info!(
                     "Refreshing UTXOs for {:?} from height {}",
@@ -859,7 +869,6 @@ fn scan_blocks<P: Parameters + zip315::Parameters + Send + 'static>(
 /// TXOs from `lightwalletd` instead of just UTXOs.
 ///
 /// [a comment in the Android SDK]: https://github.com/Electric-Coin-Company/zcash-android-wallet-sdk/blob/855204fc8ae4057fdac939f98df4aa38c8e662f1/sdk-lib/src/main/java/cash/z/ecc/android/sdk/block/processor/CompactBlockProcessor.kt#L979-L991
-#[cfg(feature = "transparent-inputs")]
 async fn refresh_utxos<P: Parameters + zip315::Parameters>(
     params: &P,
     client: &mut CompactTxStreamerClient<Channel>,
