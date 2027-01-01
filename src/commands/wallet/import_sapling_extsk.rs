@@ -20,7 +20,7 @@ use zcash_protocol::consensus::{self, BlockHeight, NetworkType, NetworkUpgrade, 
 use super::init;
 use crate::{
     config::WalletConfig, data::Network, remote::ConnectionArgs, sapling_key::decode_sapling_key,
-    wallet_db::open_wallet_db,
+    spend_authority::imported_sapling_viewing_key, wallet_db::open_wallet_db,
 };
 
 // Options accepted for the `import-sapling-extsk` command
@@ -214,9 +214,8 @@ where
         None => Ok(()),
         Some(account) => {
             let id = account.id().expose_uuid();
-            let is_stored = config
-                .sapling_viewing_keys()
-                .contains(&key.to_diversifiable_full_viewing_key());
+            let is_stored = imported_sapling_viewing_key(&account)
+                .is_some_and(|viewing_key| config.sapling_viewing_keys().contains(viewing_key));
             Err(if is_stored {
                 ImportError::AlreadyImported(id)
             } else if account.source().key_derivation().is_some() {
@@ -453,6 +452,17 @@ mod tests {
                 .to_string()
                 .contains(&format!("delete-account {}", id.expose_uuid()))
         );
+        // The config can hold the key of a deleted account.
+        WalletConfig::store_sapling_key(
+            Some(w.dir.path()),
+            std::iter::once(&w.identity.to_public() as _),
+            &key(1),
+        )
+        .unwrap();
+        assert!(matches!(
+            w.refusal(w.network_type(), &key(1)),
+            ImportError::ViewOnlyAccount(account) if account == id.expose_uuid()
+        ));
         w.st.wallet_mut().delete_account(id).unwrap();
         w.import(w.network_type(), &key(1)).unwrap();
     }

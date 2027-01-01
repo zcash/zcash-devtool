@@ -4,9 +4,11 @@
 //! derived, or with a Sapling extended spending key that the user imported.
 
 use age::Identity;
-use sapling::zip32::ExtendedSpendingKey;
+use sapling::zip32::{DiversifiableFullViewingKey, ExtendedSpendingKey};
 use secrecy::{ExposeSecret as _, SecretVec};
-use zcash_client_backend::data_api::{Account, WalletRead, wallet::SpendingKeys};
+use zcash_client_backend::data_api::{
+    Account, AccountPurpose, AccountSource, WalletRead, wallet::SpendingKeys,
+};
 use zcash_keys::keys::{DerivationError, UnifiedSpendingKey};
 use zcash_protocol::consensus::Parameters;
 use zip32::fingerprint::SeedFingerprint;
@@ -31,6 +33,29 @@ pub(crate) enum SpendAuthorityError {
     /// The unified spending key of the account cannot be derived.
     #[error("cannot derive the unified spending key of the account: {0:?}")]
     Derivation(DerivationError),
+}
+
+/// Returns the viewing key of the imported Sapling spending key from which an account spends.
+///
+/// Preconditions: None.
+///
+/// Inputs: `account` is an account of the wallet.
+///
+/// Outputs: the Sapling viewing key. `None` if the account is derived from a seed, or if the
+/// user imported it as view-only. The wallet config can hold the key of a view-only account,
+/// because `wallet delete-account` keeps the key of the account that it deletes.
+///
+/// Side effects: None.
+pub(crate) fn imported_sapling_viewing_key<A: Account>(
+    account: &A,
+) -> Option<&DiversifiableFullViewingKey> {
+    match account.source() {
+        AccountSource::Imported {
+            purpose: AccountPurpose::Spending { derivation: None },
+            ..
+        } => account.ufvk()?.sapling(),
+        _ => None,
+    }
 }
 
 /// Decrypted spending keys of a wallet.
@@ -85,7 +110,7 @@ impl KeyStore {
         };
         let sapling = others
             .into_iter()
-            .filter_map(|account| account.ufvk()?.sapling())
+            .filter_map(imported_sapling_viewing_key)
             .filter_map(|viewing_key| {
                 config
                     .decrypt_sapling_key(identities.iter().map(|i| i.as_ref() as _), viewing_key)
@@ -134,10 +159,8 @@ impl KeyStore {
                 })
             }
             None => {
-                let viewing_key = account
-                    .ufvk()
-                    .and_then(|ufvk| ufvk.sapling())
-                    .ok_or(SpendAuthorityError::ViewOnly)?;
+                let viewing_key =
+                    imported_sapling_viewing_key(account).ok_or(SpendAuthorityError::ViewOnly)?;
                 let key = self
                     .sapling
                     .iter()
@@ -199,7 +222,7 @@ mod tests {
     use sapling::prover::mock::{MockOutputProver, MockSpendProver};
     use zcash_client_backend::{
         data_api::{
-            AccountPurpose, WalletWrite as _,
+            WalletWrite as _,
             testing::{AddressType, TestBuilder, TestState},
             wallet::{ConfirmationsPolicy, create_proposed_transactions},
         },
@@ -354,6 +377,13 @@ mod tests {
         let mut st = wallet();
         let account = import(&mut st, &sapling_usk(9), AccountPurpose::ViewOnly);
         let store = KeyStore::from_parts(Some(seed(&st)), vec![sapling_key(8)]);
+        assert!(matches!(
+            store.authority(st.network(), &account),
+            Err(SpendAuthorityError::ViewOnly)
+        ));
+        // `wallet delete-account` keeps the key. An account that the user then imports as
+        // view-only stays so.
+        let store = KeyStore::from_parts(None, vec![sapling_key(9)]);
         assert!(matches!(
             store.authority(st.network(), &account),
             Err(SpendAuthorityError::ViewOnly)

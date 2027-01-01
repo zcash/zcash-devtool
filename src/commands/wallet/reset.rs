@@ -19,6 +19,7 @@ use crate::{
     config::WalletConfig,
     data::{Network, get_db_paths, init_dbs, replace_wallet_state},
     remote::ConnectionArgs,
+    spend_authority::imported_sapling_viewing_key,
     wallet_db::open_wallet_db,
 };
 
@@ -123,11 +124,11 @@ fn plan_reset<A: Account>(
     };
     let keys = accounts
         .iter()
-        .filter(|(account, _)| account.source().key_derivation().is_none() && !is_seed_key(account))
+        .filter(|(account, _)| !is_seed_key(account))
         .filter_map(|(account, birthday)| {
-            let viewing_key = sapling_key(account)?;
+            let viewing_key = imported_sapling_viewing_key(account)?;
             config
-                .decrypt_sapling_key(identities.iter().map(|i| i.as_ref() as _), &viewing_key)
+                .decrypt_sapling_key(identities.iter().map(|i| i.as_ref() as _), viewing_key)
                 .map(|key| {
                     key.map(|key| KeyAccount {
                         key,
@@ -345,31 +346,40 @@ mod tests {
                 .unwrap();
         }
 
-        /// Adds an account for the viewing key of `key`, without the spending key.
+        /// Adds a view-only account for the viewing key of `key`.
         fn add_view_account(&mut self, name: &str, key: &ExtendedSpendingKey, height: u32) {
+            self.add_account(name, key, height, AccountPurpose::ViewOnly);
+        }
+
+        fn add_account(
+            &mut self,
+            name: &str,
+            key: &ExtendedSpendingKey,
+            height: u32,
+            purpose: AccountPurpose,
+        ) {
             let ufvk = UnifiedSpendingKey::from_parts(None, Some(key.clone()), None)
                 .unwrap()
                 .to_unified_full_viewing_key();
             self.st
                 .wallet_mut()
-                .import_account_ufvk(
-                    name,
-                    &ufvk,
-                    &birthday(height),
-                    AccountPurpose::Spending { derivation: None },
-                    None,
-                )
+                .import_account_ufvk(name, &ufvk, &birthday(height), purpose, None)
                 .unwrap();
         }
 
-        fn add_key_account(&mut self, name: &str, key: &ExtendedSpendingKey, height: u32) {
+        fn store_key(&self, key: &ExtendedSpendingKey) {
             WalletConfig::store_sapling_key(
                 Some(self.dir.path()),
                 std::iter::once(&self.identity.to_public() as _),
                 key,
             )
             .unwrap();
-            self.add_view_account(name, key, height);
+        }
+
+        fn add_key_account(&mut self, name: &str, key: &ExtendedSpendingKey, height: u32) {
+            self.store_key(key);
+            let purpose = AccountPurpose::Spending { derivation: None };
+            self.add_account(name, key, height, purpose);
         }
 
         fn plan_with(&self, identity: &x25519::Identity) -> anyhow::Result<ResetPlan> {
@@ -455,6 +465,16 @@ mod tests {
             w.plan().err().unwrap().downcast::<ResetError>().unwrap(),
             ResetError::NoKeys
         ));
+    }
+
+    #[test]
+    fn a_view_only_account_is_not_restored_as_the_account_of_a_stored_key() {
+        let mut w = Wallet::new(None);
+        w.add_key_account("paper", &key(1), 500_000);
+        w.store_key(&key(3));
+        w.add_view_account("view", &key(3), 500_000);
+        let plan = w.plan().unwrap();
+        assert_eq!(described(&plan.keys), [(&key(1), "paper", 500_000)]);
     }
 
     #[test]
