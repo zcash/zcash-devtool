@@ -19,7 +19,7 @@ use crate::{
     sapling_key::{decode_sapling_key, encode_sapling_key},
 };
 
-const KEYS_FILE: &str = "keys.toml";
+pub(crate) const KEYS_FILE: &str = "keys.toml";
 
 pub(crate) struct WalletConfig {
     network: Network,

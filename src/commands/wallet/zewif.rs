@@ -1386,6 +1386,44 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn init_zewif_succeeds_after_a_failed_import_into_the_same_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let wallet_dir = directory.path().join("wallet");
+        std::fs::create_dir_all(&wallet_dir).unwrap();
+        std::fs::write(wallet_dir.join("notes.txt"), "not part of the wallet").unwrap();
+
+        // The importer skips the only account of this document.
+        let skipped = ::zewif::Account::new(::zewif::AccountViewingKey::TransparentAddressSet);
+        for failing in [document(vec![]), document(vec![skipped])] {
+            run_command(directory.path(), "init-zewif", &failing, &["--offline"])
+                .await
+                .unwrap_err();
+            let left = std::fs::read_dir(&wallet_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>();
+            assert_eq!(left, ["notes.txt"]);
+        }
+
+        let good = document(vec![ufvk_account("good")]);
+        run_command(directory.path(), "init-zewif", &good, &["--offline"])
+            .await
+            .unwrap();
+        let wallet =
+            crate::wallet_db::open_wallet_db(Some(&wallet_dir), Network::Test, (), ()).unwrap();
+        assert_eq!(wallet.get_account_ids().unwrap().len(), 1);
+
+        // The directory now holds a wallet, which a second run must not replace.
+        let config = std::fs::read(wallet_dir.join("keys.toml")).unwrap();
+        let other = document(vec![ufvk_account_at("other", 1)]);
+        run_command(directory.path(), "init-zewif", &other, &["--offline"])
+            .await
+            .unwrap_err();
+        assert_eq!(std::fs::read(wallet_dir.join("keys.toml")).unwrap(), config);
+        assert_eq!(wallet.get_account_ids().unwrap().len(), 1);
+    }
+
     #[test]
     fn derived_transparent_addresses_are_not_reregistered() {
         let (dir, mut db) = test_wallet_db("watch-derived");

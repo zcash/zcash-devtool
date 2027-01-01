@@ -1,10 +1,13 @@
 use anyhow::anyhow;
 use clap::Args;
-use std::path::PathBuf;
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 use crate::{
-    config::WalletConfig,
-    data::{self, Network},
+    config::{KEYS_FILE, WalletConfig},
+    data::{self, Network, get_db_paths},
     remote::ConnectionArgs,
 };
 
@@ -46,11 +49,77 @@ pub(crate) struct Command {
     connection: ConnectionArgs,
 }
 
+/// The reasons why a new wallet cannot be put into its directory.
+#[derive(Debug, thiserror::Error)]
+enum CreateWalletError {
+    /// The directory contains a file or a directory that the new wallet would replace.
+    #[error(
+        "{} exists already. Choose another wallet directory, or remove the old wallet first",
+        .0.display()
+    )]
+    Exists(PathBuf),
+    /// The directory cannot be read, or a file cannot be moved into it.
+    #[error("cannot create the wallet in {}", directory.display())]
+    Io {
+        directory: PathBuf,
+        source: io::Error,
+    },
+}
+
+/// Moves the files of a complete wallet into its directory.
+///
+/// - Preconditions: the two directories are in the same file system. No process has a file in
+///   `from` open.
+/// - Inputs: `from` is the directory that contains the files of the wallet. `to` is the
+///   directory of the wallet.
+/// - Outputs: [`CreateWalletError::Exists`] if `to` has an entry with the name of an entry of
+///   `from`. [`CreateWalletError::Io`] if an entry cannot be moved.
+/// - Side effects: moves each entry of `from`, and the wallet configuration last. Other
+///   commands therefore do not find an incomplete wallet. After an error, moves the entries
+///   back.
+fn move_wallet(from: &Path, to: &Path) -> Result<(), CreateWalletError> {
+    let io_error = |source| CreateWalletError::Io {
+        directory: to.to_owned(),
+        source,
+    };
+    let mut names = fs::read_dir(from)
+        .and_then(|entries| {
+            entries
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .map_err(io_error)?;
+    names.sort_by_key(|name| name == KEYS_FILE);
+
+    for name in &names {
+        let target = to.join(name);
+        if target.try_exists().map_err(io_error)? {
+            return Err(CreateWalletError::Exists(target));
+        }
+    }
+    for (moved, name) in names.iter().enumerate() {
+        if let Err(source) = fs::rename(from.join(name), to.join(name)) {
+            for name in &names[..moved] {
+                // The first error is the one to report.
+                let _ = fs::rename(to.join(name), from.join(name));
+            }
+            return Err(io_error(source));
+        }
+    }
+    Ok(())
+}
+
 impl Command {
     pub(crate) async fn run(self, wallet_dir: Option<String>) -> Result<(), anyhow::Error> {
         // `--view-only` is required while spending imports are unsupported,
         // so this always holds; the flag reserves the CLI shape.
         assert!(self.view_only);
+
+        let (wallet_path, _) = get_db_paths(wallet_dir.as_ref());
+        let config_path = wallet_path.join(KEYS_FILE);
+        if config_path.try_exists()? {
+            return Err(CreateWalletError::Exists(config_path).into());
+        }
 
         let document = read_zewif_file(&self.path)?;
         let network = document_network(&document)?;
@@ -97,12 +166,25 @@ impl Command {
         };
         let prepared = prepare_document(&document, &enrichments);
 
-        // Save the wallet config to disk (errors if a wallet already exists
-        // in this directory), then initialise the databases and import.
+        // Create the wallet in a temporary directory, which is deleted if the import fails. The
+        // same command can then run again with the same wallet directory.
+        fs::create_dir_all(&wallet_path)?;
+        let staging = tempfile::Builder::new()
+            .prefix(".init-zewif-")
+            .tempdir_in(&wallet_path)?;
+        let staging_dir = staging
+            .path()
+            .to_str()
+            .ok_or_else(|| anyhow!("the path of the wallet directory is not valid UTF-8"))?
+            .to_owned();
+
         let birthday = min_birthday_height(&params, &prepared);
-        WalletConfig::init_without_mnemonic(wallet_dir.as_ref(), birthday, params)?;
-        let mut db_data = data::init_dbs(params, wallet_dir.as_ref())?;
+        WalletConfig::init_without_mnemonic(Some(&staging_dir), birthday, params)?;
+        let mut db_data = data::init_dbs(params, Some(&staging_dir))?;
         import_prepared(&mut db_data, &prepared)?;
+        // Close the database before its file moves.
+        drop(db_data);
+        move_wallet(staging.path(), &wallet_path)?;
 
         Ok(())
     }
