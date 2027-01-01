@@ -39,19 +39,28 @@ jobs:
       - name: Verify working directory is clean (excluding lockfile)
         run: git diff --exit-code ':!Cargo.lock'
 
-  regtest-support:
-    name: Build, test, and lint with regtest_support
+  regtest-test:
+    name: Test with regtest_support
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Build with regtest_support
-        run: cargo build --features regtest_support
+      # Only `main` saves a cache. Other branches and pull requests restore that cache, so they do
+      # not use the cache quota that the wallet sync benchmarks also need.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The migration tests create many zero-knowledge proofs, which are slow unless the compiler
       # optimizes the dependencies. The setting keeps debug assertions and overflow checks.
       - name: Test with regtest_support
         run: >-
           cargo test --features regtest_support
           --config 'profile.dev.package."*".opt-level=2'
+
+  regtest-clippy:
+    name: Clippy with regtest_support
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
       - name: Clippy with regtest_support
         run: cargo clippy --all-targets --features regtest_support -- -D warnings
 
@@ -88,10 +97,12 @@ jobs:
         uses: DeterminateSystems/nix-installer-action@v23
       - name: Enable Nix cache
         uses: DeterminateSystems/magic-nix-cache-action@v15
-      - name: Run flake checks
-        run: nix flake check --print-build-logs
+      # `regtest-test` runs the tests, so this job evaluates the test derivation but does not
+      # build it.
+      - name: Evaluate flake outputs
+        run: nix flake check --no-build
       - name: Build package
-        run: nix build --no-link
+        run: nix build --no-link --print-build-logs
 
   # This is the only job that the merge requirements ruleset needs to name. Add each
   # new job that must pass before a merge to `needs`.
@@ -100,7 +111,8 @@ jobs:
     needs:
       - build
       - build-latest
-      - regtest-support
+      - regtest-test
+      - regtest-clippy
       - clippy
       - fmt
       - nix
