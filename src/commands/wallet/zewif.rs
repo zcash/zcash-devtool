@@ -293,24 +293,32 @@ pub(crate) fn prepare_document(
     out
 }
 
-/// Estimates a conservative birthday height for accounts that record none,
-/// from the heights of the document's own transactions.
+/// Estimates a birthday height for the accounts of a document that record none.
 ///
-/// Expiry heights are typically near the height at which a transaction was
-/// created (zcashd's default expiry delta is 40 blocks); subtracting a
-/// 1000-block margin from the minimum known height gives a lower bound that
-/// cannot skip wallet history. A zero expiry height means "does not expire"
-/// and carries no height information.
+/// The estimate is 1000 blocks below the lowest height that is known for a transaction of the
+/// document. The height of a transaction is its mined height if that is known, and otherwise
+/// its expiry height. zcashd by default sets the expiry height 40 blocks above the height at
+/// which it creates a transaction. An expiry height of zero means that the transaction does
+/// not expire, and says nothing about its height.
+///
+/// - Preconditions: none.
+/// - Inputs: `tx_mined_heights` are mined heights that the document does not record, by
+///   transaction ID. `sapling_activation` is the activation height of Sapling.
+/// - Outputs: the estimate, or `sapling_activation` if the estimate is lower or if no height
+///   is known.
+/// - Side effects: none.
 pub(crate) fn estimate_birthday_height(
     document: &::zewif::Zewif,
+    tx_mined_heights: &HashMap<::zewif::TxId, BlockHeight>,
     sapling_activation: BlockHeight,
 ) -> BlockHeight {
     document
         .transactions()
-        .values()
-        .filter_map(|tx| {
+        .iter()
+        .filter_map(|(txid, tx)| {
             tx.mined_height()
                 .map(u32::from)
+                .or_else(|| tx_mined_heights.get(txid).copied().map(u32::from))
                 .or_else(|| tx.expiry_height().map(u32::from).filter(|&h| h > 0))
         })
         .min()
@@ -405,8 +413,8 @@ fn to_zewif_chain_state(chain_state: &ChainState) -> ::zewif::ChainState {
 /// reported as a warning rather than failing the import.
 ///
 /// For accounts, the birthday is the account's recorded birthday height where
-/// present, and otherwise a conservative estimate from the document's
-/// transactions (see [`estimate_birthday_height`]). The tree state is fetched
+/// present, and otherwise an estimate from the mined heights that the document
+/// or the server gives for the transactions (see [`estimate_birthday_height`]). The tree state is fetched
 /// as of the block prior to the birthday. An account whose birthday does not
 /// exceed Sapling activation is left for the importer's own fallback (the
 /// server cannot serve tree states below Sapling activation). The
@@ -475,7 +483,9 @@ pub(crate) async fn fetch_enrichments<P: Parameters>(
             let birthday_height = account
                 .birthday_height()
                 .map(|h| BlockHeight::from_u32(u32::from(h)))
-                .unwrap_or_else(|| estimate_birthday_height(document, sapling_activation))
+                .unwrap_or_else(|| {
+                    estimate_birthday_height(document, &tx_mined_heights, sapling_activation)
+                })
                 .max(sapling_activation);
             if birthday_height <= sapling_activation {
                 continue;
@@ -1004,8 +1014,27 @@ mod tests {
 
         let sapling = BlockHeight::from_u32(280_000);
         assert_eq!(
-            estimate_birthday_height(&doc, sapling),
+            estimate_birthday_height(&doc, &HashMap::new(), sapling),
             BlockHeight::from_u32(2_449_000), // min(2_500_000, 2_450_000) - 1000
+        );
+    }
+
+    #[test]
+    fn birthday_estimate_uses_mined_heights_that_the_document_does_not_record() {
+        // The document gives no height for the early transaction. The later transaction is
+        // more than 1000 blocks above it.
+        let mut doc = document(vec![ufvk_account("fetched")]);
+        let early = ::zewif::Transaction::new(::zewif::TxId::from_bytes([1; 32]));
+        let early_txid = early.txid();
+        doc.add_transaction(early_txid, early);
+        let mut late = ::zewif::Transaction::new(::zewif::TxId::from_bytes([2; 32]));
+        late.set_mined_height(::zewif::BlockHeight::from(2_500_000u32));
+        doc.add_transaction(late.txid(), late);
+
+        let fetched = HashMap::from([(early_txid, BlockHeight::from_u32(2_400_000))]);
+        assert_eq!(
+            estimate_birthday_height(&doc, &fetched, BlockHeight::from_u32(280_000)),
+            BlockHeight::from_u32(2_399_000),
         );
     }
 
@@ -1019,14 +1048,20 @@ mod tests {
         let sapling = BlockHeight::from_u32(280_000);
         // A zero expiry height carries no information; with no usable
         // transaction heights the estimate falls back to Sapling activation.
-        assert_eq!(estimate_birthday_height(&doc, sapling), sapling);
+        assert_eq!(
+            estimate_birthday_height(&doc, &HashMap::new(), sapling),
+            sapling
+        );
 
         let mut early = ::zewif::Transaction::new(::zewif::TxId::from_bytes([4; 32]));
         early.set_mined_height(::zewif::BlockHeight::from(280_500u32));
         let mut doc = document(vec![ufvk_account("est3")]);
         doc.add_transaction(early.txid(), early);
         // 280_500 - 1000 clamps up to Sapling activation.
-        assert_eq!(estimate_birthday_height(&doc, sapling), sapling);
+        assert_eq!(
+            estimate_birthday_height(&doc, &HashMap::new(), sapling),
+            sapling
+        );
     }
 
     #[test]
