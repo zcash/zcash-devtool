@@ -101,7 +101,7 @@ uint = "0.10"
 zcash_encoding = "0.6.1"
 zcash_note_encryption = "0.5.1"
 
-# PCZT QR codes
+# QR codes
 image = { version = "0.25", optional = true }
 minicbor = { version = "2.2", optional = true }
 nokhwa = { version = "0.10", optional = true, features = ["input-native"] }
@@ -122,9 +122,11 @@ tui-logger = { version = "0.18", optional = true, features = ["tracing-support"]
 
 [features]
 default = ["transparent-inputs"]
+# Shows addresses as QR codes.
 qr = ["dep:qrcode"]
+# Scans QR codes with a camera, and exchanges PCZTs as QR codes.
+qr-scan = ["qr", "dep:image", "dep:minicbor", "dep:nokhwa", "dep:rxing", "dep:ur"]
 regtest_support = ["zcash_protocol/local-consensus"]
-pczt-qr = ["dep:image", "dep:minicbor", "dep:nokhwa", "dep:qrcode", "dep:rxing", "dep:ur"]
 transparent-inputs = [
     "zcash_client_sqlite/transparent-inputs",
 ]

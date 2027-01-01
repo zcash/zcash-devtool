@@ -6,7 +6,7 @@ pub(crate) mod proposal;
 const COIN: u64 = 1_0000_0000;
 
 /// The ANSI codes that clear the terminal and move the cursor to its top left corner.
-#[cfg(feature = "pczt-qr")]
+#[cfg(feature = "qr-scan")]
 pub(crate) const CLEAR_SCREEN_AND_HOME: &str = "\x1B[2J\x1B[H";
 
 /// The display ticker for amounts on the given network, matching the

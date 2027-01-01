@@ -20,7 +20,7 @@ const ZCASH_ACCOUNTS: &str = "zcash-accounts";
 /// The start of each part of the UR that holds the accounts of a hardware signer.
 const UR_ZCASH_ACCOUNTS: &str = "ur:zcash-accounts";
 
-#[cfg(feature = "pczt-qr")]
+#[cfg(feature = "qr-scan")]
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
     /// Emulate the Keystone enrollment protocol

@@ -17,7 +17,7 @@ pub(crate) enum QrDensity {
     Max,
 }
 
-#[cfg(feature = "pczt-qr")]
+#[cfg(feature = "qr-scan")]
 impl QrDensity {
     /// Returns the most bytes of the message that each QR code carries.
     pub(crate) fn bytes_per_qr(self) -> usize {
@@ -56,7 +56,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "pczt-qr")]
+    #[cfg(feature = "qr-scan")]
     #[test]
     fn denser_tiers_carry_more_bytes() {
         let bytes: Vec<usize> = QrDensity::value_variants()

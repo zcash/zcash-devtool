@@ -46,7 +46,7 @@ const ZCASH_SIGN_BATCH: &str = "zcash-sign-batch";
 const UR_ZCASH_BATCH_SIG_RESULT: &str = "ur:zcash-batch-sig-result";
 
 // Options accepted for the `pczt to-qr` command
-#[cfg(feature = "pczt-qr")]
+#[cfg(feature = "qr-scan")]
 #[derive(Debug, Args)]
 pub(crate) struct Send {
     /// The duration in milliseconds to wait between QR codes (default is 500)
@@ -145,7 +145,7 @@ impl Send {
 }
 
 // Options accepted for the `pczt to-qr-batch` command
-#[cfg(feature = "pczt-qr")]
+#[cfg(feature = "qr-scan")]
 #[derive(Debug, Args)]
 pub(crate) struct SendBatch {
     /// Path to a PCZT file. Repeat, or pass multiple paths (e.g. a shell glob), to include
@@ -368,7 +368,7 @@ impl SendBatch {
 }
 
 // Options accepted for the `pczt from-qr` command
-#[cfg(feature = "pczt-qr")]
+#[cfg(feature = "qr-scan")]
 #[derive(Debug, Args)]
 pub(crate) struct Receive {
     /// The duration in milliseconds to wait between scanning for QR codes (default is 500)
@@ -450,7 +450,7 @@ impl Receive {
 }
 
 // Options accepted for the `pczt from-qr-batch` command
-#[cfg(feature = "pczt-qr")]
+#[cfg(feature = "qr-scan")]
 #[derive(Debug, Args)]
 pub(crate) struct ReceiveBatch {
     /// Path to an unsigned PCZT file that was included in the scanned batch, in the SAME
@@ -536,7 +536,7 @@ impl ReceiveBatch {
 }
 
 // Options accepted for the `pczt batch-sign` command
-#[cfg(feature = "pczt-qr")]
+#[cfg(feature = "qr-scan")]
 #[derive(Debug, Args)]
 pub(crate) struct BatchSign {
     /// Path to an unsigned PCZT file to include in the batch. Repeat, or pass multiple paths

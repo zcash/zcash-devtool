@@ -18,7 +18,7 @@ pub(crate) mod sign;
 pub(crate) mod update_with_derivation;
 pub(crate) mod update_with_signature;
 
-#[cfg(feature = "pczt-qr")]
+#[cfg(feature = "qr-scan")]
 pub(crate) mod qr;
 
 #[derive(Debug, Subcommand)]
@@ -59,20 +59,20 @@ pub(crate) enum Command {
     ///
     /// This should be used for PCZTs created with `pczt create-manual`.
     SendWithoutStoring(send_without_storing::Command),
-    #[cfg(feature = "pczt-qr")]
+    #[cfg(feature = "qr-scan")]
     /// Render a PCZT as an animated QR code
     ToQr(qr::Send),
-    #[cfg(feature = "pczt-qr")]
+    #[cfg(feature = "qr-scan")]
     /// Render multiple PCZTs as a single batch, animated QR code (Keystone's batch signing)
     ToQrBatch(qr::SendBatch),
-    #[cfg(feature = "pczt-qr")]
+    #[cfg(feature = "qr-scan")]
     /// Read a PCZT from an animated QR code via the webcam
     FromQr(qr::Receive),
-    #[cfg(feature = "pczt-qr")]
+    #[cfg(feature = "qr-scan")]
     /// Read a batch signing result from an animated QR code via the webcam, and apply the
     /// signatures to the original unsigned PCZTs (in the same order given to `to-qr-batch`)
     FromQrBatch(qr::ReceiveBatch),
-    #[cfg(feature = "pczt-qr")]
+    #[cfg(feature = "qr-scan")]
     /// Combines `to-qr-batch` and `from-qr-batch` into one round trip: shows the outgoing batch
     /// QR, then -- once you press Enter -- opens the camera and scans for the signed response
     BatchSign(qr::BatchSign),
