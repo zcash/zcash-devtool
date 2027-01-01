@@ -64,6 +64,24 @@ jobs:
       - name: Clippy with regtest_support
         run: cargo clippy --all-targets --features regtest_support -- -D warnings
 
+  # No other job builds the features `qr-scan`, `qr` and `tui`. The camera library of `qr-scan`
+  # has separate code for each operating system.
+  all-features:
+    name: Test and lint with all features on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macOS-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Clippy with all features
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      # `regtest-test` has the reason for the optimization of the dependencies.
+      - name: Test with all features
+        run: >-
+          cargo test --all-features
+          --config 'profile.dev.package."*".opt-level=2'
+
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
@@ -116,6 +134,7 @@ jobs:
       - build-latest
       - regtest-test
       - regtest-clippy
+      - all-features
       - clippy
       - fmt
       - nix
