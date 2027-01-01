@@ -220,6 +220,12 @@ as above:
 
 The command prints the transaction id once the transaction has been sent.
 
+To send all the shielded funds of the account, less the fee, use `wallet send-max`
+with the same `-i`, `--address`, `--memo` and `-s` options, and no `--value`. The
+command does not spend transparent coins, so run `wallet shield` first to include
+them. The command fails if the wallet cannot spend one of the notes yet. Pass
+`--only-spendable` to leave such notes in the account.
+
 On the receiving side, `sync` alone is not enough to see the memo. `sync`
 scans compact blocks, which carry enough of each shielded output to detect and
 value the note, but not its memo. After the transaction is mined, a `sync`

@@ -15,10 +15,12 @@ use zcash_client_backend::{
         Account, WalletRead,
         wallet::{ConfirmationsPolicy, SpendingKeys, create_proposed_transactions},
     },
+    fees::StandardFeeRule,
+    proposal::Proposal,
     proto::service::{self, compact_tx_streamer_client::CompactTxStreamerClient},
     wallet::OvkPolicy,
 };
-use zcash_client_sqlite::util::SystemClock;
+use zcash_client_sqlite::{ReceivedNoteId, WalletDb, util::SystemClock};
 use zcash_primitives::transaction::TxVersion;
 use zcash_proofs::prover::LocalTxProver;
 use zcash_protocol::{
@@ -34,6 +36,7 @@ use crate::{
         wallet::propose::{FundingPolicy, SpendPolicyArgs, propose_payment, split_policy},
     },
     config::WalletConfig,
+    data::Network,
     error,
     remote::ConnectionArgs,
     spend_authority::KeyStore,
@@ -214,7 +217,6 @@ pub(crate) async fn pay<C: PaymentContext>(
 
     // Create the transaction.
     println!("Creating transaction...");
-    let prover = LocalTxProver::bundled();
     let proposal = propose_payment(
         &mut db_data,
         account.id(),
@@ -239,27 +241,47 @@ pub(crate) async fn pay<C: PaymentContext>(
 
     if confirmed {
         let spending_keys = authority.into_spending_keys(&db_data, account.id())?;
-        let txids = create_proposed_transactions(
-            &mut db_data,
-            &params,
-            &SystemClock,
-            &mut UnwrapErr(SysRng),
-            &prover,
-            &prover,
-            &spending_keys,
-            OvkPolicy::Sender,
-            &proposal,
-            // Use the builder-derived expiry (no override).
-            None,
-        )
-        .map_err(error::Error::from)?;
-
-        send_transactions(&mut client, &db_data, &txids).await?;
+        send_proposal(&mut client, &mut db_data, &spending_keys, &proposal).await?;
     } else {
         println!("Proposal rejected, aborting.");
     }
 
     Ok(())
+}
+
+/// Creates the transactions of a proposal, and broadcasts them.
+///
+/// - Preconditions: `proposal` spends from the account whose keys are `spending_keys`.
+/// - Inputs: `client` is a connection to a lightwalletd server. `db_data` is the wallet
+///   database. `spending_keys` are the keys to sign with. `proposal` is the proposal to carry out.
+/// - Outputs: `Ok(())` once the server has accepted every transaction. An error if the wallet
+///   cannot create the transactions, or the error of [`send_transactions`].
+/// - Side effects: stores the transactions in the wallet before the broadcast. Prints the txid
+///   of each transaction that the server accepts.
+pub(crate) async fn send_proposal(
+    client: &mut CompactTxStreamerClient<Channel>,
+    db_data: &mut WalletDb<rusqlite::Connection, Network, SystemClock, UnwrapErr<SysRng>>,
+    spending_keys: &SpendingKeys,
+    proposal: &Proposal<StandardFeeRule, ReceivedNoteId>,
+) -> anyhow::Result<()> {
+    let params = *db_data.params();
+    let prover = LocalTxProver::bundled();
+    let txids = create_proposed_transactions(
+        db_data,
+        &params,
+        &SystemClock,
+        &mut UnwrapErr(SysRng),
+        &prover,
+        &prover,
+        spending_keys,
+        OvkPolicy::Sender,
+        proposal,
+        // Use the builder-derived expiry (no override).
+        None,
+    )
+    .map_err(error::Error::from)?;
+
+    send_transactions(client, db_data, &txids).await
 }
 
 /// Broadcasts the transactions of a proposal, in the order in which the wallet created them.

@@ -202,6 +202,7 @@ fn main() -> Result<(), anyhow::Error> {
                 commands::wallet::Command::Propose(command) => command.run(wallet_dir).await,
                 commands::wallet::Command::Pay(command) => command.run(wallet_dir).await,
                 commands::wallet::Command::Send(command) => command.run(wallet_dir).await,
+                commands::wallet::Command::SendMax(command) => command.run(wallet_dir).await,
                 commands::wallet::Command::SendManual(command) => command.run(wallet_dir).await,
                 commands::wallet::Command::FanOut(command) => command.run(wallet_dir).await,
                 commands::wallet::Command::Tree(command) => match command {

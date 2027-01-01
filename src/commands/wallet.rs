@@ -30,6 +30,7 @@ pub(crate) mod reset;
 pub(crate) mod restore_mnemonic;
 pub(crate) mod send;
 pub(crate) mod send_manual;
+pub(crate) mod send_max;
 pub(crate) mod shield;
 pub(crate) mod sync;
 pub(crate) mod tree;
@@ -146,6 +147,14 @@ pub(crate) enum Command {
 
     /// Send funds to the given address
     Send(send::Command),
+
+    /// Send all the shielded funds of an account to the given address, less the fee
+    ///
+    /// The command spends the Sapling, Orchard and Ironwood notes of the account. It does not
+    /// spend transparent coins: use `wallet shield` first to include them. It leaves each note
+    /// worth no more than the ZIP 317 marginal fee, and each note that another proposal has
+    /// locked.
+    SendMax(send_max::Command),
 
     /// Build, sign and send a transaction from the given inputs and outputs, without the
     /// wallet's input selection or change strategy

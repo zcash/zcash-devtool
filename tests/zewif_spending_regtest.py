@@ -100,6 +100,20 @@ def run_round_trip(args, directory, services):
         print(f"{name}: '{account}' paid in {tx['txid']}, fee {fee}", flush=True)
         return tx
 
+    def default_address(name, account):
+        """Returns the default address of an account."""
+        addresses = wallet(name, "list-addresses", accounts(name)[account]).stdout
+        return next(
+            line.split(": ", 1)[1] for line in addresses.splitlines()
+            if "Default Address: " in line
+        )
+
+    def send_max(name, account, *options, check=True):
+        return wallet(
+            name, "send-max", accounts(name)[account], "-i", identity, *options, "-s", server,
+            timeout=300, check=check,
+        )
+
     identity = directory / "identity"
 
     # 1. Export the zcashd wallet, and make a new wallet with its keys.
@@ -140,10 +154,7 @@ def run_round_trip(args, directory, services):
         line.split()[0] for line in wallet("alice", "list-unspent").stdout.splitlines()
         if coinbase in line
     )
-    addresses = wallet("zcashd", "list-addresses", accounts("zcashd")[SAPLING]).stdout
-    sapling_address = next(
-        line.split(": ", 1)[1] for line in addresses.splitlines() if "Default Address: " in line
-    )
+    sapling_address = default_address("zcashd", SAPLING)
     funding = wallet(
         "alice", "send-manual", "-i", identity, "--input", coin,
         "--output", f"sapling@{sapling_address}:{SAPLING_FUNDS}",
@@ -220,6 +231,30 @@ def run_round_trip(args, directory, services):
     spent = [f"transparent:{coin['txid']}:{coin['vout']}" for coin in spend["pqvin"]]
     assert spent == coins, (spent, coins)
     print(f"alice: coins of two seeds paid in {spend['txid']}", flush=True)
+
+    # 8. `send-max` empties both accounts of the zcashd wallet: the Sapling notes go to a
+    #    transparent address, and the Ironwood notes go to Alice. By default, the command
+    #    refuses an account whose change has one confirmation.
+    sync("zcashd")
+    send("zcashd", LEGACY)
+    alice_unified = default_address("alice", "Alice")
+    early = send_max("zcashd", LEGACY, "--address", alice_unified, check=False)
+    assert early.returncode != 0 and "Proposed transfer" not in early.stdout, early
+    print(f"send-max refused: {early.stderr.strip().splitlines()[-1]}", flush=True)
+    for account, address in ((SAPLING, MINER_ADDRESS), (LEGACY, alice_unified)):
+        uuid = accounts("zcashd")[account]
+        before = balance("zcashd", uuid)["total"]
+        assert before > 0, account
+        alice_before = totals("alice")["Alice"]
+        sent = send_max("zcashd", account, "--address", address, "--min-confirmations", "1")
+        tx = mine(sent.stdout.split()[-1])
+        sync("zcashd")
+        sync("alice")
+        assert balance("zcashd", uuid)["total"] == 0, balance("zcashd", uuid)
+        received = sum(out["valueZat"] for out in tx["vout"])
+        received += totals("alice")["Alice"] - alice_before
+        assert 0 < before - received <= 100_000, (before, received)
+        print(f"zcashd: '{account}' sent all of {before} in {tx['txid']}", flush=True)
     print("ZeWIF import with spending keys passed", flush=True)
 
 

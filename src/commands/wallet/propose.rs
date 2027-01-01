@@ -7,15 +7,15 @@ use uuid::Uuid;
 use zcash_address::ZcashAddress;
 use zcash_client_backend::{
     data_api::{
-        Account as _,
+        Account as _, MaxSpendMode,
         error::Error as WalletError,
         wallet::{
             ConfirmationsPolicy,
             input_selection::{
-                GreedyInputSelector, GreedyInputSelectorError, NoteSelection, SpendPolicy,
-                TransparentSpendPolicy,
+                GreedyInputSelector, GreedyInputSelectorError, LockedInputPolicy, NoteSelection,
+                SpendPolicy, TransparentSpendPolicy,
             },
-            propose_transfer,
+            propose_send_max_transfer, propose_transfer,
         },
     },
     fees::{
@@ -29,7 +29,9 @@ use zcash_client_sqlite::{
     util::{Clock, SystemClock},
 };
 use zcash_primitives::transaction::TxVersion;
-use zcash_protocol::{ShieldedPool, consensus::Parameters, value::Zatoshis, zip315};
+use zcash_protocol::{
+    ShieldedPool, consensus::Parameters, memo::MemoBytes, value::Zatoshis, zip315,
+};
 use zip321::{Payment, TransactionRequest};
 
 use crate::{
@@ -307,21 +309,81 @@ pub(crate) fn propose_payment(
         None,
         tx_version,
     )
-    .map_err(|e| {
-        let pq_only = matches!(
-            &e,
-            WalletError::NoteSelection(GreedyInputSelectorError::UnsupportedAddress(ua))
-                if ua.has_zip273() && !ua.has_orchard() && !ua.has_sapling()
-        );
-        let e = anyhow::Error::from(error::Error::from(e));
-        if pq_only {
-            e.context(
-                "This address can only be paid by a version 7 transaction, which is not valid until NU8 activates.",
-            )
-        } else {
-            e
-        }
-    })
+    .map_err(|e| proposal_error(e, error::Error::Wallet))
+}
+
+/// Proposes to send all the shielded funds of an account, less the fee, to one recipient.
+///
+/// - Preconditions: None.
+/// - Inputs: `db_data` is the wallet database. `account` is the account to spend from.
+///   `recipient` is the address to pay, and `memo` is the memo for it. `mode` applies
+///   to a note that the wallet cannot spend yet: with [`MaxSpendMode::Everything`], the
+///   function returns an error, and with [`MaxSpendMode::MaxSpendable`], it omits the note.
+///   `confirmations_policy` is the number of confirmations that a note needs.
+/// - Outputs: a proposal that spends the Sapling, Orchard and Ironwood notes of the account and
+///   has no change. It omits each note worth no more than the ZIP 317 marginal fee, and each
+///   locked note. An error if the wallet is not synced, if the notes do not cover the fee, or
+///   if the recipient cannot receive the payment or the memo.
+/// - Side effects: None.
+pub(crate) fn propose_send_max(
+    db_data: &mut WalletDb<
+        rusqlite::Connection,
+        impl Parameters + zip315::Parameters,
+        impl Clock,
+        impl rand::Rng,
+    >,
+    account: AccountUuid,
+    recipient: ZcashAddress,
+    memo: Option<MemoBytes>,
+    mode: MaxSpendMode,
+    confirmations_policy: ConfirmationsPolicy,
+) -> anyhow::Result<Proposal<StandardFeeRule, ReceivedNoteId>> {
+    let params = db_data.params().clone();
+    propose_send_max_transfer(
+        db_data,
+        &params,
+        account,
+        &[
+            ShieldedPool::Sapling,
+            ShieldedPool::Orchard,
+            ShieldedPool::Ironwood,
+        ],
+        &StandardFeeRule::Zip317,
+        recipient,
+        memo,
+        mode,
+        confirmations_policy,
+        &LockedInputPolicy::Exclude,
+        MaxTransactionSize::ZIP_273_DEFAULT,
+        None,
+    )
+    .map_err(|e| proposal_error(e, error::Error::SendMax))
+}
+
+/// Returns the error to report for a proposal that the wallet backend could not make.
+///
+/// - Preconditions: None.
+/// - Inputs: `e` is the error of the wallet backend. `wrap` is the variant that holds it.
+/// - Outputs: the wrapped error. If the recipient has only a post-quantum receiver, which the
+///   backend cannot pay before NU8, the error also says so.
+/// - Side effects: None.
+fn proposal_error(
+    e: error::WalletErrorT,
+    wrap: fn(error::WalletErrorT) -> error::Error,
+) -> anyhow::Error {
+    let pq_only = matches!(
+        &e,
+        WalletError::NoteSelection(GreedyInputSelectorError::UnsupportedAddress(ua))
+            if ua.has_zip273() && !ua.has_orchard() && !ua.has_sapling()
+    );
+    let e = anyhow::Error::from(wrap(e));
+    if pq_only {
+        e.context(
+            "This address can only be paid by a version 7 transaction, which is not valid until NU8 activates.",
+        )
+    } else {
+        e
+    }
 }
 
 #[cfg(test)]
@@ -329,12 +391,14 @@ mod tests {
     use std::convert::Infallible;
 
     use super::*;
-    use transparent::bundle::pq;
+    use transparent::{address::TransparentAddress, bundle::pq};
     use zcash_address::unified::{Zip273Receiver, Zip273Scheme};
     use zcash_client_backend::{
         data_api::{
             WalletRead as _,
-            testing::{TestBuilder, pool::dsl::TestDsl, sapling::SaplingPoolTester},
+            testing::{
+                AddressType, TestBuilder, TestState, pool::dsl::TestDsl, sapling::SaplingPoolTester,
+            },
         },
         proposal::ProposalError,
         wallet::OvkPolicy,
@@ -343,9 +407,9 @@ mod tests {
         BlockCache,
         db::{TestDb, TestDbFactory},
     };
-    use zcash_keys::address::UnifiedAddress;
+    use zcash_keys::address::{Address, UnifiedAddress};
     use zcash_primitives::block::BlockHash;
-    use zcash_protocol::consensus::NetworkUpgrade;
+    use zcash_protocol::{consensus::NetworkUpgrade, local_consensus::LocalNetwork};
 
     #[test]
     fn pq_only_payment_requires_nu8_and_selects_v7() {
@@ -475,5 +539,88 @@ mod tests {
         ));
         assert!(!error.to_string().contains("NU8"));
         assert!(propose(Some(TxVersion::V5)).is_ok());
+    }
+
+    /// Proposes to send all the funds of the account of `state` to a transparent address.
+    fn send_max(
+        state: &mut TestState<BlockCache, TestDb, LocalNetwork>,
+        mode: MaxSpendMode,
+    ) -> anyhow::Result<Proposal<StandardFeeRule, ReceivedNoteId>> {
+        let account = state.test_account().unwrap().id();
+        let recipient = Address::from(TransparentAddress::PublicKeyHash([7; 20]))
+            .to_zcash_address(state.network());
+        propose_send_max(
+            state.wallet_mut().db_mut(),
+            account,
+            recipient,
+            None,
+            mode,
+            ConfirmationsPolicy::default(),
+        )
+    }
+
+    /// The amount that the only payment of a proposal pays, and the fee.
+    fn payment_and_fee(
+        proposal: &Proposal<StandardFeeRule, ReceivedNoteId>,
+    ) -> (Zatoshis, Zatoshis) {
+        assert_eq!(proposal.steps().len(), 1);
+        let step = proposal.steps().first();
+        assert!(step.balance().proposed_change().is_empty());
+        let amount = step.transaction_request().payments()[&0].amount().unwrap();
+        (amount, step.balance().fee_required())
+    }
+
+    #[test]
+    fn send_max_pays_all_funds_less_the_fee() {
+        let mut state = wallet_with_confirmed_notes(&[60_000, 50_000]);
+        for mode in [MaxSpendMode::Everything, MaxSpendMode::MaxSpendable] {
+            let (amount, fee) = payment_and_fee(&send_max(&mut state, mode).unwrap());
+            assert!(fee > Zatoshis::ZERO);
+            assert_eq!(amount + fee, Some(Zatoshis::const_from_u64(110_000)));
+        }
+    }
+
+    #[test]
+    fn send_max_leaves_an_unconfirmed_note_only_on_request() {
+        let mut state = wallet_with_confirmed_notes(&[60_000]);
+        add_note(&mut state, 50_000);
+
+        let error = send_max(&mut state, MaxSpendMode::Everything).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<error::Error>(),
+            Some(error::Error::SendMax(_))
+        ));
+
+        let proposal = send_max(&mut state, MaxSpendMode::MaxSpendable).unwrap();
+        let (amount, fee) = payment_and_fee(&proposal);
+        assert_eq!(amount + fee, Some(Zatoshis::const_from_u64(60_000)));
+    }
+
+    /// A wallet whose account holds one Sapling note of each value, with ten confirmations.
+    fn wallet_with_confirmed_notes(values: &[u64]) -> TestState<BlockCache, TestDb, LocalNetwork> {
+        let mut state = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+        for value in values {
+            add_note(&mut state, *value);
+        }
+        for _ in 0..10 {
+            let (height, _) = state.generate_empty_block();
+            state.scan_cached_blocks(height, 1);
+        }
+        state
+    }
+
+    /// Mines a block that pays a Sapling note to the account of `state`, and scans it.
+    fn add_note(state: &mut TestState<BlockCache, TestDb, LocalNetwork>, value: u64) {
+        let key = state.test_account_sapling().unwrap().clone();
+        let (height, _, _) = state.generate_next_block(
+            &key,
+            AddressType::DefaultExternal,
+            Zatoshis::const_from_u64(value),
+        );
+        state.scan_cached_blocks(height, 1);
     }
 }
