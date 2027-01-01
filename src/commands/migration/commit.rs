@@ -31,6 +31,7 @@ use crate::{
 use super::{
     account::{Adapter, MigrationAccount, wallet_db},
     crossing::{MigrationTarget, SourcePool, WalletCrossing, command_line},
+    lock::MigrationLock,
     plan::plan_for_next_block,
     store::InMemoryStore,
 };
@@ -235,6 +236,7 @@ impl Command {
     fn run_signed<C: WalletCrossing>(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
         let mut config = WalletConfig::read(wallet_dir.as_ref())?;
         let params = config.network();
+        let _lock = MigrationLock::acquire(wallet_dir.as_ref())?;
         let mut conn = open_wallet_connection(wallet_dir.as_ref())?;
         let account = MigrationAccount::select(params, &mut conn, self.target.account_id)?;
         let identity = self
@@ -252,6 +254,7 @@ impl Command {
         C: WalletCrossing + ExternallySignable,
     {
         let params = WalletConfig::read(wallet_dir.as_ref())?.network();
+        let _lock = MigrationLock::acquire(wallet_dir.as_ref())?;
         let mut conn = open_wallet_connection(wallet_dir.as_ref())?;
         let account = MigrationAccount::select(params, &mut conn, self.target.account_id)?;
 

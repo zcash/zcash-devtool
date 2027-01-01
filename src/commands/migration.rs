@@ -5,6 +5,7 @@ pub(crate) mod advance;
 pub(crate) mod cancel;
 pub(crate) mod commit;
 mod crossing;
+mod lock;
 pub(crate) mod plan;
 pub(crate) mod status;
 mod store;

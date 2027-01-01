@@ -11,6 +11,7 @@ use crate::{
 use super::{
     account::wallet_db,
     crossing::{MigrationTarget, SourcePool, WalletCrossing},
+    lock::MigrationLock,
 };
 
 /// Options accepted for the `migration cancel` command.
@@ -26,8 +27,8 @@ impl Command {
     /// - Preconditions: None.
     /// - Inputs: the wallet directory, the source pool of the migration, and the account
     ///   (required if the wallet has more than one account).
-    /// - Outputs: an error if the wallet or the migration store cannot be opened, or if the
-    ///   store refuses the cancellation.
+    /// - Outputs: an error if the wallet or the migration store cannot be opened, if another
+    ///   `migration` command is changing the wallet, or if the store refuses the cancellation.
     /// - Side effects: in one database transaction, `zcash_client_sqlite` releases the note
     ///   reservations of every transaction of the migration that was never broadcast, and
     ///   records the migration as cancelled. With no pending migration, it only releases the
@@ -42,6 +43,7 @@ impl Command {
 
     fn run_for<C: WalletCrossing>(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
         let params = get_wallet_network(wallet_dir.as_ref())?;
+        let _lock = MigrationLock::acquire(wallet_dir.as_ref())?;
         let mut conn = open_wallet_connection(wallet_dir.as_ref())?;
 
         let account_id =

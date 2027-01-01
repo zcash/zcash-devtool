@@ -30,12 +30,18 @@ use zcash_protocol::{
     value::Zatoshis,
 };
 
+use crate::{
+    config::WalletConfig,
+    data::{Network, init_dbs},
+};
+
 use super::{
     Command,
     account::{ChainView, MigrationAccount, wallet_db},
     advance::{SigningStep, next_step, prove, record_broadcast, sign},
     commit::build_signed,
     crossing::{WalletCrossing, command_line},
+    lock::{LockError, MigrationLock},
     plan::plan,
 };
 
@@ -228,6 +234,48 @@ fn a_sapling_migration_needs_nu8() {
         error.to_string().contains("not possible before Nu8"),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn a_command_that_changes_a_migration_needs_the_lock() {
+    let directory = tempfile::tempdir().unwrap();
+    let wallet_dir = directory.path().to_str().unwrap().to_owned();
+    WalletConfig::init_without_mnemonic(Some(&wallet_dir), 3_000_000.into(), Network::Test)
+        .unwrap();
+    init_dbs(Network::Test, Some(&wallet_dir)).unwrap();
+
+    let run = async |line: &str| {
+        let dir = Some(wallet_dir.clone());
+        let result = match TestCli::try_parse_from(line.split(' ')).unwrap().command {
+            Command::Plan(command) => command.run(dir),
+            Command::Commit(command) => command.run(dir),
+            Command::Status(command) => command.run(dir),
+            Command::Advance(command) => command.run(dir).await,
+            Command::Cancel(command) => command.run(dir),
+        };
+        // Each command fails, because the wallet has no account.
+        let error = result.unwrap_err();
+        matches!(error.downcast_ref(), Some(LockError::Held))
+    };
+    let writers = [
+        "migration commit --identity none",
+        "migration commit --external",
+        "migration commit --pool sapling --identity none",
+        "migration advance",
+        "migration cancel",
+    ];
+
+    let lock = MigrationLock::acquire(Some(&wallet_dir)).unwrap();
+    for line in writers {
+        assert!(run(line).await, "{line}");
+    }
+    for line in ["migration plan", "migration status"] {
+        assert!(!run(line).await, "{line}");
+    }
+    drop(lock);
+    for line in writers {
+        assert!(!run(line).await, "{line}");
+    }
 }
 
 /// The command line in a message selects the migration that the message is about.
