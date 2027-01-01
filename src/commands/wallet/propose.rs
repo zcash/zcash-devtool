@@ -26,6 +26,7 @@ use zcash_client_backend::{
 };
 use zcash_client_sqlite::{
     AccountUuid, ReceivedNoteId, WalletDb,
+    error::SqliteClientError,
     util::{Clock, SystemClock},
 };
 use zcash_primitives::transaction::TxVersion;
@@ -357,7 +358,18 @@ pub(crate) fn propose_send_max(
         MaxTransactionSize::ZIP_273_DEFAULT,
         None,
     )
-    .map_err(|e| proposal_error(e, error::Error::SendMax))
+    .map_err(|e| {
+        let not_yet_spendable =
+            matches!(&e, WalletError::DataSource(SqliteClientError::IneligibleNotes));
+        let e = proposal_error(e, error::Error::SendMax);
+        if not_yet_spendable {
+            e.context(
+                "The wallet cannot spend some notes of this account yet. Sync the wallet or wait for more confirmations, or pass --only-spendable to leave these notes in the account.",
+            )
+        } else {
+            e
+        }
+    })
 }
 
 /// Returns the error to report for a proposal that the wallet backend could not make.
@@ -590,6 +602,7 @@ mod tests {
             error.downcast_ref::<error::Error>(),
             Some(error::Error::SendMax(_))
         ));
+        assert!(error.to_string().contains("--only-spendable"), "{error}");
 
         let proposal = send_max(&mut state, MaxSpendMode::MaxSpendable).unwrap();
         let (amount, fee) = payment_and_fee(&proposal);

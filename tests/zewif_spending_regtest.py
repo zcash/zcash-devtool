@@ -239,8 +239,7 @@ def run_round_trip(args, directory, services):
     send("zcashd", LEGACY)
     alice_unified = default_address("alice", "Alice")
     early = send_max("zcashd", LEGACY, "--address", alice_unified, check=False)
-    assert early.returncode != 0 and "Proposed transfer" not in early.stdout, early
-    print(f"send-max refused: {early.stderr.strip().splitlines()[-1]}", flush=True)
+    assert early.returncode != 0 and "--only-spendable" in early.stderr, early
     for account, address in ((SAPLING, MINER_ADDRESS), (LEGACY, alice_unified)):
         uuid = accounts("zcashd")[account]
         before = balance("zcashd", uuid)["total"]
