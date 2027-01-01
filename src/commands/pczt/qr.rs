@@ -16,6 +16,7 @@ use pczt::roles::signer::batch::{BatchSignRequest, BatchSignResponse};
 use qrcode::{QrCode, render::unicode};
 use rand::rand_core::Rng as _;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
+use secrecy::zeroize::Zeroizing;
 use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncWriteExt, Stdout, stdin, stdout},
@@ -1017,6 +1018,18 @@ async fn select_camera<'a>(
     }
 }
 
+/// How a command scans a QR code with a camera.
+#[derive(Debug)]
+pub(crate) struct ScanOptions {
+    /// A part of the name of the camera, in any case. Without it, the user chooses if there are
+    /// several cameras.
+    pub(crate) camera: Option<String>,
+    /// The time between frames in milliseconds.
+    pub(crate) interval: u64,
+    /// Whether to leave out the camera preview.
+    pub(crate) no_preview: bool,
+}
+
 /// Finds, opens, and starts streaming a camera in one call: permissions check, device query and
 /// selection (see [`select_camera`]), and stream startup. Shared by every command that scans a
 /// QR via the camera.
@@ -1124,14 +1137,21 @@ async fn scan_with_display(
             }
         });
 
-        let outcome = scan_for_ur(camera, expected_ur_type, interval_ms, &display, shutdown).await;
+        let outcome = scan_for_ur(
+            || convert_buffer_to_image(camera.frame()?),
+            expected_ur_type,
+            interval_ms,
+            &display,
+            shutdown,
+        )
+        .await;
         finish_handle.finish();
         task.await?;
         return outcome;
     }
 
     scan_for_ur(
-        camera,
+        || convert_buffer_to_image(camera.frame()?),
         expected_ur_type,
         interval_ms,
         &ScanDisplay::from_no_preview(no_preview),
@@ -1140,80 +1160,172 @@ async fn scan_with_display(
     .await
 }
 
-/// Reads camera frames on a fixed interval, looking for a multi-part UR whose text starts with
+/// Reads frames from `next_frame` on a fixed interval, looking for a multi-part UR whose text starts with
 /// `expected_ur_type`, until the full message is reconstructed. Shows progress through
 /// `display` each tick. Shared by `from-qr`, `from-qr-batch`, and `batch-sign`'s scan phase --
 /// the only thing that differs between them is which UR type they're waiting for and what they
 /// do with the bytes once complete.
 async fn scan_for_ur(
-    camera: &mut Camera,
+    next_frame: impl FnMut() -> anyhow::Result<image::RgbImage>,
     expected_ur_type: &str,
     interval_ms: u64,
     display: &ScanDisplay,
     shutdown: &mut ShutdownListener,
 ) -> anyhow::Result<ScanOutcome> {
     let mut decoder = ur::Decoder::default();
-    let mut progress = ScanProgress::default();
+    let message = scan_frames(
+        next_frame,
+        ScanProgress::default(),
+        interval_ms,
+        display,
+        shutdown,
+        |content, progress| {
+            if !content.starts_with(expected_ur_type) {
+                progress.last_status = format!("Unexpected UR type: {content}");
+                return Ok(CodeResult::KeepScanning);
+            }
+            progress.record(&content);
+            // A frame of the right UR type can still be rejected by the decoder -- a stale QR
+            // from a previous run, the device looping back to an earlier message, or a corrupted
+            // read that kept the type prefix intact. That's a property of the one frame, not the
+            // scan: record it and keep scanning (same as grid-decode errors) rather than aborting
+            // a possibly hundreds-of-parts session.
+            if let Err(e) = decoder.receive(&content) {
+                return Ok(CodeResult::Rejected(format!("Rejected QR part: {e:?}")));
+            }
+            progress.update_fragments(&decoder);
+            if !decoder.complete() {
+                return Ok(CodeResult::KeepScanning);
+            }
+            decoder
+                .message()
+                .map_err(|e| anyhow!("Failed to extract full message from QR codes: {:?}", e))?
+                .map(CodeResult::Complete)
+                .ok_or_else(|| anyhow!("The QR codes hold no complete message"))
+        },
+    )
+    .await?;
+    Ok(message.map_or(ScanOutcome::ShutdownRequested, ScanOutcome::Complete))
+}
+
+/// Scans with a camera until one QR code holds a text that `parse` accepts.
+///
+/// Preconditions: The error messages of `parse` do not contain the text, because the terminal
+/// shows them and the text can be a secret.
+///
+/// Inputs: `options` selects the camera and the display; `parse` reads the text of a QR code,
+/// which is in lower case; `shutdown` tells the scan to stop.
+///
+/// Outputs: the value that `parse` returns, or `None` if a shutdown was requested first. An
+/// error if the camera cannot be used. A text that `parse` refuses does not end the scan.
+///
+/// Side effects: uses the camera, and writes the camera preview and the progress to stderr.
+/// Reads the choice of a camera from stdin if there are several and `options` names none.
+pub(crate) async fn scan_text<T, E: std::fmt::Display>(
+    options: &ScanOptions,
+    parse: impl Fn(&str) -> Result<T, E>,
+    shutdown: &mut ShutdownListener,
+) -> anyhow::Result<Option<T>> {
+    let mut camera = open_scan_camera(options.camera.as_deref()).await?;
+    eprintln!("Starting detection loop");
+    let value = scan_frames(
+        || convert_buffer_to_image(camera.frame()?),
+        ScanProgress::single_code(),
+        options.interval,
+        &ScanDisplay::from_no_preview(options.no_preview),
+        shutdown,
+        |content, _| Ok(read_text(content, &parse)),
+    )
+    .await?;
+    camera.stop_stream()?;
+    Ok(value)
+}
+
+/// Parses the text of a QR code, and erases the text.
+fn read_text<T, E: std::fmt::Display>(
+    content: String,
+    parse: impl Fn(&str) -> Result<T, E>,
+) -> CodeResult<T> {
+    match parse(Zeroizing::new(content).as_str()) {
+        Ok(value) => CodeResult::Complete(value),
+        Err(e) => CodeResult::Rejected(e.to_string()),
+    }
+}
+
+/// What a scan does after it read the text of a QR code.
+enum CodeResult<T> {
+    /// The scan is complete.
+    Complete(T),
+    /// The scan needs another code.
+    KeepScanning,
+    /// The scan shows this reason and needs another code.
+    Rejected(String),
+}
+
+/// Reads frames on a fixed interval until `read_code` completes the scan.
+///
+/// Preconditions: `interval_ms` is not zero.
+///
+/// Inputs: `next_frame` captures a frame; `progress` is the state to start from; `interval_ms`
+/// is the time between frames in milliseconds; `display` shows the progress; `shutdown` tells
+/// the scan to stop; `read_code` gets the text of each QR code that a frame shows, in lower
+/// case, and can change the progress.
+///
+/// Outputs: the value of [`CodeResult::Complete`], or `None` if a shutdown was requested first.
+/// The errors of `next_frame` and `read_code` end the scan. A code that cannot be decoded does
+/// not.
+///
+/// Side effects: those of `next_frame`, `display` and `read_code`.
+async fn scan_frames<T>(
+    mut next_frame: impl FnMut() -> anyhow::Result<image::RgbImage>,
+    mut progress: ScanProgress,
+    interval_ms: u64,
+    display: &ScanDisplay,
+    shutdown: &mut ShutdownListener,
+    mut read_code: impl FnMut(String, &mut ScanProgress) -> anyhow::Result<CodeResult<T>>,
+) -> anyhow::Result<Option<T>> {
     let mut interval = tokio::time::interval(Duration::from_millis(interval_ms));
 
-    while !decoder.complete() {
+    loop {
         interval.tick().await;
 
         if shutdown.requested() {
-            return Ok(ScanOutcome::ShutdownRequested);
+            return Ok(None);
         }
 
-        let frame = camera.frame()?;
-        let decoded = convert_buffer_to_image(frame)?;
-        let detected_result = detect_qr(&decoded);
-        let detected = matches!(detected_result, Ok((true, _)));
-
-        match &detected_result {
-            Ok((_, Some(content))) if content.starts_with(expected_ur_type) => {
-                progress.record(content);
-                match decoder.receive(content) {
-                    Ok(()) => progress.update_fragments(&decoder),
-                    // A frame of the right UR type can still be rejected by the decoder -- a
-                    // stale QR from a previous run, the device looping back to an earlier
-                    // message, or a corrupted read that kept the type prefix intact. That's a
-                    // property of the one frame, not the scan: record it and keep scanning (same
-                    // as grid-decode errors below) rather than aborting a possibly
-                    // hundreds-of-parts session.
-                    Err(e) => {
-                        progress.last_status = format!("Rejected QR part: {e:?}");
-                        if matches!(display, ScanDisplay::Plain) {
-                            eprintln!("Rejected QR part: {e:?}");
-                        }
-                    }
+        let frame = next_frame()?;
+        let (detected, result) = match detect_qr(&frame) {
+            Ok((detected, Some(content))) => (detected, read_code(content, &mut progress)?),
+            Ok((detected, None)) => (detected, CodeResult::KeepScanning),
+            Err(e) => (
+                false,
+                CodeResult::Rejected(format!("Error while detecting grids: {e}")),
+            ),
+        };
+        let complete = match result {
+            CodeResult::Complete(value) => Some(value),
+            CodeResult::KeepScanning => None,
+            CodeResult::Rejected(reason) => {
+                // The same code is usually in view for many frames.
+                if matches!(display, ScanDisplay::Plain) && progress.last_status != reason {
+                    eprintln!("{reason}");
                 }
+                progress.last_status = reason;
+                None
             }
-            Ok((_, Some(content))) => {
-                progress.last_status = format!("Unexpected UR type: {content}");
-            }
-            Ok((_, None)) => {}
-            Err(e) => {
-                progress.last_status = format!("Error while detecting grids: {e}");
-            }
-        }
+        };
 
         match display {
-            ScanDisplay::Preview => render_preview(&decoded, detected, &progress),
-            ScanDisplay::Plain => {
-                if let Err(e) = &detected_result {
-                    eprintln!("{e}");
-                }
-            }
+            ScanDisplay::Preview => render_preview(&frame, detected, &progress),
+            ScanDisplay::Plain => {}
             #[cfg(feature = "tui")]
-            ScanDisplay::Tui(handle) => handle.update(decoded, detected, progress.clone()),
+            ScanDisplay::Tui(handle) => handle.update(frame, detected, progress.clone()),
+        }
+
+        if complete.is_some() {
+            return Ok(complete);
         }
     }
-
-    Ok(ScanOutcome::Complete(
-        decoder
-            .message()
-            .map_err(|e| anyhow!("Failed to extract full message from QR codes: {:?}", e))?
-            .expect("complete"),
-    ))
 }
 
 /// Tries to find and decode a single QR code in a captured camera frame. `Ok((true, Some(_)))`
@@ -1309,6 +1421,8 @@ fn decode_qr(luma: &image::GrayImage) -> Result<Option<String>, QrDecodeError> {
 /// fragments and a count of them can exceed the fragment total.
 #[derive(Clone, Default)]
 struct ScanProgress {
+    /// Whether the scan needs only one code, which has no fragments.
+    single_code: bool,
     /// `(recovered, total)` source fragments, once the first multi-part frame is accepted.
     fragments: Option<(usize, usize)>,
     frames_seen: usize,
@@ -1316,6 +1430,36 @@ struct ScanProgress {
 }
 
 impl ScanProgress {
+    /// The start of a scan that needs only one code.
+    fn single_code() -> Self {
+        ScanProgress {
+            single_code: true,
+            ..ScanProgress::default()
+        }
+    }
+
+    /// Describes how far the scan is.
+    fn summary(&self) -> String {
+        if self.single_code {
+            "Looking for one QR code".to_string()
+        } else {
+            format!(
+                "{}   |   matching frames read: {}",
+                self.fragments_summary(),
+                self.frames_seen,
+            )
+        }
+    }
+
+    /// Tells the user what to hold in front of the camera.
+    fn hint(&self) -> &'static str {
+        if self.single_code {
+            "no -- hold the QR code so that it fills the frame, and keep it still"
+        } else {
+            "no -- hold the signer so that it fills the frame, and keep it still"
+        }
+    }
+
     /// Records a successfully-decoded QR frame's raw UR text.
     fn record(&mut self, content: &str) {
         self.frames_seen += 1;
@@ -1413,20 +1557,11 @@ fn render_preview(
         out.push_str("\x1b[0m\n");
     }
 
-    let _ = writeln!(
-        out,
-        "{}   |   matching frames read: {}",
-        progress.fragments_summary(),
-        progress.frames_seen,
-    );
+    let _ = writeln!(out, "{}", progress.summary());
     let _ = writeln!(
         out,
         "QR detected: {}   |   {}",
-        if qr_detected {
-            "yes"
-        } else {
-            "no -- hold the signer so that it fills the frame, and keep it still"
-        },
+        if qr_detected { "yes" } else { progress.hint() },
         progress.last_status,
     );
 
@@ -1506,7 +1641,11 @@ fn yuv_to_rgb(y: f32, u: f32, v: f32) -> image::Rgb<u8> {
 
 #[cfg(test)]
 mod tests {
+    use sapling::zip32::ExtendedSpendingKey;
+    use secrecy::ExposeSecret as _;
+
     use super::*;
+    use crate::sapling_key::{decode_sapling_key, encode_sapling_key};
 
     /// The text of one part of an animated code of a hardware signer: 455 upper-case characters,
     /// which make a 61-module code at error correction level L.
@@ -1594,6 +1733,100 @@ mod tests {
     fn detect_qr_finds_nothing_in_a_frame_without_a_code() {
         let wall = image::ImageBuffer::from_pixel(1920, 1080, image::Rgb([225u8, 225, 225]));
         assert_eq!(detect_qr(&wall).unwrap(), (false, None));
+    }
+
+    /// Scans `frames` for one Sapling spending key, and returns what the scan found and the number
+    /// of frames that it read.
+    async fn scan_for_key(
+        frames: Vec<image::RgbImage>,
+    ) -> (
+        anyhow::Result<Option<(NetworkType, ExtendedSpendingKey)>>,
+        usize,
+    ) {
+        let mut read = 0;
+        let mut frames = frames.into_iter();
+        let result = scan_frames(
+            || {
+                read += 1;
+                frames.next().ok_or_else(|| anyhow!("no more frames"))
+            },
+            ScanProgress::single_code(),
+            1,
+            &ScanDisplay::Plain,
+            &mut ShutdownListener::new(),
+            |content, _| Ok(read_text(content, decode_sapling_key)),
+        )
+        .await;
+        (result, read)
+    }
+
+    #[tokio::test]
+    async fn a_scan_reads_a_sapling_key_after_other_codes() {
+        let key = ExtendedSpendingKey::master(&[7; 32]).unwrap();
+        let encoded = encode_sapling_key(NetworkType::Main, &key);
+        let frame = |text: &str| signer_frame(text, 5.0, 230, 0.8);
+        let wall = image::ImageBuffer::from_pixel(1920, 1080, image::Rgb([225u8, 225, 225]));
+        // Bech32 allows a text in upper case, which makes a smaller code.
+        for text in [
+            encoded.expose_secret().clone(),
+            encoded.expose_secret().to_ascii_uppercase(),
+        ] {
+            let frames = vec![
+                wall.clone(),
+                frame("another text"),
+                frame(&text),
+                wall.clone(),
+            ];
+            let (result, read) = scan_for_key(frames).await;
+            assert!(result.unwrap() == Some((NetworkType::Main, key.clone())));
+            assert_eq!(read, 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scan_without_a_key_ends_with_the_error_of_the_camera() {
+        let frames = vec![signer_frame("another text", 5.0, 230, 0.8)];
+        let (result, read) = scan_for_key(frames).await;
+        assert_eq!(result.unwrap_err().to_string(), "no more frames");
+        assert_eq!(read, 2);
+    }
+
+    #[test]
+    fn a_refused_code_does_not_show_its_text() {
+        let secret = "wine gesture someone salmon deposit fit";
+        match read_text(secret.to_string(), decode_sapling_key) {
+            CodeResult::Rejected(reason) => assert!(
+                secret.split(' ').all(|word| !reason.contains(word)),
+                "{reason}"
+            ),
+            _ => panic!("the text is not a key"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scan_for_a_ur_reads_every_part() {
+        let message = [7u8; 300];
+        let mut encoder = ur::Encoder::new(&message, 120, "zcash-pczt").unwrap();
+        let parts = (0..encoder.fragment_count())
+            .map(|_| encoder.next_part().unwrap())
+            .collect::<Vec<_>>();
+        assert!(parts.len() > 1);
+        let mut frames = ["another text".to_string()]
+            .iter()
+            .chain(&parts)
+            .map(|text| signer_frame(text, 5.0, 230, 0.8))
+            .collect::<Vec<_>>()
+            .into_iter();
+        let found = scan_for_ur(
+            || frames.next().ok_or_else(|| anyhow!("no more frames")),
+            UR_ZCASH_PCZT,
+            1,
+            &ScanDisplay::Plain,
+            &mut ShutdownListener::new(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(found, ScanOutcome::Complete(bytes) if bytes == message));
     }
 
     #[test]

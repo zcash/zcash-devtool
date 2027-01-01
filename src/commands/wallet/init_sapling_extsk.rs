@@ -1,22 +1,20 @@
 use anyhow::Context as _;
 use clap::Args;
 use sapling::zip32::ExtendedSpendingKey;
-use secrecy::ExposeSecret as _;
 use zcash_client_backend::data_api::AccountBirthday;
 use zcash_client_sqlite::AccountUuid;
 use zcash_protocol::consensus::NetworkType;
 
 use super::{
-    import_sapling_extsk::{import_key, key_birthday, print_account},
-    init,
+    import_sapling_extsk::{KeySource, import_key, key_birthday, print_account},
     init_fvk::network_of_key,
 };
 use crate::{
+    ShutdownListener,
     config::WalletConfig,
     data::{Network, get_db_paths, init_dbs},
     helpers::identity::recipients_for_identity_file,
     remote::ConnectionArgs,
-    sapling_key::decode_sapling_key,
 };
 
 // Options accepted for the `init-sapling-extsk` command
@@ -44,6 +42,9 @@ pub(crate) struct Command {
     activation_heights: Option<std::path::PathBuf>,
 
     #[command(flatten)]
+    key_source: KeySource,
+
+    #[command(flatten)]
     connection: ConnectionArgs,
 }
 
@@ -62,12 +63,16 @@ enum InitError {
 }
 
 impl Command {
-    pub(crate) async fn run(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
+    pub(crate) async fn run(
+        self,
+        shutdown: ShutdownListener,
+        wallet_dir: Option<String>,
+    ) -> anyhow::Result<()> {
         // Refuse before the user enters the key.
         check_no_wallet(&wallet_dir)?;
-        let (key_network, key) = decode_sapling_key(
-            init::read_secret("Enter the Sapling extended spending key:")?.expose_secret(),
-        )?;
+        let Some((key_network, key)) = self.key_source.read(shutdown).await? else {
+            return Ok(());
+        };
         let params = network_of_key(
             key_network,
             #[cfg(feature = "regtest_support")]

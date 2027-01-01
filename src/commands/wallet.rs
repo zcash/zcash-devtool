@@ -51,7 +51,8 @@ pub(crate) enum Command {
     /// Initialise a new light wallet, without a seed, from a Sapling extended spending key
     ///
     /// The command prompts for the key, or reads one line from stdin when stdin is not a
-    /// terminal.
+    /// terminal. In a build with the `pczt-qr` feature, `--from-qr` reads the key from a QR code
+    /// with a camera.
     InitSaplingExtsk(init_sapling_extsk::Command),
 
     /// Initialise a new view-only light wallet from a ZeWIF interchange file
@@ -76,7 +77,8 @@ pub(crate) enum Command {
     /// Import a Sapling extended spending key as a new account of an existing wallet
     ///
     /// The command prompts for the key, or reads one line from stdin when stdin is not a
-    /// terminal.
+    /// terminal. In a build with the `pczt-qr` feature, `--from-qr` reads the key from a QR code
+    /// with a camera.
     ImportSaplingExtsk(import_sapling_extsk::Command),
 
     /// Import accounts from a ZeWIF interchange file into an existing wallet

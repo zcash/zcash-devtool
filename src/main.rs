@@ -154,7 +154,7 @@ fn main() -> Result<(), anyhow::Error> {
                 commands::wallet::Command::Init(command) => command.run(wallet_dir).await,
                 commands::wallet::Command::InitFvk(command) => command.run(wallet_dir).await,
                 commands::wallet::Command::InitSaplingExtsk(command) => {
-                    command.run(wallet_dir).await
+                    command.run(shutdown, wallet_dir).await
                 }
                 commands::wallet::Command::InitZewif(command) => command.run(wallet_dir).await,
                 commands::wallet::Command::RestoreMnemonic(command) => {
@@ -164,7 +164,7 @@ fn main() -> Result<(), anyhow::Error> {
                 commands::wallet::Command::Reset(command) => command.run(wallet_dir).await,
                 commands::wallet::Command::ImportUfvk(command) => command.run(wallet_dir).await,
                 commands::wallet::Command::ImportSaplingExtsk(command) => {
-                    command.run(wallet_dir).await
+                    command.run(shutdown, wallet_dir).await
                 }
                 commands::wallet::Command::ImportZewif(command) => command.run(wallet_dir).await,
                 commands::wallet::Command::Upgrade(command) => command.run(wallet_dir),
