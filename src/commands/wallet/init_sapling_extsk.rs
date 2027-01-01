@@ -1,5 +1,10 @@
+use anyhow::Context as _;
 use clap::Args;
+use sapling::zip32::ExtendedSpendingKey;
 use secrecy::ExposeSecret as _;
+use zcash_client_backend::data_api::AccountBirthday;
+use zcash_client_sqlite::AccountUuid;
+use zcash_protocol::consensus::NetworkType;
 
 use super::{
     import_sapling_extsk::{import_key, key_birthday, print_account},
@@ -7,8 +12,11 @@ use super::{
     init_fvk::network_of_key,
 };
 use crate::{
-    config::WalletConfig, data::init_dbs, helpers::identity::recipients_for_identity_file,
-    remote::ConnectionArgs, sapling_key::decode_sapling_key,
+    config::WalletConfig,
+    data::{Network, init_dbs},
+    helpers::identity::recipients_for_identity_file,
+    remote::ConnectionArgs,
+    sapling_key::decode_sapling_key,
 };
 
 // Options accepted for the `init-sapling-extsk` command
@@ -39,8 +47,24 @@ pub(crate) struct Command {
     connection: ConnectionArgs,
 }
 
+/// A reason why a wallet cannot be created from a Sapling spending key.
+#[derive(Debug, thiserror::Error)]
+enum InitError {
+    /// The wallet directory holds a wallet.
+    #[error(
+        "a wallet exists in this directory; to add the key to it, use `wallet \
+         import-sapling-extsk`"
+    )]
+    WalletExists,
+    /// The identity file holds no identity.
+    #[error("the identity file holds no age identity to encrypt the key to")]
+    NoRecipients,
+}
+
 impl Command {
     pub(crate) async fn run(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
+        // Refuse before the user enters the key.
+        check_no_wallet(&wallet_dir)?;
         let (key_network, key) = decode_sapling_key(
             init::read_secret("Enter the Sapling extended spending key:")?.expose_secret(),
         )?;
@@ -54,12 +78,9 @@ impl Command {
         let birthday = key_birthday(&mut client, &params, self.birthday).await?;
         let recipients = recipients_for_identity_file(self.identity, "the spending key")?;
 
-        WalletConfig::init_without_mnemonic(wallet_dir.as_ref(), birthday.height(), params)?;
-        let mut db_data = init_dbs(params, wallet_dir.as_ref())?;
-        let account = import_key(
-            &mut db_data,
-            &params,
-            wallet_dir.as_ref(),
+        let account = create_wallet(
+            params,
+            &wallet_dir,
             recipients.iter().map(|r| r.as_ref() as _),
             &self.name,
             (key_network, &key),
@@ -67,5 +88,108 @@ impl Command {
         )?;
         print_account(&params, account, &key);
         Ok(())
+    }
+}
+
+/// Creates a wallet without a mnemonic, with the account of a Sapling spending key.
+///
+/// Preconditions: None.
+///
+/// Inputs: `params` is the network of the wallet; `wallet_dir` is the wallet directory, or
+/// `None` for the default directory; `recipients` are the age recipients to encrypt the key to;
+/// `name` is the name of the account; `key` is the key, with the network that its encoding
+/// names; `birthday` is the birthday of the account.
+///
+/// Outputs: the account. [`InitError::WalletExists`] or [`InitError::NoRecipients`], in which
+/// case nothing is created; or a config or wallet error.
+///
+/// Side effects: creates the wallet directory, config and databases.
+fn create_wallet<'a>(
+    params: Network,
+    wallet_dir: &Option<String>,
+    recipients: impl Iterator<Item = &'a dyn age::Recipient>,
+    name: &str,
+    key: (NetworkType, &ExtendedSpendingKey),
+    birthday: &AccountBirthday,
+) -> anyhow::Result<AccountUuid> {
+    check_no_wallet(wallet_dir)?;
+    let mut recipients = recipients.peekable();
+    if recipients.peek().is_none() {
+        return Err(InitError::NoRecipients.into());
+    }
+    WalletConfig::init_without_mnemonic(wallet_dir.as_ref(), birthday.height(), params)?;
+    let mut db_data = init_dbs(params, wallet_dir.as_ref())?;
+    import_key(
+        &mut db_data,
+        &params,
+        wallet_dir.as_ref(),
+        recipients,
+        name,
+        key,
+        birthday,
+    )
+    .context(
+        "the wallet was created without the account of the key; to add the key, use `wallet \
+         import-sapling-extsk`",
+    )
+}
+
+/// Returns [`InitError::WalletExists`] if the wallet directory holds a wallet.
+fn check_no_wallet(wallet_dir: &Option<String>) -> anyhow::Result<()> {
+    if WalletConfig::exists(wallet_dir.as_ref())? {
+        Err(InitError::WalletExists.into())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use zcash_client_backend::data_api::chain::ChainState;
+    use zcash_primitives::block::BlockHash;
+    use zcash_protocol::consensus::BlockHeight;
+
+    fn create(
+        wallet_dir: &Option<String>,
+        recipients: &[age::x25519::Recipient],
+    ) -> anyhow::Result<AccountUuid> {
+        let prior = ChainState::empty(BlockHeight::from_u32(499_999), BlockHash([0; 32]));
+        create_wallet(
+            Network::Main,
+            wallet_dir,
+            recipients.iter().map(|r| r as _),
+            "paper",
+            (
+                NetworkType::Main,
+                &ExtendedSpendingKey::master(&[1; 32]).unwrap(),
+            ),
+            &AccountBirthday::from_parts(prior, None),
+        )
+    }
+
+    #[test]
+    fn a_failed_init_creates_nothing_and_can_run_again() {
+        let parent = tempfile::tempdir().unwrap();
+        let wallet = parent.path().join("wallet");
+        let wallet_dir = Some(wallet.to_str().unwrap().to_owned());
+
+        let error = create(&wallet_dir, &[]).unwrap_err();
+        assert!(matches!(error.downcast(), Ok(InitError::NoRecipients)));
+        assert!(!wallet.exists());
+
+        let recipient = age::x25519::Identity::generate().to_public();
+        create(&wallet_dir, std::slice::from_ref(&recipient)).unwrap();
+
+        let config = || std::fs::read(wallet.join("keys.toml")).unwrap();
+        let before = config();
+        let error = create(&wallet_dir, &[recipient]).unwrap_err();
+        assert!(
+            error.to_string().contains("import-sapling-extsk"),
+            "{error}"
+        );
+        assert!(matches!(error.downcast(), Ok(InitError::WalletExists)));
+        assert!(config() == before);
     }
 }
