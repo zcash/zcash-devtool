@@ -16,7 +16,7 @@ use crate::{
     config::WalletConfig,
     error,
     remote::ConnectionArgs,
-    spend_authority::KeyStore,
+    spend_authority::{KeyStore, standalone_keys},
     ui::proposal::print_proposal,
     wallet_db::open_wallet_db,
 };
@@ -102,7 +102,8 @@ impl Command {
         )?;
         print_proposal("Proposed transfer", &proposal, &params);
 
-        let spending_keys = authority.into_spending_keys(&db_data, account.id())?;
+        let standalone = standalone_keys(&config, &identities, &proposal)?;
+        let spending_keys = authority.into_spending_keys(&db_data, account.id(), standalone)?;
         send_proposal(&mut client, &mut db_data, &spending_keys, &proposal).await
     }
 }

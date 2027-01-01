@@ -198,6 +198,7 @@ mod tests {
         wallet.store(&NewKeys {
             seeds: vec![],
             sapling: vec![key.clone()],
+            transparent: vec![],
         });
         let account = wallet.import(
             &UnifiedSpendingKey::from_parts(None, Some(key), None).unwrap(),

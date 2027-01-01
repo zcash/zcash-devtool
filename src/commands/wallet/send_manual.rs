@@ -2,7 +2,10 @@
 //! names. The command does not use the input selection, change strategy or proposal checks of
 //! the wallet backend.
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::PathBuf,
+};
 
 use clap::Args;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
@@ -28,6 +31,7 @@ pub(crate) mod shape;
 pub(crate) mod spelling;
 
 use sapling::zip32::DiversifiableFullViewingKey;
+use transparent::address::TransparentAddress;
 use zcash_client_backend::data_api::{
     Account as _, InputSource, WalletCommitmentTrees, WalletRead,
 };
@@ -222,7 +226,10 @@ impl Command {
             .into_iter()
             .filter_map(|account| db.get_account(account).transpose())
             .collect::<Result<Vec<_>, _>>()?;
-        let keys = KeyStore::for_accounts(&config, &identities, &accounts)?;
+        let transparent =
+            config.decrypt_transparent_keys(&identities, &prepared.legacy_addresses())?;
+        let keys = KeyStore::for_accounts(&config, &identities, &accounts)?
+            .with_transparent_keys(transparent);
         let prover = LocalTxProver::bundled();
         let tx = prepared.sign(&db, &keys, &prover, &prover)?;
 
@@ -434,6 +441,18 @@ impl<P: Parameters + Clone> Prepared<P> {
             .map(|account| (account.expose_uuid(), account))
             .collect::<BTreeMap<_, _>>()
             .into_values()
+            .collect()
+    }
+
+    /// Returns the addresses of the legacy transparent inputs.
+    fn legacy_addresses(&self) -> HashSet<TransparentAddress> {
+        self.shape
+            .inputs
+            .iter()
+            .filter_map(|(input, _)| match &input.spend {
+                resolve::InputSpend::Legacy { address, .. } => Some(*address),
+                _ => None,
+            })
             .collect()
     }
 

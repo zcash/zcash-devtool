@@ -39,7 +39,7 @@ use crate::{
     data::Network,
     error,
     remote::ConnectionArgs,
-    spend_authority::KeyStore,
+    spend_authority::{KeyStore, standalone_keys},
     ui::proposal::print_proposal,
     wallet_db::open_wallet_db,
 };
@@ -207,8 +207,9 @@ pub(crate) async fn pay<C: PaymentContext>(
 
     let mut db_data = open_wallet_db(wallet_dir.as_ref(), params, SystemClock, UnwrapErr(SysRng))?;
     let account = select_account(&db_data, context.spending_account())?;
-    let authority = KeyStore::for_accounts(&config, &context.age_identities()?, [&account])?
-        .authority(&params, &account)?;
+    let identities = context.age_identities()?;
+    let authority =
+        KeyStore::for_accounts(&config, &identities, [&account])?.authority(&params, &account)?;
 
     let mut client = context
         .connection_args()
@@ -240,7 +241,8 @@ pub(crate) async fn pay<C: PaymentContext>(
     };
 
     if confirmed {
-        let spending_keys = authority.into_spending_keys(&db_data, account.id())?;
+        let standalone = standalone_keys(&config, &identities, &proposal)?;
+        let spending_keys = authority.into_spending_keys(&db_data, account.id(), standalone)?;
         send_proposal(&mut client, &mut db_data, &spending_keys, &proposal).await?;
     } else {
         println!("Proposal rejected, aborting.");

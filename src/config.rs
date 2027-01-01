@@ -1,16 +1,18 @@
 use age::{Identity, Recipient};
 use anyhow::anyhow;
 use bip0039::Mnemonic;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use sapling::zip32::{DiversifiableFullViewingKey, ExtendedSpendingKey};
+use secp256k1::{PublicKey, SecretKey};
 use secrecy::{ExposeSecret, SecretString, SecretVec};
 use serde::{Deserialize, Serialize};
+use transparent::address::TransparentAddress;
 
-use zcash_keys::keys::{UnifiedFullViewingKey, UnifiedSpendingKey};
+use zcash_keys::keys::{UnifiedFullViewingKey, UnifiedSpendingKey, transparent::Key};
 use zcash_protocol::consensus::{self, BlockHeight, Parameters};
 use zip32::fingerprint::SeedFingerprint;
 
@@ -32,6 +34,7 @@ pub(crate) struct WalletConfig {
     birthday: BlockHeight,
     seeds: Vec<StoredSeed>,
     sapling_keys: Vec<StoredSaplingKey>,
+    transparent_keys: Vec<StoredTransparentKey>,
 }
 
 /// An imported seed.
@@ -53,6 +56,9 @@ enum SeedKind {
 pub(crate) struct NewKeys {
     pub(crate) seeds: Vec<SeedMaterial>,
     pub(crate) sapling: Vec<ExtendedSpendingKey>,
+    /// Keys of P2PKH addresses that no seed derives. The address of a key is that of its
+    /// compressed public key.
+    pub(crate) transparent: Vec<SecretKey>,
 }
 
 /// The numbers of keys that [`WalletConfig::store_keys`] added to a config.
@@ -60,11 +66,18 @@ pub(crate) struct NewKeys {
 pub(crate) struct AddedKeys {
     pub(crate) seeds: usize,
     pub(crate) sapling: usize,
+    pub(crate) transparent: usize,
 }
 
 /// An imported Sapling extended spending key.
 struct StoredSaplingKey {
     viewing_key: DiversifiableFullViewingKey,
+    ciphertext: String,
+}
+
+/// An imported spending key of one P2PKH address.
+struct StoredTransparentKey {
+    pubkey: PublicKey,
     ciphertext: String,
 }
 
@@ -77,6 +90,19 @@ pub(crate) struct HeldKeysError;
 #[derive(Debug, thiserror::Error)]
 #[error("the wallet config holds a spending key that does not match its viewing key")]
 struct SaplingKeyMismatch;
+
+/// The config file decrypts to a transparent spending key that its entry does not describe.
+#[derive(Debug, thiserror::Error)]
+enum StoredTransparentKeyError {
+    /// The plaintext is not a spending key of the network in Wallet Import Format.
+    #[error("the wallet config holds an invalid transparent spending key")]
+    Encoding,
+    /// The spending key has another public key.
+    #[error(
+        "the wallet config holds a transparent spending key that does not match its public key"
+    )]
+    Mismatch,
+}
 
 /// The config file decrypts to a seed that its entry does not describe.
 #[derive(Debug, thiserror::Error)]
@@ -299,6 +325,39 @@ impl WalletConfig {
             .transpose()
     }
 
+    /// Returns the addresses of the imported transparent spending keys.
+    pub(crate) fn transparent_key_addresses(&self) -> HashSet<TransparentAddress> {
+        self.transparent_keys
+            .iter()
+            .map(StoredTransparentKey::address)
+            .collect()
+    }
+
+    /// Decrypts the imported transparent spending keys of some addresses, and no other key.
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs: `identities` are the age identities to decrypt with; `addresses` are the
+    /// addresses.
+    ///
+    /// Outputs: the spending key of each address for which the wallet holds an imported key. An
+    /// error if no identity decrypts such a key, or if the decrypted key is not the key of its
+    /// address.
+    ///
+    /// Side effects: None.
+    pub(crate) fn decrypt_transparent_keys(
+        &self,
+        identities: &[Box<dyn Identity + Send + Sync>],
+        addresses: &HashSet<TransparentAddress>,
+    ) -> Result<HashMap<TransparentAddress, SecretKey>, anyhow::Error> {
+        self.transparent_keys
+            .iter()
+            .map(|stored| (stored.address(), stored))
+            .filter(|(address, _)| addresses.contains(address))
+            .map(|(address, stored)| Ok((address, stored.decrypt(&self.network, identities)?)))
+            .collect()
+    }
+
     /// Adds a Sapling spending key to the config of an existing wallet.
     ///
     /// Preconditions: No other process writes the config of the wallet at the same time.
@@ -366,6 +425,7 @@ impl WalletConfig {
             .iter()
             .chain(self.seeds.iter().map(|seed| &seed.ciphertext))
             .chain(self.sapling_keys.iter().map(|key| &key.ciphertext))
+            .chain(self.transparent_keys.iter().map(|key| &key.ciphertext))
             .next();
         let holders: Vec<_> = identities
             .iter()
@@ -390,8 +450,8 @@ impl WalletConfig {
         first.iter().copied().chain(others.flatten()).collect()
     }
 
-    /// Adds the seeds and the Sapling spending keys that the wallet does not hold yet to the
-    /// config of an existing wallet.
+    /// Adds the seeds and the spending keys that the wallet does not hold yet to the config of an
+    /// existing wallet.
     ///
     /// Preconditions: No other process writes the config of the wallet at the same time.
     ///
@@ -429,6 +489,10 @@ impl WalletConfig {
                 .decrypt_sapling_key(identities.iter().map(|i| i.as_ref() as _), viewing_key)
                 .map_err(|e| e.context(HeldKeysError))?;
         }
+        let mut held_transparent = config.transparent_key_addresses();
+        config
+            .decrypt_transparent_keys(identities, &held_transparent)
+            .map_err(|e| e.context(HeldKeysError))?;
 
         let mut seeds = vec![];
         for material in &keys.seeds {
@@ -449,15 +513,31 @@ impl WalletConfig {
                 held_sapling.push(viewing_key);
             }
         }
+        let mut transparent = vec![];
+        for key in &keys.transparent {
+            if held_transparent.insert(TransparentAddress::from_pubkey(&key.public_key())) {
+                transparent.push(TransparentKeyEncoding::encrypt(
+                    recipients(),
+                    &config.network,
+                    key,
+                )?);
+            }
+        }
 
         let added = AddedKeys {
             seeds: seeds.len(),
             sapling: sapling.len(),
+            transparent: transparent.len(),
         };
         if added != AddedKeys::default() {
             ConfigEncoding {
                 seed: file.seed.into_iter().chain(seeds).collect(),
                 sapling_extsk: file.sapling_extsk.into_iter().chain(sapling).collect(),
+                transparent_key: file
+                    .transparent_key
+                    .into_iter()
+                    .chain(transparent)
+                    .collect(),
                 ..file
             }
             .replace(&path)?;
@@ -506,6 +586,7 @@ fn init_wallet_config<P: AsRef<Path>>(
         },
         seed: vec![],
         sapling_extsk: vec![],
+        transparent_key: vec![],
     };
 
     keys_file.write_all(config.to_toml()?.as_bytes())?;
@@ -569,12 +650,19 @@ impl WalletConfig {
             .map(StoredSeed::from_encoding)
             .collect::<Result<_, _>>()?;
 
+        let transparent_keys = config
+            .transparent_key
+            .iter()
+            .map(StoredTransparentKey::from_encoding)
+            .collect::<Result<_, _>>()?;
+
         Ok(Self {
             network,
             seed_ciphertext: config.mnemonic.clone(),
             birthday,
             seeds,
             sapling_keys,
+            transparent_keys,
         })
     }
 }
@@ -598,6 +686,9 @@ struct ConfigEncoding {
     /// The imported Sapling spending keys.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sapling_extsk: Vec<SaplingKeyEncoding>,
+    /// The imported spending keys of P2PKH addresses that no seed derives.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    transparent_key: Vec<TransparentKeyEncoding>,
 }
 
 impl ConfigEncoding {
@@ -663,6 +754,78 @@ impl SaplingKeyEncoding {
                 .encode(network)?,
             ciphertext: encrypt_armored(recipients, encoded.expose_secret().as_bytes())?,
         })
+    }
+}
+
+/// An imported transparent spending key, as the config file holds it.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TransparentKeyEncoding {
+    /// The compressed public key of the key, in hexadecimal.
+    pubkey: String,
+    /// The armored age file whose plaintext is the key in Wallet Import Format.
+    ciphertext: String,
+}
+
+impl TransparentKeyEncoding {
+    /// Encrypts a transparent spending key of `network`.
+    fn encrypt<'a>(
+        recipients: impl Iterator<Item = &'a dyn age::Recipient>,
+        network: &Network,
+        key: &SecretKey,
+    ) -> Result<Self, anyhow::Error> {
+        let encoded = Key::new(*key, true).encode_base58(network.network_type());
+        Ok(Self {
+            pubkey: hex::encode(key.public_key().serialize()),
+            ciphertext: encrypt_armored(recipients, encoded.expose_secret().as_bytes())?,
+        })
+    }
+}
+
+impl StoredTransparentKey {
+    /// Interprets an entry of the config file.
+    fn from_encoding(encoding: &TransparentKeyEncoding) -> Result<Self, error::Error> {
+        let pubkey = hex::decode(&encoding.pubkey)
+            .ok()
+            .and_then(|bytes| PublicKey::from_slice(&bytes).ok())
+            .ok_or(error::Error::InvalidKeysFile)?;
+        Ok(Self {
+            pubkey,
+            ciphertext: encoding.ciphertext.clone(),
+        })
+    }
+
+    /// Returns the P2PKH address of the compressed public key.
+    fn address(&self) -> TransparentAddress {
+        TransparentAddress::from_pubkey(&self.pubkey)
+    }
+
+    /// Decrypts the key.
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs: `network` is the network of the wallet; `identities` are the age identities to
+    /// decrypt with.
+    ///
+    /// Outputs: the key. An error if no identity decrypts the key, if the plaintext is not a key
+    /// of `network`, or if the key has another public key.
+    ///
+    /// Side effects: None.
+    fn decrypt(
+        &self,
+        network: &Network,
+        identities: &[Box<dyn Identity + Send + Sync>],
+    ) -> Result<SecretKey, anyhow::Error> {
+        let identities = identities.iter().map(|i| i.as_ref() as _);
+        let plaintext = decrypt_armored(identities, &self.ciphertext)?;
+        let text = SecretString::new(std::str::from_utf8(plaintext.expose_secret())?.to_owned());
+        let key = Key::decode_base58(network.network_type(), &text)
+            .map_err(|_| StoredTransparentKeyError::Encoding)?;
+        if key.pubkey() == self.pubkey {
+            Ok(*key.secret())
+        } else {
+            Err(StoredTransparentKeyError::Mismatch.into())
+        }
     }
 }
 
@@ -1401,10 +1564,15 @@ mod seed_tests {
         ExtendedSpendingKey::master(&[seed; 32]).unwrap()
     }
 
+    fn transparent(byte: u8) -> SecretKey {
+        SecretKey::from_secret_bytes([byte; 32]).unwrap()
+    }
+
     fn seeds(seeds: Vec<SeedMaterial>) -> NewKeys {
         NewKeys {
             seeds,
             sapling: vec![],
+            transparent: vec![],
         }
     }
 
@@ -1415,12 +1583,14 @@ mod seed_tests {
         let added = wallet.store(&NewKeys {
             seeds: vec![raw(1), japanese()],
             sapling: vec![sapling(1)],
+            transparent: vec![transparent(1), transparent(2)],
         });
         assert_eq!(
             added,
             AddedKeys {
                 seeds: 2,
-                sapling: 1
+                sapling: 1,
+                transparent: 2,
             }
         );
 
@@ -1446,6 +1616,50 @@ mod seed_tests {
     }
 
     #[test]
+    fn stored_transparent_keys_are_found_by_address() {
+        let wallet = Wallet::new(None);
+        wallet.store(&NewKeys {
+            transparent: vec![transparent(1), transparent(2)],
+            ..NewKeys::default()
+        });
+        let config = wallet.config();
+        let address = |byte| TransparentAddress::from_pubkey(&transparent(byte).public_key());
+        assert_eq!(
+            config.transparent_key_addresses(),
+            HashSet::from([address(1), address(2)])
+        );
+        assert_eq!(
+            config
+                .decrypt_transparent_keys(
+                    &identities(&wallet.id),
+                    &HashSet::from([address(2), address(3)]),
+                )
+                .unwrap(),
+            HashMap::from([(address(2), transparent(2))])
+        );
+    }
+
+    #[test]
+    fn a_transparent_key_under_another_public_key_is_refused() {
+        let wallet = Wallet::new(None);
+        wallet.store(&NewKeys {
+            transparent: vec![transparent(1)],
+            ..NewKeys::default()
+        });
+        let pubkey = |byte| hex::encode(transparent(byte).public_key().serialize());
+        let file = wallet.file().replace(&pubkey(1), &pubkey(2));
+        fs::write(wallet.dir.path().join(KEYS_FILE), file).unwrap();
+        let config = wallet.config();
+        let error = config
+            .decrypt_transparent_keys(&identities(&wallet.id), &config.transparent_key_addresses())
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(StoredTransparentKeyError::Mismatch)
+        ));
+    }
+
+    #[test]
     fn the_default_seed_is_the_own_mnemonic_or_the_first_imported_one() {
         let own = <Mnemonic<English>>::generate(Count::Words24);
         let wallet = Wallet::new(Some(&own));
@@ -1467,12 +1681,14 @@ mod seed_tests {
         let keys = NewKeys {
             seeds: vec![bip39(&own), raw(1), raw(1)],
             sapling: vec![sapling(1), sapling(1)],
+            transparent: vec![transparent(1), transparent(1)],
         };
         assert_eq!(
             wallet.store(&keys),
             AddedKeys {
                 seeds: 1,
-                sapling: 1
+                sapling: 1,
+                transparent: 1,
             }
         );
         let file = wallet.file();
@@ -1489,6 +1705,12 @@ mod seed_tests {
             NewKeys {
                 seeds: vec![],
                 sapling: vec![sapling(1)],
+                transparent: vec![],
+            },
+            NewKeys {
+                seeds: vec![],
+                sapling: vec![],
+                transparent: vec![transparent(1)],
             },
         ];
         for (own, held) in [
@@ -1498,6 +1720,7 @@ mod seed_tests {
             ),
             (None, &held[1]),
             (None, &held[2]),
+            (None, &held[3]),
         ] {
             let wallet = Wallet::new(own.as_ref());
             wallet.store(held);

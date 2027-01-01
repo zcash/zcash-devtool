@@ -7,7 +7,7 @@ use uuid::Uuid;
 use zcash_address::ZcashAddress;
 use zcash_client_backend::{
     data_api::{
-        Account as _, MaxSpendMode,
+        Account as _, MaxSpendMode, WalletRead as _,
         error::Error as WalletError,
         wallet::{
             ConfirmationsPolicy,
@@ -36,7 +36,10 @@ use zcash_protocol::{
 use zip321::{Payment, TransactionRequest};
 
 use crate::{
-    commands::select_account, config::get_wallet_network, error, ui::proposal::print_proposal,
+    commands::select_account,
+    config::get_wallet_network,
+    error,
+    ui::{format_zec, proposal::print_proposal},
     wallet_db::open_wallet_db,
 };
 
@@ -324,7 +327,8 @@ pub(crate) fn propose_payment(
 /// - Outputs: a proposal that spends the Sapling, Orchard and Ironwood notes of the account and
 ///   has no change. It omits each note worth no more than the ZIP 317 marginal fee, and each
 ///   locked note. An error if the wallet is not synced, if the notes do not cover the fee, or
-///   if the recipient cannot receive the payment or the memo.
+///   if the recipient cannot receive the payment or the memo. If the account has no shielded
+///   funds and has transparent funds, the error names `wallet shield`.
 /// - Side effects: None.
 pub(crate) fn propose_send_max(
     db_data: &mut WalletDb<
@@ -361,8 +365,22 @@ pub(crate) fn propose_send_max(
     .map_err(|e| {
         let not_yet_spendable =
             matches!(&e, WalletError::DataSource(SqliteClientError::IneligibleNotes));
+        let no_shielded_funds = matches!(
+            &e,
+            WalletError::InsufficientFunds { available, .. } if *available == Zatoshis::ZERO
+        );
         let e = proposal_error(e, error::Error::SendMax);
-        if not_yet_spendable {
+        // The first error is the one to report, so a failure to read the balance adds nothing.
+        let transparent = no_shielded_funds
+            .then(|| transparent_funds(db_data, account, confirmations_policy).ok())
+            .flatten()
+            .filter(|value| *value > Zatoshis::ZERO);
+        if let Some(value) = transparent {
+            e.context(format!(
+                "This command spends shielded funds only. The account has no shielded funds, and {} in transparent funds. Run `wallet shield` first, and send the funds when that transaction has enough confirmations.",
+                format_zec(value, params.network_type()),
+            ))
+        } else if not_yet_spendable {
             e.context(
                 "The wallet cannot spend some notes of this account yet. Sync the wallet or wait for more confirmations, or pass --only-spendable to leave these notes in the account.",
             )
@@ -370,6 +388,35 @@ pub(crate) fn propose_send_max(
             e
         }
     })
+}
+
+/// Returns the transparent funds of an account that a transaction can spend now.
+///
+/// - Preconditions: None.
+/// - Inputs: `db_data` is the wallet database. `account` is the account. `confirmations_policy` is
+///   the number of confirmations that a coin needs.
+/// - Outputs: the funds, which include the funds of post-quantum receivers. Zero if the wallet is
+///   not synced.
+/// - Side effects: None.
+fn transparent_funds(
+    db_data: &WalletDb<
+        rusqlite::Connection,
+        impl Parameters + zip315::Parameters,
+        impl Clock,
+        impl rand::Rng,
+    >,
+    account: AccountUuid,
+    confirmations_policy: ConfirmationsPolicy,
+) -> Result<Zatoshis, SqliteClientError> {
+    let Some(tip) = db_data.chain_height()? else {
+        return Ok(Zatoshis::ZERO);
+    };
+    Ok(db_data
+        .get_transparent_balances(account, (tip + 1).into(), confirmations_policy)?
+        .into_values()
+        .map(|(_, balance)| balance.spendable_value())
+        .sum::<Option<Zatoshis>>()
+        .unwrap_or(Zatoshis::ZERO))
 }
 
 /// Returns the error to report for a proposal that the wallet backend could not make.
@@ -406,11 +453,8 @@ mod tests {
     use transparent::{address::TransparentAddress, bundle::pq};
     use zcash_address::unified::{Zip273Receiver, Zip273Scheme};
     use zcash_client_backend::{
-        data_api::{
-            WalletRead as _,
-            testing::{
-                AddressType, TestBuilder, TestState, pool::dsl::TestDsl, sapling::SaplingPoolTester,
-            },
+        data_api::testing::{
+            AddressType, TestBuilder, TestState, pool::dsl::TestDsl, sapling::SaplingPoolTester,
         },
         proposal::ProposalError,
         wallet::OvkPolicy,
@@ -607,6 +651,40 @@ mod tests {
         let proposal = send_max(&mut state, MaxSpendMode::MaxSpendable).unwrap();
         let (amount, fee) = payment_and_fee(&proposal);
         assert_eq!(amount + fee, Some(Zatoshis::const_from_u64(60_000)));
+    }
+
+    #[test]
+    fn send_max_names_shield_for_an_account_with_transparent_funds_only() {
+        let mut state = wallet_with_confirmed_notes(&[]);
+        let error = send_max(&mut state, MaxSpendMode::Everything).unwrap_err();
+        assert!(!error.to_string().contains("wallet shield"), "{error}");
+
+        let account = state.test_account().unwrap().id();
+        let receivers = state
+            .wallet()
+            .db()
+            .get_transparent_receivers(account, false, false)
+            .unwrap();
+        let address = receivers.keys().find_map(|receiver| receiver.legacy());
+        let (height, _, _) = state.generate_next_block_transparent(
+            &[],
+            &[(*address.unwrap(), Zatoshis::const_from_u64(70_000))],
+        );
+        state.scan_cached_blocks(height, 1);
+        for _ in 0..10 {
+            let (height, _) = state.generate_empty_block();
+            state.scan_cached_blocks(height, 1);
+        }
+        let error = send_max(&mut state, MaxSpendMode::Everything).unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.contains("wallet shield") && text.contains("0.0007"),
+            "{text}"
+        );
+        assert!(matches!(
+            error.downcast_ref::<error::Error>(),
+            Some(error::Error::SendMax(WalletError::InsufficientFunds { .. }))
+        ));
     }
 
     /// A wallet whose account holds one Sapling note of each value, with ten confirmations.

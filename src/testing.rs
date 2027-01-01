@@ -110,6 +110,7 @@ impl DiskWallet {
                 .map(|seed| SeedMaterial::Raw((*seed).clone().into_bytes()))
                 .collect(),
             sapling: vec![],
+            transparent: vec![],
         });
     }
 
