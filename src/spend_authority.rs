@@ -80,7 +80,7 @@ pub(crate) fn imported_sapling_viewing_key<A: Account>(
 }
 
 /// Returns whether a viewing key has an item for Sapling, and none for another pool.
-fn is_sapling_only(ufvk: &UnifiedFullViewingKey) -> bool {
+pub(crate) fn is_sapling_only(ufvk: &UnifiedFullViewingKey) -> bool {
     ufvk.has_sapling()
         && !ufvk.has_orchard()
         && !ufvk.has_zip273()

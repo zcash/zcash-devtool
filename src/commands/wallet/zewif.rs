@@ -6,6 +6,12 @@
 //! capability that devtool does not hold. Spending imports await a multi-seed
 //! keystore.
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the import of spending keys will use it")
+)]
+mod secrets;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
@@ -850,7 +856,7 @@ mod tests {
     }
 
     /// A testnet document holding the given accounts in a single wallet.
-    fn document(accounts: Vec<::zewif::Account>) -> ::zewif::Zewif {
+    pub(super) fn document(accounts: Vec<::zewif::Account>) -> ::zewif::Zewif {
         let mut doc = ::zewif::Zewif::new(
             ::zewif::BlockHeight::from(3_000_000u32),
             ::zewif::BlockHash::from_bytes([0xEE; 32]),
