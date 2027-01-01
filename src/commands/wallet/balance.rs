@@ -158,7 +158,6 @@ impl Command {
                 "    Ironwood Spendable: {}",
                 printer.format(balance.ironwood_balance().spendable_value(), net),
             );
-            #[cfg(feature = "transparent-inputs")]
             println!(
                 "  Unshielded Spendable: {}",
                 printer.format(balance.unshielded_balance().spendable_value(), net),

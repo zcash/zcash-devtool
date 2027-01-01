@@ -292,7 +292,7 @@ Threshold wallet Treasury (account <UUID>):   1.00000000 TAZ (needs 2 of 3 signa
 
 The wallet never counts this value as spendable, because this wallet alone cannot spend it: "Post-quantum Spendable" and the other "Spendable" lines hold only the coins of this wallet's own account. `wallet balance <UUID>` with the UUID of the policy account shows that account, and its "Balance" line holds the same value. `wallet balance --json` gives the same data in the list `threshold_wallets`. `wallet sync` asks the server for unspent coins, so it finds a new coin of the threshold wallet, but it does not learn that a coin was spent. Run `wallet enhance`, or `wallet sync --enhance`, after a payment out of the threshold wallet: the wallet then fetches the transactions of each address and removes the spent coins from the balance.
 
-A command that takes an optional account UUID, such as `wallet send` or `wallet balance`, still uses the account of this wallet when you give no UUID. A policy account is never the default account.
+A command that takes an optional account UUID, such as `wallet send` or `wallet balance`, still uses the account of this wallet when you give no UUID. A policy account is never the default account, so a wallet that holds only policy accounts requires the UUID.
 
 To pay to the threshold wallet and to spend from it:
 

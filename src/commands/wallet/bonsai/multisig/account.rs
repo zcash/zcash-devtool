@@ -461,6 +461,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_policy_account_is_not_the_default_when_it_is_the_only_account() {
+        let (mut wallet, own_account, birthday) = wallet_with_one_account();
+        let Registration::Imported(account) =
+            register(&mut wallet, &vector_policy(), &birthday).unwrap()
+        else {
+            panic!("the first call adds the policy account");
+        };
+        wallet.delete_account(own_account).unwrap();
+
+        assert!(select_account(&wallet, None).is_err());
+        assert_eq!(
+            select_account(&wallet, Some(account.expose_uuid()))
+                .unwrap()
+                .id(),
+            account
+        );
+        // A command that deletes an account still accepts the only account as the default.
+        assert_eq!(select_only_account(&wallet, None).unwrap().id(), account);
+    }
+
+    #[test]
     fn a_command_that_deletes_an_account_has_no_default_beside_a_policy_account() {
         let (mut wallet, own_account, birthday) = wallet_with_one_account();
         assert_eq!(

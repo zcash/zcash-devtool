@@ -39,7 +39,6 @@ use crate::{
     wallet_db::open_wallet_db,
 };
 
-#[cfg(feature = "transparent-inputs")]
 use {
     ::transparent::{
         address::Script,
@@ -187,7 +186,6 @@ impl Command {
             }
 
             // Refresh UTXOs for the accounts in the wallet.
-            #[cfg(feature = "transparent-inputs")]
             for account_id in db_data.get_account_ids()? {
                 info!(
                     "Refreshing UTXOs for {:?} from height {}",
@@ -871,7 +869,6 @@ fn scan_blocks<P: Parameters + zip315::Parameters + Send + 'static>(
 /// TXOs from `lightwalletd` instead of just UTXOs.
 ///
 /// [a comment in the Android SDK]: https://github.com/Electric-Coin-Company/zcash-android-wallet-sdk/blob/855204fc8ae4057fdac939f98df4aa38c8e662f1/sdk-lib/src/main/java/cash/z/ecc/android/sdk/block/processor/CompactBlockProcessor.kt#L979-L991
-#[cfg(feature = "transparent-inputs")]
 async fn refresh_utxos<P: Parameters + zip315::Parameters>(
     params: &P,
     client: &mut CompactTxStreamerClient<Channel>,
