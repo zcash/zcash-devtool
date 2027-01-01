@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     config::WalletConfig,
-    data::{Network, init_dbs},
+    data::{Network, get_db_paths, init_dbs},
     helpers::identity::recipients_for_identity_file,
     remote::ConnectionArgs,
     sapling_key::decode_sapling_key,
@@ -101,7 +101,8 @@ impl Command {
 /// names; `birthday` is the birthday of the account.
 ///
 /// Outputs: the account. [`InitError::WalletExists`] or [`InitError::NoRecipients`], in which
-/// case nothing is created; or a config or wallet error.
+/// case nothing is created; or a config or wallet error. If the
+/// databases cannot be created, the same call can run again.
 ///
 /// Side effects: creates the wallet directory, config and databases.
 fn create_wallet<'a>(
@@ -117,8 +118,11 @@ fn create_wallet<'a>(
     if recipients.peek().is_none() {
         return Err(InitError::NoRecipients.into());
     }
-    WalletConfig::init_without_mnemonic(wallet_dir.as_ref(), birthday.height(), params)?;
+    // A directory with a config is a wallet, which cannot be created again. Write the config
+    // after the databases, so that the command can run again if it cannot create them.
+    std::fs::create_dir_all(get_db_paths(wallet_dir.as_ref()).0)?;
     let mut db_data = init_dbs(params, wallet_dir.as_ref())?;
+    WalletConfig::init_without_mnemonic(wallet_dir.as_ref(), birthday.height(), params)?;
     import_key(
         &mut db_data,
         &params,
@@ -191,5 +195,17 @@ mod tests {
         );
         assert!(matches!(error.downcast(), Ok(InitError::WalletExists)));
         assert!(config() == before);
+    }
+
+    #[test]
+    fn an_init_that_cannot_create_the_databases_can_run_again() {
+        let wallet = tempfile::tempdir().unwrap();
+        let wallet_dir = Some(wallet.path().to_str().unwrap().to_owned());
+        let recipient = [age::x25519::Identity::generate().to_public()];
+        let obstacle = wallet.path().join("blockmeta.sqlite");
+        std::fs::create_dir(&obstacle).unwrap();
+        assert!(create(&wallet_dir, &recipient).is_err());
+        std::fs::remove_dir(&obstacle).unwrap();
+        create(&wallet_dir, &recipient).unwrap();
     }
 }
