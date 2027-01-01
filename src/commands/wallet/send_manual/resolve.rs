@@ -295,7 +295,7 @@ where
             coin: coin.clone(),
             address: *output.recipient_address(),
         },
-        (WalletTransparentCoin::Pq(coin), TransparentReceiver::PqP2sh(receiver)) => {
+        (WalletTransparentCoin::Pq(coin), TransparentReceiver::Zip273(receiver)) => {
             InputSpend::Pq {
                 coin: coin.clone(),
                 receiver,

@@ -909,10 +909,10 @@ async fn refresh_utxos<P: Parameters + zip315::Parameters>(
                     let height = Some(BlockHeight::from(u32::try_from(reply.height)?));
                     // A UTXO fetched from lightwalletd carries no wallet-account context; the
                     // wallet associates it on store.
-                    match receivers.get(&reply.address).and_then(|r| r.pq_p2sh()) {
+                    match receivers.get(&reply.address).and_then(|r| r.zip273()) {
                         Some(pq) => Ok(WalletTransparentOutput::from_pq_coin(
                             outpoint,
-                            zcash_keys::keys::transparent::pq::receiver_output(pq, value),
+                            zcash_keys::keys::zip273::receiver_output(pq, value),
                             height,
                             None,
                             None,

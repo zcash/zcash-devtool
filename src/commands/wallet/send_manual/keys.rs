@@ -14,10 +14,8 @@ use zcash_keys::{
     address::TransparentReceiver,
     keys::{
         UnifiedFullViewingKey, UnifiedSpendingKey,
-        transparent::{
-            NonHardenedChildIndex, TransparentKeyScope,
-            pq::{SeedPqSigner, pq_receiver},
-        },
+        transparent::{NonHardenedChildIndex, TransparentKeyScope},
+        zip273::{SeedSigner, public_key_receiver},
     },
 };
 use zcash_protocol::{consensus::Parameters, value::Zatoshis};
@@ -110,7 +108,7 @@ where
                     .get_pq_spending_key_origins(input.account)?
                     .into_iter()
                     .map(|(key, _)| key)
-                    .find(|key| pq_receiver(key) == *receiver)
+                    .find(|key| public_key_receiver(key) == *receiver)
                     .ok_or_else(not_registered)?;
                 let info = PqInputInfo::from_parts(
                     input.input.outpoint(),
@@ -131,7 +129,7 @@ where
 /// The secret keys that sign every input of a transaction.
 pub(crate) struct SigningKeys {
     pub(crate) transparent: TransparentSigningSet,
-    pub(crate) pq: SeedPqSigner,
+    pub(crate) pq: SeedSigner,
     pub(crate) sapling: Vec<sapling::zip32::ExtendedSpendingKey>,
     pub(crate) orchard: Vec<orchard::keys::SpendAuthorizingKey>,
 }
@@ -175,7 +173,7 @@ where
         SeedFingerprint::from_seed(seed.expose_secret()).ok_or(SendManualError::InvalidSeed)?;
     let mut keys = SigningKeys {
         transparent: TransparentSigningSet::new(),
-        pq: SeedPqSigner::new(SecretVec::new(seed.expose_secret().clone()))
+        pq: SeedSigner::new(SecretVec::new(seed.expose_secret().clone()))
             .map_err(|_| SendManualError::InvalidSeed)?,
         sapling: vec![],
         orchard: vec![],

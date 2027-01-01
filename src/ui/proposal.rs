@@ -202,10 +202,10 @@ fn transparent_receiver_string<P: Parameters>(
     receiver: &zcash_keys::address::TransparentReceiver,
     params: &P,
 ) -> String {
-    match (receiver.legacy(), receiver.pq_p2sh()) {
+    match (receiver.legacy(), receiver.zip273()) {
         (Some(address), _) => address.encode(params),
         (None, Some(pq)) => {
-            zcash_keys::address::UnifiedAddress::from_pq_p2sh_receiver(None, *pq, None, None)
+            zcash_keys::address::UnifiedAddress::from_zip273_receiver(None, *pq, None, None)
                 .encode(params)
         }
         (None, None) => "(unknown transparent receiver)".to_owned(),

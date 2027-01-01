@@ -94,8 +94,8 @@ impl Command {
                         zcash_keys::address::TransparentReceiver::Legacy(addr) => {
                             Address::from(*addr).encode(&params)
                         }
-                        zcash_keys::address::TransparentReceiver::PqP2sh(receiver) => {
-                            zcash_keys::address::UnifiedAddress::from_pq_p2sh_receiver(
+                        zcash_keys::address::TransparentReceiver::Zip273(receiver) => {
+                            zcash_keys::address::UnifiedAddress::from_zip273_receiver(
                                 None, *receiver, None, None,
                             )
                             .encode(&params)
@@ -130,8 +130,8 @@ impl Command {
                         .get_transparent_receivers(account.id(), false, false)?
                         .into_keys()
                         .filter_map(|receiver| {
-                            receiver.pq_p2sh().map(|pq| {
-                                UnifiedAddress::from_pq_p2sh_receiver(None, *pq, None, None)
+                            receiver.zip273().map(|pq| {
+                                UnifiedAddress::from_zip273_receiver(None, *pq, None, None)
                                     .encode(&params)
                             })
                         })

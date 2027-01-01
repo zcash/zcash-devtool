@@ -68,7 +68,7 @@ use secrecy::ExposeSecret;
 use time::OffsetDateTime;
 use transparent::bundle::pq::bonsai::PublicKey;
 use uuid::Uuid;
-use zcash_keys::keys::transparent::pq::PqKeyIndex;
+use zcash_keys::keys::zip273::PqKeyIndex;
 use zcash_protocol::consensus::{NetworkConstants, NetworkType, Parameters};
 use zip32::fingerprint::SeedFingerprint;
 

@@ -22,7 +22,7 @@ use pczt::{
     roles::{creator::Creator, updater::Updater},
 };
 use transparent::bundle::pq::bonsai::{KeyMode, PublicKey};
-use zcash_keys::keys::transparent::pq::{PqKeyIndex, PqKeyTree};
+use zcash_keys::keys::zip273::{KeyTree, PqKeyIndex};
 use zcash_protocol::consensus::{BlockHeight, BranchId, NetworkType};
 
 use super::{messages::CosignerId, store::IssuedAccount};
@@ -75,7 +75,7 @@ fn key_origins(
             let key_index =
                 PqKeyIndex::from_u32(index).ok_or(HardwareError::IndexOutOfRange(index))?;
             Ok(RequestedPqKey::external_key(
-                PqKeyTree::Zip48Threshold,
+                KeyTree::Zip48Threshold,
                 network,
                 *cosigner.seed_fingerprint(),
                 cosigner.account(),
@@ -167,7 +167,7 @@ mod tests {
     use pczt::roles::low_level_signer;
     use secrecy::SecretVec;
     use time::OffsetDateTime;
-    use zcash_keys::keys::transparent::pq::{PqKeyOrigin, SeedPqSigner};
+    use zcash_keys::keys::zip273::{KeyOrigin, SeedSigner};
     use zip32::{AccountId, Scope, fingerprint::SeedFingerprint};
 
     use super::*;
@@ -207,14 +207,14 @@ mod tests {
     /// Answers `request` as a hardware signer with `seed` does: it writes the key of each
     /// requested origin of its own seed, and leaves out the origins of `skip`.
     fn answer(request: Pczt, seed: &[u8; 32], skip: &[u32]) -> Pczt {
-        let keys = SeedPqSigner::new(SecretVec::new(seed.to_vec())).unwrap();
+        let keys = SeedSigner::new(SecretVec::new(seed.to_vec())).unwrap();
         let fingerprint = SeedFingerprint::from_seed(seed).unwrap();
         low_level_signer::Signer::new(request)
             .unwrap()
             // The Signer role asks only for the origins of this seed.
             .answer_pq_key_requests(&fingerprint, |requested| {
                 let origin = requested.origin();
-                let origin = PqKeyOrigin::from_registered_path(
+                let origin = KeyOrigin::from_registered_path(
                     NetworkType::Test,
                     *origin.zip_number(),
                     origin.path(),

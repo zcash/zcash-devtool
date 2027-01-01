@@ -21,9 +21,9 @@ use zcash_client_backend::{data_api::Account, proto::service};
 use zcash_client_sqlite::util::SystemClock;
 use zcash_keys::{
     address::{Address, TransparentReceiver, UnifiedAddress},
-    keys::transparent::{
-        AccountPrivKey, NonHardenedChildIndex,
-        pq::{PqKeyIndex, PqKeyOrigin, SeedPqSigner, pq_receiver},
+    keys::{
+        transparent::{AccountPrivKey, NonHardenedChildIndex},
+        zip273::{KeyOrigin, PqKeyIndex, SeedSigner, public_key_receiver},
     },
 };
 use zcash_primitives::transaction::{
@@ -401,8 +401,8 @@ impl KeyArgs {
         Ok((wallet.network, wallet.account, wallet.seed))
     }
 
-    fn origin(&self, network: Network, account: AccountId) -> anyhow::Result<PqKeyOrigin> {
-        Ok(PqKeyOrigin::zip333(
+    fn origin(&self, network: Network, account: AccountId) -> anyhow::Result<KeyOrigin> {
+        Ok(KeyOrigin::zip333(
             network.network_type(),
             account,
             Scope::External,
@@ -422,9 +422,9 @@ impl Command {
         match self {
             Self::Address(AddressArgs { key, details }) => {
                 let (network, account, seed) = key.load(wallet_dir.as_ref())?;
-                let key = SeedPqSigner::new(seed)?.public_key(&key.origin(network, account)?)?;
-                let receiver = pq_receiver(&key);
-                let address = UnifiedAddress::from_pq_p2sh_receiver(None, receiver, None, None)
+                let key = SeedSigner::new(seed)?.public_key(&key.origin(network, account)?)?;
+                let receiver = public_key_receiver(&key);
+                let address = UnifiedAddress::from_zip273_receiver(None, receiver, None, None)
                     .encode(&network);
                 if details {
                     println!("Public key: {}", hex::encode(key.as_bytes()));
@@ -449,7 +449,7 @@ impl Fund {
         let (network, account, seed) = self.transfer.key.load(wallet_dir)?;
         let account_key = AccountPrivKey::from_seed(&network, seed.expose_secret(), account)?;
         let mut signing_set = TransparentSigningSet::new();
-        let signer = SeedPqSigner::new(seed)?;
+        let signer = SeedSigner::new(seed)?;
         let (inputs, receiver, change_address, expiry) = if let Some(address) = &self.address {
             let (receiver, expiry) =
                 fund_receiver(network, address, self.transfer.target_height.into())?;
@@ -478,7 +478,7 @@ impl Fund {
             let index = transparent_index(self.transparent_index)?;
             let pubkey = signing_set.add_key(account_key.derive_external_secret_key(index)?);
             let origin = self.transfer.key.origin(network, account)?;
-            let receiver = pq_receiver(&signer.public_key(&origin)?);
+            let receiver = public_key_receiver(&signer.public_key(&origin)?);
             let (previous, index) = self.transfer.previous_output()?;
             let coin = previous
                 .transparent_bundle()
@@ -528,9 +528,9 @@ impl Spend {
             self.allow_transparent_fallback,
         )?;
         let origin = self.transfer.key.origin(network, account)?;
-        let mut signer = SeedPqSigner::new(seed)?;
+        let mut signer = SeedSigner::new(seed)?;
         let key = signer.public_key(&origin)?;
-        let receiver = pq_receiver(&key);
+        let receiver = public_key_receiver(&key);
         let (outpoint, coin) = if let Some(ExplicitCoin { outpoint, value }) = &self.input {
             (outpoint.clone(), pq_output(&receiver, *value))
         } else {
@@ -556,7 +556,7 @@ impl Spend {
         network: Network,
         destination: SpendDestination,
         expiry: Option<BlockHeight>,
-        signer: &SeedPqSigner,
+        signer: &SeedSigner,
         input: PqInputInfo<Zatoshis>,
         receiver: Zip273Receiver,
     ) -> anyhow::Result<Payment> {
@@ -609,7 +609,7 @@ fn fund_receiver(
 ) -> anyhow::Result<(Zip273Receiver, Option<BlockHeight>)> {
     let address = UnifiedAddress::decode(&network, encoded)?;
     let receiver = *address
-        .pq_p2sh()
+        .zip273()
         .context("The Unified Address has no PQ receiver")?;
     Ok((receiver, address_expiry(&address, target)?))
 }
@@ -700,7 +700,7 @@ impl Transfer {
         input_value: Zatoshis,
         amount: Option<Zatoshis>,
         signing_set: &TransparentSigningSet,
-        signer: &SeedPqSigner,
+        signer: &SeedSigner,
         prepare: impl Fn(
             BlockHeight,
             Zatoshis,
@@ -1030,7 +1030,7 @@ mod tests {
     fn requires_a_positive_payment_after_fees() {
         let dir = tempfile::tempdir().unwrap();
         let transfer = test_transfer(dir.path());
-        let signer = SeedPqSigner::new(SecretVec::new(vec![7; 32])).unwrap();
+        let signer = SeedSigner::new(SecretVec::new(vec![7; 32])).unwrap();
         let mut signing_set = TransparentSigningSet::new();
         let key = signing_set.add_key(secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap());
         let address = TransparentAddress::from_pubkey(&key);
@@ -1085,11 +1085,11 @@ mod tests {
         let mut signing_set = TransparentSigningSet::new();
         let pubkey = signing_set.add_key(secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap());
         let address = TransparentAddress::from_pubkey(&pubkey);
-        let signer = SeedPqSigner::new(SecretVec::new(vec![7; 32])).unwrap();
+        let signer = SeedSigner::new(SecretVec::new(vec![7; 32])).unwrap();
         let key = signer
             .public_key(&transfer.key.origin(Network::Test, AccountId::ZERO).unwrap())
             .unwrap();
-        let receiver = pq_receiver(&key);
+        let receiver = public_key_receiver(&key);
         let value = |n| Zatoshis::from_u64(n).unwrap();
         let input_value = value(100_000);
         let prepare = |height, payment, change| -> anyhow::Result<_> {
@@ -1178,7 +1178,7 @@ mod tests {
         let orchard_address = orchard::keys::FullViewingKey::from(&orchard_key)
             .address_at(0u32, orchard::keys::Scope::External);
         let receiver = Zip273Receiver::from_bytes([1; 33]);
-        let address = UnifiedAddress::from_pq_p2sh_receiver(
+        let address = UnifiedAddress::from_zip273_receiver(
             Some(orchard_address),
             receiver,
             Some(4_726_005.into()),
@@ -1239,7 +1239,7 @@ mod tests {
         let sapling_only = Address::from(sapling).encode(&Network::Test);
         let error = spend_destination(Network::Test, &sapling_only, height, true).unwrap_err();
         assert!(error.to_string().contains("Sapling deposit"));
-        let pq_only = UnifiedAddress::from_pq_p2sh_receiver(
+        let pq_only = UnifiedAddress::from_zip273_receiver(
             None,
             Zip273Receiver::from_bytes([1; 33]),
             None,
@@ -1267,7 +1267,7 @@ mod tests {
                 Zatoshis::ZERO,
                 None,
                 &TransparentSigningSet::new(),
-                &SeedPqSigner::new(SecretVec::new(vec![7; 32])).unwrap(),
+                &SeedSigner::new(SecretVec::new(vec![7; 32])).unwrap(),
                 |_, _, _| unreachable!("activation is checked before building the transaction"),
             )
             .unwrap_err();
@@ -1302,14 +1302,14 @@ mod tests {
             value: None,
             nsm_donation: None,
         };
-        let seed = || SeedPqSigner::new(SecretVec::new(vec![7; 32])).unwrap();
+        let seed = || SeedSigner::new(SecretVec::new(vec![7; 32])).unwrap();
         let origin = spend
             .transfer
             .key
             .origin(Network::Test, AccountId::ZERO)
             .unwrap();
         let public_key = seed().public_key(&origin).unwrap();
-        let receiver = pq_receiver(&public_key);
+        let receiver = public_key_receiver(&public_key);
         let mut signing_set = TransparentSigningSet::new();
         let legacy_key =
             signing_set.add_key(secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap());

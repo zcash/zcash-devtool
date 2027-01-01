@@ -257,9 +257,9 @@ impl Command {
         // Sign each post-quantum input with each key whose origin names this wallet's seed.
         // The signer derives each key from the seed and checks it against the PCZT.
         if !pq_origins.is_empty() {
-            let mut pq_signer = zcash_keys::keys::transparent::pq::SeedPqSigner::new(
-                secrecy::SecretVec::new(seed.expose_secret().clone()),
-            )
+            let mut pq_signer = zcash_keys::keys::zip273::SeedSigner::new(secrecy::SecretVec::new(
+                seed.expose_secret().clone(),
+            ))
             .map_err(|e| anyhow!("Invalid seed for post-quantum keys: {e:?}"))?;
             let mut selections = vec![];
             for (index, origins) in pq_origins.iter().enumerate() {

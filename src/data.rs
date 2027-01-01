@@ -425,7 +425,7 @@ pub(crate) async fn erase_wallet_state<P: AsRef<Path>>(wallet_dir: Option<P>) {
     }
 }
 
-pub(crate) fn init_dbs<P: Parameters + 'static>(
+pub(crate) fn init_dbs<P: Parameters + zip315::Parameters + 'static>(
     params: P,
     wallet_dir: Option<&String>,
 ) -> Result<WalletDb<rusqlite::Connection, P, SystemClock, UnwrapErr<SysRng>>, anyhow::Error> {

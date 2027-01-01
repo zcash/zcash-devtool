@@ -41,7 +41,7 @@ use transparent::bundle::pq::{
     threshold::{MAX_KEYS, MIN_KEYS},
 };
 use zcash_encoding::CompactSize;
-use zcash_keys::keys::transparent::pq::PqKeyIndex;
+use zcash_keys::keys::zip273::PqKeyIndex;
 use zcash_protocol::consensus::NetworkType;
 use zip32::{AccountId, fingerprint::SeedFingerprint};
 
@@ -903,7 +903,7 @@ pub(crate) mod tests {
     use super::*;
 
     /// The keys of the test vector, computed with the ZIP 48 Revision 1 derivation of
-    /// librustzcash (`zcash_keys::keys::transparent::pq::threshold`): Testnet, regular mode.
+    /// librustzcash (`zcash_keys::keys::zip273::threshold`): Testnet, regular mode.
     /// Each entry is the seed byte (the seed is 32 copies of it), the account, the keys at
     /// indices 0 and 1, and the name.
     pub(crate) const VECTOR: [(u8, u32, [&str; 2], &str); 3] = [

@@ -56,7 +56,7 @@ use zcash_client_backend::proto::service;
 use zcash_keys::{
     address::{Address, UnifiedAddress},
     encoding::AddressCodec,
-    keys::transparent::pq::PqKeyIndex,
+    keys::zip273::PqKeyIndex,
 };
 use zcash_primitives::transaction::{Transaction, builder::PcztResult, fees::zip317};
 use zcash_protocol::{
@@ -1239,7 +1239,7 @@ impl Finalize {
 
 #[cfg(test)]
 mod tests {
-    use zcash_keys::keys::transparent::pq::PqKeyIndex;
+    use zcash_keys::keys::zip273::PqKeyIndex;
 
     use std::collections::BTreeMap;
 

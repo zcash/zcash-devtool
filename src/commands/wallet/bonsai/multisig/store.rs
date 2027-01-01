@@ -19,7 +19,7 @@
 use rusqlite::{OptionalExtension, Transaction, named_params};
 use time::OffsetDateTime;
 use transparent::bundle::pq::bonsai::PublicKey;
-use zcash_keys::keys::transparent::pq::PqKeyIndex;
+use zcash_keys::keys::zip273::PqKeyIndex;
 use zip32::{AccountId, fingerprint::SeedFingerprint};
 
 use super::messages::{CosignerId, MessageError, Name, Policy, PolicyId};

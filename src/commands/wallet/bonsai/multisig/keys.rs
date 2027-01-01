@@ -6,7 +6,7 @@
 //!
 //! - A cosigner's key at key index `i` of its multisig account is the Bonsai key at
 //!   `m_pq / 48' / coin_type' / account' / 133273' / 0' / (i', [01, 00])`
-//!   ([`PqKeyOrigin::zip48_threshold`]).
+//!   ([`KeyOrigin::zip48_threshold`]).
 //! - The address at index `i` of a policy commits to the threshold body of the cosigners'
 //!   keys at `i` ([`ThresholdBody`]). It is a Unified Address Revision 2 with one PQ
 //!   receiver.
@@ -25,9 +25,7 @@ use transparent::{bundle::pq::bonsai::PUBLIC_KEY_BYTES, pczt::PqKeyOrigin as Pcz
 use zcash_address::unified::{Zip273Receiver, Zip273Scheme};
 use zcash_keys::{
     address::UnifiedAddress,
-    keys::transparent::pq::{
-        PqDerivationError, PqKeyIndex, PqKeyOrigin, PqSignError, SeedPqSigner,
-    },
+    keys::zip273::{DerivationError, KeyOrigin, PqKeyIndex, SeedSigner, SignError},
 };
 use zcash_protocol::consensus::NetworkType;
 use zip32::{AccountId, fingerprint::SeedFingerprint};
@@ -40,23 +38,23 @@ use super::messages::{CosignerId, Policy};
 pub(crate) enum KeyError {
     /// librustzcash refused to derive the key.
     #[error("the key cannot be derived: {0:?}")]
-    Derivation(PqDerivationError),
+    Derivation(DerivationError),
     /// A key origin of a PCZT names this wallet's seed, and the seed does not derive the
     /// key that the PCZT holds the origin for.
     #[error("a key origin of the PCZT names this wallet's seed, but the seed derives another key")]
     OriginKeyMismatch,
 }
 
-impl From<PqDerivationError> for KeyError {
-    fn from(error: PqDerivationError) -> Self {
+impl From<DerivationError> for KeyError {
+    fn from(error: DerivationError) -> Self {
         Self::Derivation(error)
     }
 }
 
 /// The origin of the key at key index `index` of the multisig account `account`, on
 /// `network`. Devtool derives regular Bonsai keys only.
-fn key_origin(network: NetworkType, account: AccountId, index: PqKeyIndex) -> PqKeyOrigin {
-    PqKeyOrigin::zip48_threshold(network, account, index, Scheme::BONSAI, KeyMode::Regular)
+fn key_origin(network: NetworkType, account: AccountId, index: PqKeyIndex) -> KeyOrigin {
+    KeyOrigin::zip48_threshold(network, account, index, Scheme::BONSAI, KeyMode::Regular)
 }
 
 /// The key origin that a PCZT holds for the key at key index `index` of `cosigner`, on
@@ -79,7 +77,7 @@ pub(crate) fn pczt_key_origin(
 
 /// The keys of one cosigner: the keys of one multisig account of a seed.
 pub(crate) struct CosignerKeys {
-    signer: SeedPqSigner,
+    signer: SeedSigner,
     network: NetworkType,
     account: AccountId,
 }
@@ -92,14 +90,14 @@ impl CosignerKeys {
         account: AccountId,
     ) -> Result<Self, KeyError> {
         Ok(Self {
-            signer: SeedPqSigner::new(SecretVec::new(seed.to_vec()))?,
+            signer: SeedSigner::new(SecretVec::new(seed.to_vec()))?,
             network,
             account,
         })
     }
 
     /// The origin of the key at key index `index`.
-    fn origin(&self, index: PqKeyIndex) -> PqKeyOrigin {
+    fn origin(&self, index: PqKeyIndex) -> KeyOrigin {
         key_origin(self.network, self.account, index)
     }
 
@@ -119,7 +117,7 @@ impl CosignerKeys {
         origin: &PcztKeyOrigin,
         fingerprint: &SeedFingerprint,
     ) -> Option<PqKeyIndex> {
-        PqKeyOrigin::from_pczt_origin(origin, fingerprint, self.network)
+        KeyOrigin::from_pczt_origin(origin, fingerprint, self.network)
             .filter(|parsed| *parsed == self.origin(parsed.index()))
             .map(|parsed| parsed.index())
     }
@@ -140,15 +138,15 @@ impl CosignerKeys {
     ) -> Result<(), KeyError> {
         match self.signer.register_pczt_origins(self.network, key_origins) {
             Ok(_) => Ok(()),
-            Err(PqSignError::Derivation(error)) => Err(KeyError::Derivation(error)),
-            // `PqSignError` is `non_exhaustive`. Its other case today is `KeyMismatch`.
+            Err(SignError::Derivation(error)) => Err(KeyError::Derivation(error)),
+            // `SignError` is `non_exhaustive`. Its other case today is `KeyMismatch`.
             Err(_) => Err(KeyError::OriginKeyMismatch),
         }
     }
 
     /// The signer for a PCZT, which signs with every key that [`Self::register_origins`]
     /// registered.
-    pub(crate) fn pczt_signer(&self) -> &SeedPqSigner {
+    pub(crate) fn pczt_signer(&self) -> &SeedSigner {
         &self.signer
     }
 }
@@ -177,7 +175,7 @@ pub(crate) fn address(policy: &Policy, index: PqKeyIndex) -> Option<String> {
 /// The Unified Address with only a Bonsai PQ receiver for `commitment`, on `network`.
 pub(crate) fn pq_address(commitment: &[u8; 32], network: NetworkType) -> String {
     let receiver = Zip273Receiver::from_parts(Zip273Scheme::BONSAI, *commitment);
-    UnifiedAddress::from_pq_p2sh_receiver(None, receiver, None, None)
+    UnifiedAddress::from_zip273_receiver(None, receiver, None, None)
         .to_zcash_address(network)
         .to_string()
 }
@@ -262,7 +260,7 @@ mod tests {
         assert_eq!(keys.own_index(&of_other_network, &fingerprint), None);
 
         // A single-key (ZIP 333) key of this seed and this account.
-        let single = PqKeyOrigin::zip333(
+        let single = KeyOrigin::zip333(
             NetworkType::Test,
             account,
             zip32::Scope::External,
@@ -347,7 +345,7 @@ mod tests {
             let encoded = address(&policy, PqKeyIndex::ZERO).unwrap();
             let decoded = UnifiedAddress::decode(&Network::TestNetwork, &encoded).unwrap();
             assert_eq!(
-                decoded.pq_p2sh(),
+                decoded.zip273(),
                 Some(&Zip273Receiver::from_parts(
                     Zip273Scheme::BONSAI,
                     *body.commitment().as_bytes()
