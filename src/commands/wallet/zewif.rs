@@ -737,17 +737,46 @@ fn print_watch_registration(registration: &WatchRegistration) {
     }
 }
 
-/// Imports a prepared (view-only) ZeWIF document into the wallet database,
-/// printing the import report.
+/// What [`import_prepared`] added to the wallet, and what it left out.
+pub(crate) struct ImportOutcome {
+    report: ZewifImportReport,
+    registration: WatchRegistration,
+}
+
+impl ImportOutcome {
+    /// Prints the outcome for the operator, with a `WARNING:` line for each item that the
+    /// import left out.
+    ///
+    /// Call this method when the wallet is complete. `println!` panics if standard output is
+    /// closed, which would interrupt the work that remains.
+    ///
+    /// - Preconditions: none.
+    /// - Inputs: none.
+    /// - Outputs: none.
+    /// - Side effects: prints to standard output.
+    pub(crate) fn print(&self) {
+        print_report(&self.report);
+        print_watch_registration(&self.registration);
+    }
+}
+
+/// Imports a prepared ZeWIF document into the wallet database.
 ///
-/// A document containing no accounts, or from which the importer could import
-/// none, is an error; accounts the importer skips are itemized warnings —
-/// nothing spendable can be lost by a view-only import, and the source file
-/// remains authoritative.
+/// - Preconditions: `document` is the result of [`prepare_document`].
+/// - Inputs: the wallet database, and the document.
+/// - Outputs: what the import added and what it left out. An account that the importer skips
+///   is not an error. Errors: [`ZewifCommandError::NoAccounts`] if the document contains no
+///   accounts; [`ZewifCommandError::NothingImported`] if the importer skipped all of them;
+///   [`ZewifCommandError::Import`] if the importer rejects the document;
+///   [`ZewifCommandError::UnexpectedReport`] and [`ZewifCommandError::RegisterKeys`] if the
+///   accounts were imported, but not their standalone transparent keys.
+/// - Side effects: writes to the wallet database in two transactions, the first for the
+///   accounts and the second for their standalone transparent keys. Prints the report of the
+///   importer only if it imported no account.
 pub(crate) fn import_prepared<P: Parameters + zip315::Parameters>(
     db_data: &mut WalletDb<rusqlite::Connection, P, SystemClock, UnwrapErr<SysRng>>,
     document: &::zewif::Zewif,
-) -> Result<ZewifImportReport, ZewifCommandError> {
+) -> Result<ImportOutcome, ZewifCommandError> {
     let document_account_count: usize = document
         .wallets()
         .iter()
@@ -760,21 +789,22 @@ pub(crate) fn import_prepared<P: Parameters + zip315::Parameters>(
     let exposure_height = min_birthday_height(db_data.params(), document);
     let report = zcash_client_sqlite::zewif::import_wallet(db_data, document, &mut DiscardSecrets)
         .map_err(ZewifCommandError::Import)?;
-    print_report(&report);
+    if report.imported_accounts.is_empty() {
+        print_report(&report);
+        return Err(ZewifCommandError::NothingImported {
+            document_account_count,
+        });
+    }
 
     // `import_wallet` commits a transaction of its own, so the registration needs a second one.
     let accounts = imported_accounts(document, &report)?;
     let registration = db_data
         .transactionally(|wdb| register_watch_pubkeys(wdb, &accounts, exposure_height))
         .map_err(ZewifCommandError::RegisterKeys)?;
-    print_watch_registration(&registration);
-
-    if report.imported_accounts.is_empty() {
-        return Err(ZewifCommandError::NothingImported {
-            document_account_count,
-        });
-    }
-    Ok(report)
+    Ok(ImportOutcome {
+        report,
+        registration,
+    })
 }
 
 #[cfg(test)]
@@ -996,7 +1026,7 @@ mod tests {
         doc.add_transaction(tx.txid(), tx);
 
         let prepared = prepare_document(&doc, &DocumentEnrichments::default());
-        let report = import_prepared(&mut db, &prepared).unwrap();
+        let report = import_prepared(&mut db, &prepared).unwrap().report;
         assert_eq!(report.transactions_stored, 1);
 
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1113,7 +1143,7 @@ mod tests {
         let doc = document(vec![ufvk_account("primary")]);
 
         let prepared = prepare_document(&doc, &DocumentEnrichments::default());
-        let report = import_prepared(&mut db, &prepared).unwrap();
+        let report = import_prepared(&mut db, &prepared).unwrap().report;
         assert_eq!(report.imported_accounts.len(), 1);
 
         let account_uuid = report.imported_accounts[0].account_uuid;
@@ -1140,7 +1170,7 @@ mod tests {
         doc.set_secrets(plain_secrets());
 
         let prepared = prepare_document(&doc, &DocumentEnrichments::default());
-        let report = import_prepared(&mut db, &prepared).unwrap();
+        let report = import_prepared(&mut db, &prepared).unwrap().report;
         assert_eq!(report.imported_accounts.len(), 1);
 
         let account_uuid = report.imported_accounts[0].account_uuid;
@@ -1220,7 +1250,7 @@ mod tests {
         let doc = document(vec![account]);
 
         let prepared = prepare_document(&doc, &DocumentEnrichments::default());
-        let report = import_prepared(&mut db, &prepared).unwrap();
+        let report = import_prepared(&mut db, &prepared).unwrap().report;
         let account_uuid = report.imported_accounts[0].account_uuid;
 
         // The address is watched as a standalone receiver, not one of the
@@ -1260,7 +1290,7 @@ mod tests {
         let doc = document(vec![skipped, first, second]);
 
         let prepared = prepare_document(&doc, &DocumentEnrichments::default());
-        let report = import_prepared(&mut db, &prepared).unwrap();
+        let report = import_prepared(&mut db, &prepared).unwrap().report;
         let watched = report
             .imported_accounts
             .iter()
@@ -1286,7 +1316,7 @@ mod tests {
             let doc = document(vec![account]);
             let prepared = prepare_document(&doc, &DocumentEnrichments::default());
             import_prepared(&mut db, &prepared)
-                .map(|report| report.imported_accounts[0].account_uuid)
+                .map(|outcome| outcome.report.imported_accounts[0].account_uuid)
         };
 
         let mut existing = ufvk_account_at("existing", 0);
@@ -1461,7 +1491,7 @@ mod tests {
         let doc = document(vec![account]);
 
         let prepared = prepare_document(&doc, &DocumentEnrichments::default());
-        let report = import_prepared(&mut db, &prepared).unwrap();
+        let report = import_prepared(&mut db, &prepared).unwrap().report;
         let account_uuid = report.imported_accounts[0].account_uuid;
 
         let receivers = db
@@ -1482,7 +1512,7 @@ mod tests {
 
         let document = read_zewif_file(&path).unwrap();
         let prepared = prepare_document(&document, &DocumentEnrichments::default());
-        let report = import_prepared(&mut db, &prepared).unwrap();
+        let report = import_prepared(&mut db, &prepared).unwrap().report;
         assert_eq!(report.imported_accounts.len(), 1);
         assert_eq!(
             db.get_wallet_birthday().unwrap(),

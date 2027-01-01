@@ -196,10 +196,11 @@ impl Command {
         let birthday = min_birthday_height(&params, &prepared);
         WalletConfig::init_without_mnemonic(Some(&staging_dir), birthday, params)?;
         let mut db_data = data::init_dbs(params, Some(&staging_dir))?;
-        import_prepared(&mut db_data, &prepared)?;
+        let outcome = import_prepared(&mut db_data, &prepared)?;
         // Close the database before its file moves.
         drop(db_data);
         move_wallet(staging.path(), &wallet_path)?;
+        outcome.print();
 
         Ok(())
     }

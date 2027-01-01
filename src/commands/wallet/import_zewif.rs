@@ -53,7 +53,7 @@ impl Command {
         };
         let prepared = prepare_document(&document, &enrichments);
 
-        import_prepared(&mut db_data, &prepared)?;
+        import_prepared(&mut db_data, &prepared)?.print();
 
         Ok(())
     }
