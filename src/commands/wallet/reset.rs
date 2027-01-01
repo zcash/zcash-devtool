@@ -582,4 +582,19 @@ mod tests {
         assert_eq!(files(&dir), ["blockmeta.sqlite", "blocks", "data.sqlite"]);
         assert!(dir.path().join("blocks").join("block").exists());
     }
+
+    #[test]
+    fn a_rebuild_that_cannot_replace_the_block_cache_keeps_the_wallet_database() {
+        let (dir, path) = wallet_directory();
+        let database = || std::fs::read(get_db_paths(Some(&path)).1).unwrap();
+        let before = database();
+        // A file cannot replace a directory.
+        let metadata = dir.path().join("blockmeta.sqlite");
+        std::fs::remove_file(&metadata).unwrap();
+        std::fs::create_dir(&metadata).unwrap();
+        let accounts = vec![key_account("one", 1)];
+        assert!(rebuild_wallet(Network::Main, Some(&path), None, accounts).is_err());
+        assert!(database() == before);
+        assert_eq!(account_names(&path), ["before"]);
+    }
 }
