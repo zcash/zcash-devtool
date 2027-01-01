@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::anyhow;
 use clap::Args;
@@ -6,19 +6,23 @@ use iso_currency::Currency;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use rust_decimal::{Decimal, prelude::FromPrimitive};
 use tracing::{info, warn};
+use transparent::address::TransparentAddress;
 use uuid::Uuid;
 use zcash_client_backend::{
-    data_api::{Account as _, AccountBalance, WalletRead, wallet::ConfirmationsPolicy},
+    data_api::{
+        Account as _, AccountBalance, TransparentBalances, TransparentKeyOrigin, WalletRead,
+        wallet::ConfirmationsPolicy,
+    },
     tor,
 };
 use zcash_client_sqlite::{AccountUuid, error::SqliteClientError};
 use zcash_keys::keys::zip273::zip48::WalletPolicy;
 use zcash_protocol::consensus::{NetworkType, Parameters};
-use zcash_protocol::value::{COIN, Zatoshis};
+use zcash_protocol::value::{BalanceError, COIN, Zatoshis};
 
 use crate::{
     commands::{default_address_request, select_account},
-    config::get_wallet_network,
+    config::WalletConfig,
     parse_currency,
     remote::tor_client,
     ui::format_zec,
@@ -52,7 +56,8 @@ pub(crate) struct Command {
 
 impl Command {
     pub(crate) async fn run(self, wallet_dir: Option<String>) -> Result<(), anyhow::Error> {
-        let params = get_wallet_network(wallet_dir.as_ref())?;
+        let config = WalletConfig::read(wallet_dir.as_ref())?;
+        let params = config.network();
 
         let db_data = open_wallet_db(wallet_dir.as_ref(), params, (), ())?;
         let account = select_account(&db_data, self.account_id)?;
@@ -79,6 +84,21 @@ impl Command {
                 ConfirmationsPolicy::new_symmetrical(n, true)
             });
 
+        let without_key = match db_data.chain_height()? {
+            Some(tip) => {
+                let target_height = (tip + 1).into();
+                spendable_without_key(
+                    &db_data.get_transparent_balances(
+                        account.id(),
+                        target_height,
+                        confirmations_policy,
+                    )?,
+                    &config.transparent_key_addresses(),
+                )?
+            }
+            None => Zatoshis::ZERO,
+        };
+
         if self.json {
             let wallet_summary = db_data
                 .get_wallet_summary(confirmations_policy)?
@@ -99,6 +119,7 @@ impl Command {
                 "orchard_spendable": balance.orchard_balance().spendable_value().into_u64(),
                 "ironwood_spendable": balance.ironwood_balance().spendable_value().into_u64(),
                 "transparent_spendable": balance.unshielded_balance().spendable_value().into_u64(),
+                "transparent_without_key": without_key.into_u64(),
                 "pq_spendable": balance.pq_balance().spendable_value().into_u64(),
                 "threshold_wallets": threshold_wallets
                     .iter()
@@ -162,6 +183,12 @@ impl Command {
                 "  Unshielded Spendable: {}",
                 printer.format(balance.unshielded_balance().spendable_value(), net),
             );
+            if without_key > Zatoshis::ZERO {
+                println!(
+                    "     of which {} at standalone addresses whose keys this wallet does not hold",
+                    printer.format(without_key, net),
+                );
+            }
             println!(
                 "Post-quantum Spendable: {}",
                 printer.format(balance.pq_balance().spendable_value(), net),
@@ -191,6 +218,35 @@ enum ThresholdBalanceError {
     /// The summary of the wallet has no balance for the account of a threshold wallet.
     #[error("the wallet summary has no balance for account {}", .0.expose_uuid())]
     NoBalance(AccountUuid),
+}
+
+/// Returns the spendable transparent funds of an account at the standalone addresses whose keys a
+/// wallet does not hold. No seed derives the key of a standalone address.
+///
+/// Preconditions: None.
+///
+/// Inputs: `balances` are the transparent balances of the account; `held` are the standalone
+/// addresses whose keys the wallet holds.
+///
+/// Outputs: the sum of the spendable funds. [`BalanceError::Overflow`] if the sum exceeds the
+/// maximum supply.
+///
+/// Side effects: None.
+fn spendable_without_key(
+    balances: &TransparentBalances,
+    held: &HashSet<TransparentAddress>,
+) -> Result<Zatoshis, BalanceError> {
+    balances
+        .iter()
+        .filter(|(receiver, (origin, _))| {
+            matches!(origin, TransparentKeyOrigin::Imported)
+                && receiver
+                    .legacy()
+                    .is_some_and(|address| !held.contains(address))
+        })
+        .map(|(_, (_, balance))| balance.spendable_value())
+        .sum::<Option<Zatoshis>>()
+        .ok_or(BalanceError::Overflow)
 }
 
 /// The account of a threshold wallet, as `balance` shows it.
@@ -298,23 +354,53 @@ impl ValuePrinter {
 
 #[cfg(test)]
 mod tests {
-    use transparent::bundle::OutPoint;
+    use transparent::{address::TransparentAddress, bundle::OutPoint};
     use zcash_client_backend::{
         data_api::{
-            WalletWrite,
+            Balance, TransparentBalances, TransparentKeyOrigin, WalletWrite,
             locking::{LockOwner, OutputLockStore},
             wallet::ConfirmationsPolicy,
         },
         wallet::{OutputRef, WalletTransparentOutput},
     };
-    use zcash_keys::keys::zip273::{PqKeyIndex, receiver_output};
+    use zcash_keys::keys::{
+        transparent::TransparentKeyScope,
+        zip273::{PqKeyIndex, receiver_output},
+    };
     use zcash_primitives::transaction::TxId;
     use zcash_protocol::{PoolType, value::Zatoshis};
 
-    use super::{ThresholdWallet, WalletPolicy};
+    use super::{ThresholdWallet, WalletPolicy, spendable_without_key};
     use crate::commands::wallet::bonsai::multisig::testing::{
         Registration, birthday_height, register, vector_policy, wallet_with_one_account,
     };
+
+    #[test]
+    fn only_funds_at_standalone_addresses_need_an_imported_key() {
+        let address = |byte| TransparentAddress::PublicKeyHash([byte; 20]);
+        let entry = |byte, origin, value| {
+            let mut balance = Balance::ZERO;
+            balance
+                .add_spendable_value(Zatoshis::const_from_u64(value))
+                .unwrap();
+            (address(byte).into(), (origin, balance))
+        };
+        let derived = TransparentKeyOrigin::Derived {
+            scope: TransparentKeyScope::EXTERNAL,
+        };
+        let balances = TransparentBalances::from([
+            entry(1, derived, 1),
+            entry(2, TransparentKeyOrigin::Imported, 20),
+            entry(3, TransparentKeyOrigin::Imported, 300),
+        ]);
+        let without_key = |held: &[u8]| {
+            let held = held.iter().map(|byte| address(*byte)).collect();
+            spendable_without_key(&balances, &held).unwrap().into_u64()
+        };
+        assert_eq!(without_key(&[]), 320);
+        assert_eq!(without_key(&[2]), 300);
+        assert_eq!(without_key(&[2, 3]), 0);
+    }
 
     #[test]
     fn a_threshold_wallet_shows_the_balance_of_its_account() {
