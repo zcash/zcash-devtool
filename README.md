@@ -334,15 +334,16 @@ A command that takes an optional account UUID uses the wallet's own account when
 
 The birthday of a new policy account is the birthday of the wallet, because the threshold wallet can hold coins that are older than the day on which this wallet accepted the policy. `wallet sync` asks the lightwallet server for the state of the chain at that height, as `wallet init` does. librustzcash then scans the blocks from that height again, for all accounts, so the first `wallet sync` after a new policy account takes as long as the first sync of the wallet.
 
-`wallet balance` then prints one line for each threshold wallet, for example:
+`wallet balance` then prints one line for each account, with its total balance. The line of a threshold wallet also shows the number of signatures, for example:
 
 ```
-Threshold wallet Treasury (account <UUID>):   1.00000000 TAZ (needs 2 of 3 signatures)
+<UUID>:   0.50000000 TAZ  Alice
+<UUID>:   1.00000000 TAZ  Treasury  (threshold wallet, needs 2 of 3 signatures)
 ```
 
-The wallet never counts this value as spendable, because this wallet alone cannot spend it: "Post-quantum Spendable" and the other "Spendable" lines hold only the coins of this wallet's own account. `wallet balance <UUID>` with the UUID of the policy account shows that account, and its "Balance" line holds the same value. `wallet balance --json` gives the same data in the list `threshold_wallets`. `wallet list-addresses <UUID>` with the same UUID lists the address at each key index of the policy. `wallet sync` asks the server for unspent coins, so it finds a new coin of the threshold wallet, but it does not learn that a coin was spent. Run `wallet enhance`, or `wallet sync --enhance`, after a payment out of the threshold wallet: the wallet then fetches the transactions of each address and removes the spent coins from the balance.
+`wallet balance <UUID>` shows one account in detail. The wallet never counts the value of a threshold wallet as spendable, because this wallet alone cannot spend it: "Post-quantum Spendable" and the other "Spendable" lines of its account are zero. `wallet balance --json` gives the total of each account in the object `accounts`, by UUID. `wallet list-addresses <UUID>` with the same UUID lists the address at each key index of the policy. `wallet sync` asks the server for unspent coins, so it finds a new coin of the threshold wallet, but it does not learn that a coin was spent. Run `wallet enhance`, or `wallet sync --enhance`, after a payment out of the threshold wallet: the wallet then fetches the transactions of each address and removes the spent coins from the balance.
 
-A command that takes an optional account UUID, such as `wallet send` or `wallet balance`, still uses the account of this wallet when you give no UUID. A policy account is never the default account, so a wallet that holds only policy accounts requires the UUID.
+A command that takes an optional account UUID, such as `wallet send`, still uses the account of this wallet when you give no UUID. A policy account is never the default account, so a wallet that holds only policy accounts requires the UUID.
 
 To pay to the threshold wallet and to spend from it:
 

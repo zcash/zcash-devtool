@@ -324,7 +324,8 @@ python3 tests/bonsai_local_chain.py coin --dir "$C/chain" --address "$BOB"
 ```
 
 **Step 11. Bob shields the coin.** `wallet send` pays from shielded funds, so Bob shields
-his coin first. `sync` reads the chain, and `balance` then shows the coin as "Unshielded
+his coin first. `sync` reads the chain, and `balance` then shows the value of the coin as the
+total of Bob's account. `balance` with the UUID of the account shows the coin as "Unshielded
 Spendable".
 
 ```sh
@@ -342,7 +343,7 @@ python3 tests/bonsai_local_chain.py mine --dir "$C/chain" 10
 "$Z" wallet -w "$C/bob" balance
 ```
 
-`balance` now shows the funds as "Ironwood Spendable".
+With the UUID of Bob's account, `balance` now shows the funds as "Ironwood Spendable".
 
 **Step 12. Bob pays 1 ZEC to the threshold wallet.**
 
@@ -358,9 +359,9 @@ the server reports a coin as soon as a block holds it.
 
 Each member can see the coin in their own wallet. The first `sync` after `accept` prints a
 line that starts with "Registered the threshold wallet Treasury": the wallet now has an
-account that watches the addresses of the policy. `balance` then prints the line "Threshold
-wallet Treasury", with the value 1.00000000 and "(needs 2 of 3 signatures)". The
-"Spendable" lines do not hold this coin, because one member cannot spend it.
+account that watches the addresses of the policy. `balance` then prints a line for the account
+"Treasury", with the value 1.00000000 and "(threshold wallet, needs 2 of 3 signatures)". The
+line of the member's own account does not include this coin.
 
 ```sh
 "$Z" wallet -w "$C/carol" sync -s "$S"
@@ -439,15 +440,15 @@ anyone who has two signed copies can run it.
 The command prints the transaction ID and "The server accepted the transaction". The first
 terminal prints "Block N confirms" with the same ID. The threshold wallet paid.
 
-To see the result, sync Bob's wallet and read its balance. "Unshielded Spendable" now
-holds the 0.9998 ZEC that the threshold wallet paid to Bob's transparent address.
+To see the result, sync Bob's wallet and read its balance. The total of Bob's account now
+includes the 0.9998 ZEC that the threshold wallet paid to Bob's transparent address.
 
 ```sh
 "$Z" wallet -w "$C/bob" sync -s "$S"
 "$Z" wallet -w "$C/bob" balance
 ```
 
-`sync` asks the server for unspent coins only, so the line "Threshold wallet Treasury" can
+`sync` asks the server for unspent coins only, so the line of the account "Treasury" can
 still show the coin that the threshold wallet spent. `enhance` fetches the transactions of
 each address, and the line then shows the value 0:
 
