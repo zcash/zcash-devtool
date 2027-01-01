@@ -16,6 +16,7 @@ mod config;
 mod data;
 mod error;
 mod helpers;
+mod pq_keys;
 mod remote;
 mod sapling_key;
 mod seed;

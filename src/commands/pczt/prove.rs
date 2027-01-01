@@ -8,7 +8,7 @@ use pczt::{
 };
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use sapling::ProofGenerationKey;
-use secrecy::{ExposeSecret, SecretVec};
+use secrecy::ExposeSecret;
 use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncWriteExt, stdin, stdout},
@@ -19,9 +19,8 @@ use zcash_protocol::{
     PoolType,
     consensus::{NetworkConstants, Parameters},
 };
-use zip32::fingerprint::SeedFingerprint;
 
-use crate::{config::WalletConfig, error::Error, parse_hex};
+use crate::{config::WalletConfig, data::Network, error::Error, parse_hex, seed::Seed};
 
 /// Builds the proving key of the Orchard circuit for a PCZT. On every branch where the
 /// Ironwood pool exists, the Orchard and Ironwood bundles use one circuit, so the key also
@@ -55,7 +54,7 @@ pub(crate) struct Command {
     #[arg(value_parser = parse_hex)]
     sapling_proof_generation_key: Option<std::vec::Vec<u8>>,
 
-    /// age identity file to decrypt the mnemonic phrase with for deriving the Sapling proof generation key
+    /// age identity file to decrypt the seeds of the wallet with for deriving the Sapling proof generation key
     #[arg(short, long)]
     identity: Option<String>,
 
@@ -82,92 +81,7 @@ impl Command {
         let pczt = if !pczt.sapling().spends().is_empty() {
             enum PgkSource {
                 Provided(ProofGenerationKey),
-                Wallet {
-                    config: WalletConfig,
-                    seed: SecretVec<u8>,
-                },
-            }
-
-            impl PgkSource {
-                /// Returns the proof generation key for a spent note: the one of the
-                /// external scope, or of the internal scope if only that key's viewing key
-                /// owns `recipient`, the payment address of the note.
-                fn proof_generation_key(
-                    &self,
-                    derivation: Option<([u8; 32], Vec<zip32::ChildIndex>)>,
-                    recipient: Option<sapling::PaymentAddress>,
-                ) -> anyhow::Result<ProofGenerationKey> {
-                    match self {
-                        PgkSource::Provided(proof_generation_key) => {
-                            Ok(proof_generation_key.clone())
-                        }
-                        PgkSource::Wallet { config, seed } => {
-                            if let Some((seed_fingerprint, derivation_path)) = derivation {
-                                let params = config.network();
-
-                                let seed_fp = SeedFingerprint::from_seed(seed.expose_secret())
-                                    .ok_or_else(|| anyhow!("Invalid seed length"))?;
-
-                                if seed_fingerprint == seed_fp.to_bytes()
-                                    && derivation_path.len() == 3
-                                    && derivation_path[0] == zip32::ChildIndex::hardened(32)
-                                    && derivation_path[1]
-                                        == zip32::ChildIndex::hardened(
-                                            params.network_type().coin_type(),
-                                        )
-                                {
-                                    let account_index = zip32::AccountId::try_from(
-                                        derivation_path[2].index() - (1 << 31),
-                                    )
-                                    .expect("valid");
-
-                                    let usk = UnifiedSpendingKey::from_seed(
-                                        &params,
-                                        seed.expose_secret(),
-                                        account_index,
-                                    )?;
-
-                                    let extsk = usk
-                                        .sapling()
-                                        .ok_or(Error::MissingSpendingKey(PoolType::SAPLING))?;
-                                    let external = extsk.expsk().proof_generation_key();
-                                    let owns = |pgk: &ProofGenerationKey| {
-                                        recipient.is_none_or(|recipient| {
-                                            pgk.to_viewing_key()
-                                                .to_payment_address(*recipient.diversifier())
-                                                == Some(recipient)
-                                        })
-                                    };
-                                    if owns(&external) {
-                                        return Ok(external);
-                                    }
-                                    let internal = extsk
-                                        .derive_internal()
-                                        .ok_or(anyhow!(
-                                            "Cannot derive the internal Sapling spending key"
-                                        ))?
-                                        .expsk()
-                                        .proof_generation_key();
-                                    if owns(&internal) {
-                                        Ok(internal)
-                                    } else {
-                                        Err(anyhow!(
-                                            "Neither the external nor the internal Sapling key of the account owns the spent note"
-                                        ))
-                                    }
-                                } else {
-                                    Err(anyhow!(
-                                        "Invalid ZIP 32 derivation path for PCZT Sapling spend"
-                                    ))
-                                }
-                            } else {
-                                Err(anyhow!(
-                                    "Missing ZIP 32 derivation path for PCZT Sapling spend"
-                                ))
-                            }
-                        }
-                    }
-                }
+                Wallet { network: Network, seeds: Vec<Seed> },
             }
 
             let pkg_source = match (self.sapling_proof_generation_key, self.identity) {
@@ -191,25 +105,32 @@ impl Command {
                 }
                 (None, Some(identity)) => {
                     // Try to load it from the wallet config.
-                    let mut config = WalletConfig::read(wallet_dir.as_ref())?;
-
-                    // Decrypt the mnemonic to access the seed.
+                    let config = WalletConfig::read(wallet_dir.as_ref())?;
                     let identities = age::IdentityFile::from_file(identity)?.into_identities()?;
-
-                    // Cache the seed fingerprint for matching.
-                    let seed = config
-                        .decrypt_seed(identities.iter().map(|i| i.as_ref() as _))?
-                        .ok_or(anyhow!("Seed must be present to enable signing"))?;
-
-                    Ok(PgkSource::Wallet { config, seed })
+                    let seeds = config
+                        .decrypt_seeds(&identities)?
+                        .into_iter()
+                        .map(|(_, seed)| seed)
+                        .collect::<Vec<_>>();
+                    if seeds.is_empty() {
+                        Err(anyhow!("Seed must be present to enable signing"))
+                    } else {
+                        Ok(PgkSource::Wallet {
+                            network: config.network(),
+                            seeds,
+                        })
+                    }
                 }
                 (None, None) => Err(anyhow!(
                     "Cannot create Sapling proofs without a proof generation key"
                 )),
             }?;
 
+            // The updater accepts only its own errors, so keep an error of ours here.
+            let mut missing_key = None;
+
             // Add Sapling proof generation key.
-            Updater::new(pczt)
+            let pczt = Updater::new(pczt)
                 .map_err(|e| anyhow!("Invalid PCZT: {e:?}"))?
                 .update_sapling_with(|mut updater| {
                     let non_dummy_spends = updater
@@ -231,21 +152,32 @@ impl Command {
                         })
                         .collect::<Vec<_>>();
 
-                    // Assume all non-dummy spent notes are from the same account.
                     for (index, derivation, recipient) in non_dummy_spends {
-                        updater.update_spend_with(index, |mut spend_updater| {
-                            spend_updater.set_proof_generation_key(
-                                pkg_source
-                                    .proof_generation_key(derivation, recipient)
-                                    .unwrap(),
-                            )
-                        })?;
+                        let key = match &pkg_source {
+                            PgkSource::Provided(key) => Ok(key.clone()),
+                            PgkSource::Wallet { network, seeds } => {
+                                proof_generation_key(network, seeds, derivation, recipient)
+                            }
+                        };
+                        match key {
+                            Ok(key) => updater.update_spend_with(index, |mut spend_updater| {
+                                spend_updater.set_proof_generation_key(key)
+                            })?,
+                            Err(error) => {
+                                missing_key = Some(error.context(format!("Sapling spend {index}")));
+                                break;
+                            }
+                        }
                     }
 
                     Ok(())
                 })
                 .map_err(|e| anyhow!("Failed to add Sapling proof generation key: {:?}", e))?
-                .finish()
+                .finish();
+            match missing_key {
+                Some(error) => return Err(error),
+                None => pczt,
+            }
         } else {
             pczt
         };
@@ -296,5 +228,133 @@ impl Command {
         }
 
         Ok(())
+    }
+}
+
+/// Derives the proof generation key for a Sapling note that a PCZT spends.
+///
+/// Preconditions: None.
+///
+/// Inputs: `network` is the network of the wallet; `seeds` are the seeds that the wallet holds;
+/// `derivation` is the seed fingerprint and the ZIP 32 path that the PCZT holds for the spend;
+/// `recipient` is the payment address of the note, if the PCZT holds it.
+///
+/// Outputs: the proof generation key of the external scope, or of the internal scope if only the
+/// viewing key of that scope owns `recipient`. An error if the PCZT holds no derivation, if the
+/// derivation is not that of an account of a held seed, or if the account does not own `recipient`.
+///
+/// Side effects: None.
+fn proof_generation_key(
+    network: &Network,
+    seeds: &[Seed],
+    derivation: Option<([u8; 32], Vec<zip32::ChildIndex>)>,
+    recipient: Option<sapling::PaymentAddress>,
+) -> anyhow::Result<ProofGenerationKey> {
+    let (fingerprint, path) = derivation
+        .ok_or_else(|| anyhow!("Missing ZIP 32 derivation path for PCZT Sapling spend"))?;
+    let seed = seeds
+        .iter()
+        .find(|seed| seed.fingerprint().to_bytes() == fingerprint)
+        .ok_or_else(|| anyhow!("The wallet does not hold the seed of this PCZT Sapling spend"))?;
+    let coin_type = zip32::ChildIndex::hardened(network.network_type().coin_type());
+    let account = match path[..] {
+        [purpose, coin, account]
+            if purpose == zip32::ChildIndex::hardened(32) && coin == coin_type =>
+        {
+            let index = account.index().checked_sub(1 << 31);
+            index.and_then(|index| zip32::AccountId::try_from(index).ok())
+        }
+        _ => None,
+    }
+    .ok_or_else(|| anyhow!("Invalid ZIP 32 derivation path for PCZT Sapling spend"))?;
+
+    let usk = UnifiedSpendingKey::from_seed(network, seed.bytes().expose_secret(), account)?;
+    let extsk = usk
+        .sapling()
+        .ok_or(Error::MissingSpendingKey(PoolType::SAPLING))?;
+    let owns = |key: &ProofGenerationKey| {
+        recipient.is_none_or(|recipient| {
+            key.to_viewing_key()
+                .to_payment_address(*recipient.diversifier())
+                == Some(recipient)
+        })
+    };
+    let external = extsk.expsk().proof_generation_key();
+    if owns(&external) {
+        return Ok(external);
+    }
+    let internal = extsk
+        .derive_internal()
+        .ok_or(anyhow!("Cannot derive the internal Sapling spending key"))?
+        .expsk()
+        .proof_generation_key();
+    if owns(&internal) {
+        Ok(internal)
+    } else {
+        Err(anyhow!(
+            "Neither the external nor the internal Sapling key of the account owns the spent note"
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::testing::{seed, usk};
+
+    const NETWORK: Network = Network::Test;
+
+    fn path(account: u32) -> Vec<zip32::ChildIndex> {
+        [32, NETWORK.network_type().coin_type(), account]
+            .map(zip32::ChildIndex::hardened)
+            .to_vec()
+    }
+
+    #[test]
+    fn a_spend_is_proven_with_the_key_of_the_seed_that_it_names() {
+        let seeds = [seed(1), seed(2)];
+        for seed in &seeds {
+            let extsk = usk(NETWORK, seed, 5).sapling().unwrap().clone();
+            let internal = extsk.derive_internal().unwrap();
+            for key in [extsk, internal] {
+                let recipient = key.default_address().1;
+                let proof_key = proof_generation_key(
+                    &NETWORK,
+                    &seeds,
+                    Some((seed.fingerprint().to_bytes(), path(5))),
+                    Some(recipient),
+                )
+                .unwrap();
+                assert_eq!(
+                    proof_key
+                        .to_viewing_key()
+                        .to_payment_address(*recipient.diversifier()),
+                    Some(recipient)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_spend_without_a_key_in_the_wallet_is_an_error() {
+        let seeds = [seed(1)];
+        let recipient = usk(NETWORK, &seed(2), 0)
+            .sapling()
+            .unwrap()
+            .default_address()
+            .1;
+        let (held, other) = (
+            seed(1).fingerprint().to_bytes(),
+            seed(2).fingerprint().to_bytes(),
+        );
+        for derivation in [
+            None,
+            Some((other, path(0))),
+            Some((held, path(0))),
+            Some((held, path(0)[..2].to_vec())),
+        ] {
+            assert!(proof_generation_key(&NETWORK, &seeds, derivation, Some(recipient)).is_err());
+        }
     }
 }

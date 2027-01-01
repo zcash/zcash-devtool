@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, fmt, path::PathBuf};
 
 use anyhow::anyhow;
 use clap::Args;
@@ -6,15 +6,17 @@ use pczt::{
     Pczt,
     roles::{signer::Signer, verifier::Verifier},
 };
-use secrecy::ExposeSecret;
 use tokio::{
     fs::File,
     io::{AsyncReadExt, stdin},
 };
 
 use ::transparent::sighash::{SighashPolicy, SighashType};
-use transparent::address::TransparentAddress;
-use zcash_keys::encoding::AddressCodec;
+use transparent::{address::TransparentAddress, pczt::Bip32Derivation};
+use zcash_keys::{
+    encoding::AddressCodec,
+    keys::transparent::{extract_bip_44_fields, extract_zip_48_fields},
+};
 use zcash_primitives::transaction::{
     TxVersion,
     txid::{TxIdDigester, to_txid},
@@ -28,7 +30,7 @@ use crate::{config::WalletConfig, data::Network};
 // Options accepted for the `pczt inspect` command
 #[derive(Debug, Args)]
 pub(crate) struct Command {
-    /// age identity file to decrypt the mnemonic phrase with (if a wallet is provided)
+    /// age identity file to decrypt the seeds of the wallet with (if a wallet is provided)
     #[arg(short, long)]
     identity: Option<String>,
 
@@ -43,11 +45,79 @@ pub(crate) struct Command {
     network: Option<Network>,
 }
 
+/// The fingerprints of the seeds that the wallet holds.
+struct HeldSeeds {
+    fingerprints: Vec<SeedFingerprint>,
+    network: NetworkType,
+}
+
+/// An account of a seed that the wallet holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OwnAccount {
+    index: zip32::AccountId,
+    /// The fingerprint of the seed, if the wallet holds several seeds.
+    seed: Option<SeedFingerprint>,
+}
+
+impl fmt::Display for OwnAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ZIP 32 account index {}", u32::from(self.index))?;
+        match &self.seed {
+            Some(fingerprint) => write!(f, " of seed {fingerprint}"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl HeldSeeds {
+    /// Returns the account whose index `extract` reads for one of the seeds, if any. `extract`
+    /// takes the fingerprint of a seed.
+    fn account(
+        &self,
+        extract: impl Fn(&SeedFingerprint) -> Option<zip32::AccountId>,
+    ) -> Option<OwnAccount> {
+        self.fingerprints.iter().find_map(|fingerprint| {
+            extract(fingerprint).map(|index| OwnAccount {
+                index,
+                seed: (self.fingerprints.len() > 1).then_some(*fingerprint),
+            })
+        })
+    }
+
+    /// Returns the account that a Sapling derivation names, if the wallet holds its seed.
+    fn sapling_account(&self, derivation: &sapling::pczt::Zip32Derivation) -> Option<OwnAccount> {
+        let coin_type = zip32::ChildIndex::hardened(self.network.coin_type());
+        self.account(|fingerprint| derivation.extract_account_index(fingerprint, coin_type))
+    }
+
+    /// Returns the account that an Orchard or Ironwood derivation names, if the wallet holds its
+    /// seed.
+    fn orchard_account(&self, derivation: &orchard::pczt::Zip32Derivation) -> Option<OwnAccount> {
+        let coin_type = zip32::ChildIndex::hardened(self.network.coin_type());
+        self.account(|fingerprint| derivation.extract_account_index(fingerprint, coin_type))
+    }
+
+    /// Returns the account that the BIP 44 or ZIP 48 derivation of a transparent key names, if the
+    /// wallet holds its seed.
+    fn transparent_account(&self, derivation: &Bip32Derivation) -> Option<OwnAccount> {
+        let coin_type =
+            bip32::ChildNumber(self.network.coin_type() | bip32::ChildNumber::HARDENED_FLAG);
+        self.account(|fingerprint| {
+            extract_bip_44_fields(derivation, fingerprint, coin_type)
+                .map(|(account, _, _)| account)
+                .or_else(|| {
+                    extract_zip_48_fields(derivation, fingerprint, coin_type)
+                        .map(|(account, _, _)| account)
+                })
+        })
+    }
+}
+
 impl Command {
     pub(crate) async fn run(self, wallet_dir: Option<String>) -> Result<(), anyhow::Error> {
         // Allow the user to optionally provide the wallet dir, to inspect the PCZT in the
         // context of a wallet.
-        let mut config = match (WalletConfig::read(wallet_dir.as_ref()), wallet_dir) {
+        let config = match (WalletConfig::read(wallet_dir.as_ref()), wallet_dir) {
             (Err(_), None) => Ok(None),
             (res, _) => res.map(Some),
         }?;
@@ -61,29 +131,21 @@ impl Command {
 
         let pczt = Pczt::parse(&buf).map_err(|e| anyhow!("Failed to read PCZT: {:?}", e))?;
 
-        let seed_fp = config
-            .as_mut()
+        let held = config
+            .as_ref()
             .zip(self.identity)
             .map(|(config, identity)| {
-                // Decrypt the mnemonic to access the seed.
                 let identities = age::IdentityFile::from_file(identity)?.into_identities()?;
-
-                let seed = config
-                    .decrypt_seed(identities.iter().map(|i| i.as_ref() as _))?
-                    .ok_or(anyhow!(
+                let seeds = config.decrypt_seeds(&identities)?;
+                if seeds.is_empty() {
+                    return Err(anyhow!(
                         "Identity provided for a wallet that doesn't have a seed"
-                    ))?;
-
-                SeedFingerprint::from_seed(seed.expose_secret())
-                    .ok_or_else(|| anyhow!("Invalid seed length"))
-                    .map(|seed_fp| {
-                        (
-                            seed_fp,
-                            zip32::ChildIndex::hardened(
-                                config.network().network_type().coin_type(),
-                            ),
-                        )
-                    })
+                    ));
+                }
+                Ok(HeldSeeds {
+                    fingerprints: seeds.iter().map(|(_, seed)| *seed.fingerprint()).collect(),
+                    network: config.network().network_type(),
+                })
             })
             .transpose()?;
 
@@ -120,6 +182,14 @@ impl Command {
                                 })
                                 .collect::<BTreeMap<_, _>>(),
                             input.partial_signatures().clone(),
+                            held.as_ref()
+                                .into_iter()
+                                .flat_map(|held| {
+                                    input.bip32_derivation().values().filter_map(|derivation| {
+                                        held.transparent_account(derivation)
+                                    })
+                                })
+                                .collect::<Vec<_>>(),
                         )
                     })
                     .collect();
@@ -132,7 +202,20 @@ impl Command {
             })
             .expect("no error")
             .with_sapling(|bundle| {
-                sapling_spends = bundle.spends().iter().map(|spend| *spend.value()).collect();
+                sapling_spends = bundle
+                    .spends()
+                    .iter()
+                    .map(|spend| {
+                        (
+                            *spend.value(),
+                            spend
+                                .zip32_derivation()
+                                .as_ref()
+                                .zip(held.as_ref())
+                                .and_then(|(derivation, held)| held.sapling_account(derivation)),
+                        )
+                    })
+                    .collect();
                 sapling_outputs = bundle
                     .outputs()
                     .iter()
@@ -143,10 +226,8 @@ impl Command {
                             output
                                 .zip32_derivation()
                                 .as_ref()
-                                .zip(seed_fp.as_ref())
-                                .and_then(|(derivation, (seed_fp, coin_type))| {
-                                    derivation.extract_account_index(seed_fp, *coin_type)
-                                }),
+                                .zip(held.as_ref())
+                                .and_then(|(derivation, held)| held.sapling_account(derivation)),
                         )
                     })
                     .collect();
@@ -160,16 +241,20 @@ impl Command {
                     .map(|action| {
                         (
                             *action.spend().value(),
+                            action
+                                .spend()
+                                .zip32_derivation()
+                                .as_ref()
+                                .zip(held.as_ref())
+                                .and_then(|(derivation, held)| held.orchard_account(derivation)),
                             action.output().user_address().clone(),
                             *action.output().value(),
                             action
                                 .output()
                                 .zip32_derivation()
                                 .as_ref()
-                                .zip(seed_fp.as_ref())
-                                .and_then(|(derivation, (seed_fp, coin_type))| {
-                                    derivation.extract_account_index(seed_fp, *coin_type)
-                                }),
+                                .zip(held.as_ref())
+                                .and_then(|(derivation, held)| held.orchard_account(derivation)),
                         )
                     })
                     .collect();
@@ -183,16 +268,20 @@ impl Command {
                     .map(|action| {
                         (
                             *action.spend().value(),
+                            action
+                                .spend()
+                                .zip32_derivation()
+                                .as_ref()
+                                .zip(held.as_ref())
+                                .and_then(|(derivation, held)| held.orchard_account(derivation)),
                             action.output().user_address().clone(),
                             *action.output().value(),
                             action
                                 .output()
                                 .zip32_derivation()
                                 .as_ref()
-                                .zip(seed_fp.as_ref())
-                                .and_then(|(derivation, (seed_fp, coin_type))| {
-                                    derivation.extract_account_index(seed_fp, *coin_type)
-                                }),
+                                .zip(held.as_ref())
+                                .and_then(|(derivation, held)| held.orchard_account(derivation)),
                         )
                     })
                     .collect();
@@ -212,6 +301,7 @@ impl Command {
                     value,
                     bip32_derivation,
                     partial_signatures,
+                    accounts,
                 ),
             ) in transparent_inputs.iter().enumerate()
             {
@@ -253,6 +343,9 @@ impl Command {
                     },
                 );
                 println!("  Signatures present: {}", partial_signatures.len());
+                for account in accounts {
+                    println!("  Key of {account}");
+                }
                 match redeem_script
                     .as_ref()
                     .unwrap_or(script_pubkey)
@@ -319,21 +412,16 @@ impl Command {
 
         if !pczt.sapling().spends().is_empty() {
             println!("{} Sapling spends", pczt.sapling().spends().len());
-            for (index, value) in sapling_spends.iter().enumerate() {
-                if let Some(value) = value {
-                    if value.inner() == 0 {
-                        println!("- {index}: Zero value (likely a dummy)");
-                    } else {
-                        println!("- {index}: {} zatoshis", value.inner());
-                    }
+            for (index, (value, account)) in sapling_spends.iter().enumerate() {
+                if let Some(text) = spend_text(value.map(|value| value.inner()), account) {
+                    println!("- {index}: {text}");
                 }
             }
         }
 
         if !pczt.sapling().outputs().is_empty() {
             println!("{} Sapling outputs", pczt.sapling().outputs().len());
-            for (index, (user_address, value, account_index)) in sapling_outputs.iter().enumerate()
-            {
+            for (index, (user_address, value, account)) in sapling_outputs.iter().enumerate() {
                 if let Some(value) = value {
                     if value.inner() == 0 {
                         println!("- {index}: Zero value (likely a dummy)");
@@ -345,20 +433,16 @@ impl Command {
                                 Some(addr) => format!(" to {addr}"),
                                 None => "".into(),
                             },
-                            match account_index {
-                                Some(idx) =>
-                                    format!(" (change to ZIP 32 account index {})", u32::from(*idx)),
+                            match account {
+                                Some(account) => format!(" (change to {account})"),
                                 None => "".into(),
                             }
                         );
                     }
                 } else if let Some(addr) = user_address {
                     println!("- {index}: {addr}");
-                } else if let Some(idx) = account_index {
-                    println!(
-                        "- {index}: change to ZIP 32 account index {}",
-                        u32::from(*idx)
-                    );
+                } else if let Some(account) = account {
+                    println!("- {index}: change to {account}");
                 }
             }
         }
@@ -440,14 +524,27 @@ fn print_transaction_digests(
     Ok(())
 }
 
-/// A summary of one Orchard-shaped action: `(spend value, output user address, output
-/// value, output change account index)`. Shared by the Orchard and Ironwood bundles,
+/// Returns the text that describes a shielded spend by its value in zatoshis and its account.
+/// Returns `None` if both are unknown.
+fn spend_text(value: Option<u64>, account: &Option<OwnAccount>) -> Option<String> {
+    match (value, account) {
+        (Some(0), _) => Some("Zero value (likely a dummy)".to_owned()),
+        (Some(value), Some(account)) => Some(format!("{value} zatoshis from {account}")),
+        (Some(value), None) => Some(format!("{value} zatoshis")),
+        (None, Some(account)) => Some(format!("from {account}")),
+        (None, None) => None,
+    }
+}
+
+/// A summary of one Orchard-shaped action: `(spend value, spend account, output user address,
+/// output value, output change account)`. Shared by the Orchard and Ironwood bundles,
 /// which have identical action structure.
 type OrchardActionSummary = (
     Option<orchard::value::NoteValue>,
+    Option<OwnAccount>,
     Option<String>,
     Option<orchard::value::NoteValue>,
-    Option<zip32::AccountId>,
+    Option<OwnAccount>,
 );
 
 /// Prints the actions of an Orchard or Ironwood bundle under the given pool `label`.
@@ -458,16 +555,12 @@ fn print_orchard_style_actions(label: &str, actions: &[OrchardActionSummary]) {
     }
 
     println!("{} {label} actions:", actions.len());
-    for (index, (spend_value, output_user_address, output_value, output_account_index)) in
+    for (index, (spend_value, spend_account, output_user_address, output_value, output_account)) in
         actions.iter().enumerate()
     {
         println!("- {index}:");
-        if let Some(value) = spend_value {
-            if value.inner() == 0 {
-                println!("  - Spend: Zero value (likely a dummy)");
-            } else {
-                println!("  - Spend: {} zatoshis", value.inner());
-            }
+        if let Some(text) = spend_text(spend_value.map(|value| value.inner()), spend_account) {
+            println!("  - Spend: {text}");
         }
         if let Some(value) = output_value {
             if value.inner() == 0 {
@@ -480,20 +573,88 @@ fn print_orchard_style_actions(label: &str, actions: &[OrchardActionSummary]) {
                         Some(addr) => format!(" to {addr}"),
                         None => "".into(),
                     },
-                    match output_account_index {
-                        Some(idx) =>
-                            format!(" (change to ZIP 32 account index {})", u32::from(*idx)),
+                    match output_account {
+                        Some(account) => format!(" (change to {account})"),
                         None => "".into(),
                     }
                 );
             }
         } else if let Some(addr) = output_user_address {
             println!("  - Output: {addr}");
-        } else if let Some(idx) = output_account_index {
-            println!(
-                "- {index}: change to ZIP 32 account index {}",
-                u32::from(*idx)
-            );
+        } else if let Some(account) = output_account {
+            println!("  - Output: change to {account}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::testing::seed;
+
+    const HARDENED: u32 = 1 << 31;
+
+    /// The text for each derivation of account 0 of `of`, in a wallet that holds `held`.
+    fn texts(held: &[u8], of: u8) -> Vec<Option<String>> {
+        let network = NetworkType::Test;
+        let held = HeldSeeds {
+            fingerprints: held.iter().map(|byte| *seed(*byte).fingerprint()).collect(),
+            network,
+        };
+        let fingerprint = seed(of).fingerprint().to_bytes();
+        let coin_type = network.coin_type() | HARDENED;
+        let shielded = vec![32 | HARDENED, coin_type, HARDENED];
+        let transparent = [
+            vec![44 | HARDENED, coin_type, HARDENED, 0, 0],
+            vec![48 | HARDENED, coin_type, HARDENED, 133_000 | HARDENED, 0, 0],
+        ]
+        .map(|path| held.transparent_account(&Bip32Derivation::parse(fingerprint, path).unwrap()));
+        let sapling = sapling::pczt::Zip32Derivation::parse(fingerprint, shielded.clone()).unwrap();
+        let orchard = orchard::pczt::Zip32Derivation::parse(fingerprint, shielded).unwrap();
+        transparent
+            .into_iter()
+            .chain([
+                held.sapling_account(&sapling),
+                held.orchard_account(&orchard),
+            ])
+            .map(|account| account.map(|account| account.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn accounts_with_the_same_index_are_told_apart_by_their_seeds() {
+        let text = |byte| {
+            let fingerprint = *seed(byte).fingerprint();
+            Some(format!("ZIP 32 account index 0 of seed {fingerprint}"))
+        };
+        assert_ne!(text(1), text(2));
+        assert_eq!(texts(&[1, 2], 1), vec![text(1); 4]);
+        assert_eq!(texts(&[1, 2], 2), vec![text(2); 4]);
+        assert_eq!(texts(&[1, 2], 3), vec![None; 4]);
+    }
+
+    #[test]
+    fn the_account_of_a_single_seed_is_named_by_its_index() {
+        let text = Some("ZIP 32 account index 0".to_owned());
+        assert_eq!(texts(&[1], 1), vec![text; 4]);
+    }
+
+    #[test]
+    fn the_account_of_a_spend_is_named_without_its_value() {
+        let account = Some(OwnAccount {
+            index: zip32::AccountId::ZERO,
+            seed: None,
+        });
+        assert_eq!(
+            spend_text(None, &account).as_deref(),
+            Some("from ZIP 32 account index 0")
+        );
+        assert_eq!(
+            spend_text(Some(5), &account).as_deref(),
+            Some("5 zatoshis from ZIP 32 account index 0")
+        );
+        assert_eq!(spend_text(Some(5), &None).as_deref(), Some("5 zatoshis"));
+        assert_eq!(spend_text(None, &None), None);
     }
 }
