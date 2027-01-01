@@ -34,8 +34,8 @@ pub(crate) enum SendManualError {
          that can spend the input"
     )]
     AccountWithoutKey { input: InputRef, account: Uuid },
-    #[error("input {input} belongs to account {account}, whose seed is not the wallet's mnemonic")]
-    SeedMismatch { input: InputRef, account: Uuid },
+    #[error("input {input} belongs to account {account}, whose seed this wallet does not hold")]
+    SeedNotHeld { input: InputRef, account: Uuid },
     #[error("cannot derive the {pool} key of account {account}")]
     KeyDerivation { account: Uuid, pool: OutputPool },
     #[error("cannot derive the unified spending key of account {account}")]
@@ -44,8 +44,13 @@ pub(crate) enum SendManualError {
         #[source]
         cause: DerivationError,
     },
-    #[error("the wallet's seed is not a ZIP 32 seed of 32 to 252 bytes")]
-    InvalidSeed,
+    #[error(
+        "the seed and the account index that the wallet records for account {account} do not \
+         derive the viewing key of the account"
+    )]
+    ViewingKeyMismatch { account: Uuid },
+    #[error("the seed of account {account} cannot derive post-quantum keys")]
+    InvalidSeed { account: Uuid },
     #[error(
         "after NU6.3, Orchard change needs a spend signed with the key of change account \
          {account}, but the wallet holds no Orchard spending key for that account; pass \
@@ -54,10 +59,10 @@ pub(crate) enum SendManualError {
     ChangeAccountWithoutKey { account: Uuid },
     #[error(
         "after NU6.3, Orchard change needs a spend signed with the key of change account \
-         {account}, but the account's seed is not the wallet's mnemonic; pass --change-pool or \
+         {account}, but this wallet does not hold the seed of the account; pass --change-pool or \
          --change-address to pay the change elsewhere"
     )]
-    ChangeAccountSeedMismatch { account: Uuid },
+    ChangeAccountSeedNotHeld { account: Uuid },
     #[error(
         "input {0} is a coin at an address that send-manual cannot sign for. send-manual \
          spends only P2PKH coins at wallet-derived addresses, and PQ coins at PQ receivers"
@@ -130,8 +135,6 @@ pub(crate) enum SendManualError {
     ScanRequired,
     #[error("--identity is required to sign the transaction")]
     IdentityRequired,
-    #[error("the wallet has no mnemonic to sign with")]
-    WalletWithoutSeed,
     #[error("wallet database error")]
     Wallet(#[source] Box<SqliteClientError>),
     #[error("note commitment tree error")]

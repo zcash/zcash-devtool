@@ -399,7 +399,7 @@ mod tests {
             }
         ));
         let identities: [Box<dyn Identity + Send + Sync>; 1] = [Box::new(w.identity.clone())];
-        let authority = KeyStore::for_accounts(&mut w.config(), &identities, [&account])
+        let authority = KeyStore::for_accounts(&w.config(), &identities, [&account])
             .unwrap()
             .authority(w.st.network(), &account)
             .unwrap();

@@ -3,10 +3,10 @@
 use std::collections::{BTreeMap, HashMap};
 
 use sapling::zip32::DiversifiableFullViewingKey;
-use secrecy::{ExposeSecret as _, SecretVec};
 use transparent::builder::{
-    NoPqKeys, PqInputInfo, PqSigner, PqSigningOutcome, PqSigningRequest, TransparentSigningSet,
+    PqInputInfo, PqSigner, PqSigningOutcome, PqSigningRequest, TransparentSigningSet,
 };
+use transparent::bundle::pq::bonsai::PublicKey;
 use uuid::Uuid;
 use zcash_client_backend::{
     data_api::{Account as _, WalletRead},
@@ -18,7 +18,7 @@ use zcash_keys::{
     keys::{
         UnifiedFullViewingKey,
         transparent::{NonHardenedChildIndex, TransparentKeyScope},
-        zip273::{SeedSigner, public_key_receiver},
+        zip273::{self, KeyOrigin, SeedSigner, public_key_receiver},
     },
 };
 use zcash_protocol::{consensus::Parameters, value::Zatoshis};
@@ -29,8 +29,12 @@ use super::{
     resolve::{InputSpend, ResolvedInput},
     spelling::{InputRef, OutputPool},
 };
-use crate::spend_authority::{
-    KeyStore, SpendAuthority, SpendAuthorityError, imported_sapling_viewing_key,
+use crate::{
+    seed::Seed,
+    spend_authority::{
+        KeyStore, SpendAuthority, SpendAuthorityError, imported_sapling_viewing_key,
+        seed_derivation,
+    },
 };
 
 /// What the builder needs to add each input, apart from secret keys.
@@ -49,8 +53,8 @@ pub(crate) struct SpendData {
 /// Sapling viewing keys of the spending keys that the user imported.
 ///
 /// Outputs: the spend data. Errors: [`SendManualError::AccountWithoutKey`] when an input's
-/// account has no full viewing key, or when the account is not derived from a seed and the
-/// input is not a Sapling note of one of `sapling_viewing_keys`;
+/// account has no full viewing key, or when neither a seed nor one of `sapling_viewing_keys` can
+/// spend the input;
 /// [`SendManualError::UnsupportedTransparentInput`] for a legacy coin at an address that the
 /// wallet did not derive as P2PKH; [`SendManualError::PqKeyNotRegistered`] for a PQ coin whose
 /// receiver has no registered public key; a wallet error.
@@ -80,7 +84,7 @@ where
         let has_imported_key = matches!(input.spend, InputSpend::Sapling { .. })
             && imported_sapling_viewing_key(&account)
                 .is_some_and(|key| sapling_viewing_keys.contains(key));
-        if account.source().key_derivation().is_none() && !has_imported_key {
+        if seed_derivation(&account).is_none() && !has_imported_key {
             return Err(without_key());
         }
         let ufvk = &*data
@@ -137,19 +141,114 @@ where
     Ok(data)
 }
 
-/// The signer of the post-quantum inputs. It holds the wallet's seed only if the transaction
-/// has such an input.
+/// The signer of the post-quantum inputs. It holds the seed of each account that owns such an
+/// input.
 #[derive(Default)]
-pub(crate) struct PqKeys(Option<SeedSigner>);
+pub(crate) struct PqKeys(Vec<SeedKeys>);
+
+/// A seed, with the post-quantum keys that it signs for.
+struct SeedKeys {
+    signer: SeedSigner,
+    keys: Vec<(PublicKey, KeyOrigin)>,
+}
+
+impl PqKeys {
+    /// Adds the post-quantum keys of an account.
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs: `seed` is the seed of the account; `keys` are the public keys of the account, each
+    /// with its origin. An origin replaces the one that an earlier call gave for the same key.
+    ///
+    /// Outputs: an error if `seed` is not a ZIP 32 seed.
+    ///
+    /// Side effects: None apart from the change to `self`.
+    fn register(
+        &mut self,
+        seed: &Seed,
+        keys: Vec<(PublicKey, KeyOrigin)>,
+    ) -> Result<(), zip273::DerivationError> {
+        let index = match self
+            .0
+            .iter()
+            .position(|held| &held.signer.seed_fingerprint() == seed.fingerprint())
+        {
+            Some(index) => index,
+            None => {
+                self.0.push(SeedKeys {
+                    signer: SeedSigner::new(seed.clone().into_bytes())?,
+                    keys: vec![],
+                });
+                self.0.len() - 1
+            }
+        };
+        let held = &mut self.0[index];
+        for (public_key, origin) in keys {
+            // Like the signer, keep only the last origin of a key.
+            held.signer.register(origin, public_key);
+            held.keys
+                .retain(|(registered, _)| *registered != public_key);
+            held.keys.push((public_key, origin));
+        }
+        Ok(())
+    }
+}
+
+impl SeedKeys {
+    /// The origin of a public key, if the key is one of this seed.
+    fn origin(&self, public_key: &PublicKey) -> Option<&KeyOrigin> {
+        self.keys
+            .iter()
+            .find_map(|(key, origin)| (key == public_key).then_some(origin))
+    }
+}
 
 impl PqSigner for PqKeys {
     type Error = PqSignerError;
 
+    /// Signs each request with the seed whose keys include the public key of the request.
+    ///
+    /// The function makes no signature until it has found the key of every request, because each
+    /// key can make only a limited number of signatures.
     fn sign(&self, requests: &[PqSigningRequest]) -> Result<PqSigningOutcome, Self::Error> {
-        match &self.0 {
-            Some(signer) => signer.sign(requests),
-            None => NoPqKeys.sign(requests).map_err(|never| match never {}),
+        // The position in `self.0` of the seed that signs each request.
+        let mut owners = Vec::with_capacity(requests.len());
+        for (position, request) in requests.iter().enumerate() {
+            let Some((owner, held, origin)) = self.0.iter().enumerate().find_map(|(i, held)| {
+                held.origin(request.public_key())
+                    .map(|origin| (i, held, origin))
+            }) else {
+                return Ok(PqSigningOutcome::MissingKey(position));
+            };
+            let derived = held
+                .signer
+                .public_key(origin)
+                .map_err(PqSignerError::Derivation)?;
+            if derived != *request.public_key() {
+                return Err(PqSignerError::KeyMismatch);
+            }
+            owners.push(owner);
         }
+
+        let mut signatures = BTreeMap::new();
+        for (index, held) in self.0.iter().enumerate() {
+            let (positions, own): (Vec<_>, Vec<_>) = owners
+                .iter()
+                .zip(requests)
+                .enumerate()
+                .filter(|(_, (owner, _))| **owner == index)
+                .map(|(position, (_, request))| (position, *request))
+                .unzip();
+            match held.signer.sign(&own)? {
+                PqSigningOutcome::Signed(made) => {
+                    signatures.extend(positions.into_iter().zip(made))
+                }
+                PqSigningOutcome::MissingKey(missing) => {
+                    return Ok(PqSigningOutcome::MissingKey(positions[missing]));
+                }
+            }
+        }
+        Ok(PqSigningOutcome::Signed(signatures.into_values().collect()))
     }
 }
 
@@ -174,11 +273,11 @@ pub(crate) struct SigningKeys {
 /// Sapling keys include the internal key of each account, for change notes. The Orchard keys
 /// also sign Ironwood spends. Errors: [`SendManualError::AccountWithoutKey`] or
 /// [`SendManualError::ChangeAccountWithoutKey`] when `store` has no key for an account;
-/// [`SendManualError::WalletWithoutSeed`] when an account is derived from a seed and `store`
-/// has none; [`SendManualError::SeedMismatch`] or
-/// [`SendManualError::ChangeAccountSeedMismatch`] when an account is derived from another
-/// seed; [`SendManualError::InvalidSeed`] when the seed is not a ZIP 32 seed;
-/// [`SendManualError::SpendingKeyDerivation`] and [`SendManualError::KeyDerivation`] when a
+/// [`SendManualError::SeedNotHeld`] or [`SendManualError::ChangeAccountSeedNotHeld`] when an
+/// account is derived from a seed that `store` does not hold;
+/// [`SendManualError::ViewingKeyMismatch`] when the seed of an account does not derive the
+/// viewing key of the account; [`SendManualError::InvalidSeed`] when a seed cannot derive
+/// post-quantum keys; [`SendManualError::SpendingKeyDerivation`] and [`SendManualError::KeyDerivation`] when a
 /// key cannot be derived; a wallet error. The errors that name a change account are for a
 /// `change_signer` that owns no input.
 ///
@@ -230,16 +329,17 @@ where
         let authority = store
             .authority(params, &account)
             .map_err(|error| match error {
-                SpendAuthorityError::ViewOnly => without_key(),
-                SpendAuthorityError::WalletWithoutSeed => SendManualError::WalletWithoutSeed,
-                SpendAuthorityError::SeedMismatch => match first_input {
-                    Some(input) => SendManualError::SeedMismatch {
+                SpendAuthorityError::ViewOnly | SpendAuthorityError::LegacyAddress => without_key(),
+                SpendAuthorityError::SeedNotHeld => match first_input {
+                    Some(input) => SendManualError::SeedNotHeld {
                         input: input.clone(),
                         account: uuid,
                     },
-                    None => SendManualError::ChangeAccountSeedMismatch { account: uuid },
+                    None => SendManualError::ChangeAccountSeedNotHeld { account: uuid },
                 },
-                SpendAuthorityError::InvalidSeed => SendManualError::InvalidSeed,
+                SpendAuthorityError::ViewingKeyMismatch => {
+                    SendManualError::ViewingKeyMismatch { account: uuid }
+                }
                 SpendAuthorityError::Derivation(cause) => SendManualError::SpendingKeyDerivation {
                     account: uuid,
                     cause,
@@ -273,16 +373,115 @@ where
             let SpendAuthority::Seed { seed, .. } = &authority else {
                 return Err(without_key());
             };
-            let mut signer = match keys.pq.0.take() {
-                Some(signer) => signer,
-                None => SeedSigner::new(SecretVec::new(seed.expose_secret().clone()))
-                    .map_err(|_| SendManualError::InvalidSeed)?,
-            };
-            for (public_key, origin) in db.get_pq_spending_key_origins(account_id)? {
-                signer.register(origin, public_key);
-            }
-            keys.pq = PqKeys(Some(signer));
+            keys.pq
+                .register(seed, db.get_pq_spending_key_origins(account_id)?)
+                .map_err(|_| SendManualError::InvalidSeed { account: uuid })?;
         }
     }
     Ok(keys)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use secrecy::SecretVec;
+    use transparent::bundle::pq::{Scheme, bonsai::KeyMode};
+    use zcash_keys::keys::zip273::PqKeyIndex;
+    use zcash_protocol::consensus::NetworkType;
+    use zip32::{AccountId, Scope};
+
+    fn seed(byte: u8) -> Seed {
+        Seed::from_bytes(SecretVec::new(vec![byte; 32])).unwrap()
+    }
+
+    /// The public key of the post-quantum key at `index` in the first account of `seed`, with its
+    /// origin.
+    fn key(seed: &Seed, index: u32) -> (PublicKey, KeyOrigin) {
+        let origin = KeyOrigin::zip333(
+            NetworkType::Test,
+            AccountId::ZERO,
+            Scope::External,
+            PqKeyIndex::from_u32(index).unwrap(),
+            Scheme::BONSAI,
+            KeyMode::Regular,
+        );
+        let signer = SeedSigner::new(seed.clone().into_bytes()).unwrap();
+        (signer.public_key(&origin).unwrap(), origin)
+    }
+
+    #[test]
+    fn one_call_signs_with_the_keys_of_two_seeds() {
+        let (first, second) = (seed(1), seed(2));
+        let keys = [key(&first, 0), key(&second, 0), key(&first, 1)];
+        let mut signer = PqKeys::default();
+        signer.register(&first, vec![keys[0]]).unwrap();
+        signer.register(&second, vec![keys[1]]).unwrap();
+        // A second account of the first seed.
+        signer.register(&first, vec![keys[2]]).unwrap();
+        assert_eq!(signer.0.len(), 2);
+
+        let requests: Vec<_> = (0u8..)
+            .zip([keys[0], keys[1], keys[2], keys[1]])
+            .map(|(digest, (public_key, _))| PqSigningRequest::new(public_key, [digest; 32]))
+            .collect();
+        let PqSigningOutcome::Signed(signatures) = signer.sign(&requests).unwrap() else {
+            panic!("the signer has each key");
+        };
+        assert_eq!(signatures.len(), requests.len());
+        for (request, signature) in requests.iter().zip(&signatures) {
+            assert!(
+                request
+                    .public_key()
+                    .verify(request.signature_digest(), signature)
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_for_a_key_of_no_seed_is_reported_by_its_position() {
+        let (held, other) = (seed(1), seed(2));
+        let (mine, origin) = key(&held, 0);
+        let (foreign, _) = key(&other, 0);
+        let mut signer = PqKeys::default();
+        signer.register(&held, vec![(mine, origin)]).unwrap();
+        let requests = [mine, foreign].map(|key| PqSigningRequest::new(key, [0; 32]));
+        assert!(matches!(
+            signer.sign(&requests),
+            Ok(PqSigningOutcome::MissingKey(1))
+        ));
+        assert!(matches!(
+            PqKeys::default().sign(&requests),
+            Ok(PqSigningOutcome::MissingKey(0))
+        ));
+    }
+
+    #[test]
+    fn the_last_origin_of_a_key_replaces_the_earlier_one() {
+        let seed = seed(1);
+        let ((public_key, origin), (_, wrong)) = (key(&seed, 0), key(&seed, 1));
+        let request = [PqSigningRequest::new(public_key, [0; 32])];
+        let mut signer = PqKeys::default();
+        signer.register(&seed, vec![(public_key, wrong)]).unwrap();
+        assert!(matches!(
+            signer.sign(&request),
+            Err(PqSignerError::KeyMismatch)
+        ));
+        signer.register(&seed, vec![(public_key, origin)]).unwrap();
+        assert!(matches!(
+            signer.sign(&request),
+            Ok(PqSigningOutcome::Signed(_))
+        ));
+    }
+
+    #[test]
+    fn a_key_that_its_seed_does_not_derive_is_refused() {
+        let (first, second) = (seed(1), seed(2));
+        let (foreign, origin) = key(&second, 0);
+        let mut signer = PqKeys::default();
+        signer.register(&first, vec![(foreign, origin)]).unwrap();
+        assert!(matches!(
+            signer.sign(&[PqSigningRequest::new(foreign, [0; 32])]),
+            Err(PqSignerError::KeyMismatch)
+        ));
+    }
 }

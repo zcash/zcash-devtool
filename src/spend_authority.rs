@@ -1,19 +1,19 @@
 //! The authority of the wallet to spend from an account.
 //!
-//! A wallet spends from an account either with the wallet's seed, from which the account is
-//! derived, or with a Sapling extended spending key that the user imported.
+//! A wallet spends from an account either with a seed, from which the account is derived, or with
+//! a Sapling extended spending key that the user imported.
 
 use age::Identity;
 use sapling::zip32::{DiversifiableFullViewingKey, ExtendedSpendingKey};
-use secrecy::{ExposeSecret as _, SecretVec};
+use secrecy::ExposeSecret as _;
 use zcash_client_backend::data_api::{
-    Account, AccountPurpose, AccountSource, WalletRead, wallet::SpendingKeys,
+    Account, AccountPurpose, AccountSource, WalletRead, Zip32Derivation, wallet::SpendingKeys,
 };
-use zcash_keys::keys::{DerivationError, UnifiedSpendingKey};
+use zcash_keys::keys::{DerivationError, UnifiedFullViewingKey, UnifiedSpendingKey};
 use zcash_protocol::consensus::Parameters;
 use zip32::fingerprint::SeedFingerprint;
 
-use crate::{commands::wallet::send::with_pq_signer, config::WalletConfig};
+use crate::{commands::wallet::send::with_pq_signer, config::WalletConfig, seed::Seed};
 
 /// A reason why the wallet cannot spend from an account.
 #[derive(Debug, thiserror::Error)]
@@ -21,29 +21,39 @@ pub(crate) enum SpendAuthorityError {
     /// The account has no seed, and the wallet holds no spending key for it.
     #[error("Cannot spend from view-only accounts")]
     ViewOnly,
-    /// The account is derived from a seed, but the wallet has none.
-    #[error("the account is derived from a seed, and this wallet has no mnemonic")]
-    WalletWithoutSeed,
-    /// The account is derived from a seed other than the wallet's.
-    #[error("the account is derived from a seed that is not the wallet's mnemonic")]
-    SeedMismatch,
-    /// The wallet's seed is not a ZIP 32 seed.
-    #[error("the wallet's seed is not a ZIP 32 seed of 32 to 252 bytes")]
-    InvalidSeed,
+    /// The account is derived from a seed that the wallet does not hold.
+    #[error("the account is derived from a seed that this wallet does not hold")]
+    SeedNotHeld,
+    /// The account has the keys of one legacy Sapling address of zcashd, and the wallet does not
+    /// hold its Sapling spending key.
+    #[error(
+        "the account is a legacy Sapling address of zcashd, and this wallet does not hold the \
+         Sapling spending key of the address"
+    )]
+    LegacyAddress,
+    /// The seed does not derive the viewing key of the account at the recorded account index.
+    #[error(
+        "the seed and the account index that the wallet records for the account do not derive the \
+         viewing key of the account"
+    )]
+    ViewingKeyMismatch,
     /// The unified spending key of the account cannot be derived.
     #[error("cannot derive the unified spending key of the account: {0:?}")]
     Derivation(DerivationError),
 }
 
-/// Returns the viewing key of the imported Sapling spending key from which an account spends.
+/// Returns the viewing key of the imported Sapling spending key from which an account can spend.
 ///
 /// Preconditions: None.
 ///
 /// Inputs: `account` is an account of the wallet.
 ///
-/// Outputs: the Sapling viewing key. `None` if the account is derived from a seed, or if the
-/// user imported it as view-only. The wallet config can hold the key of a view-only account,
-/// because `wallet delete-account` keeps the key of the account that it deletes.
+/// Outputs: the Sapling viewing key. `None` in each of these cases:
+/// - The user imported the account as view-only. The wallet config can hold the key of such an
+///   account, because `wallet delete-account` keeps the key of the account that it deletes.
+/// - The account records a seed, and its viewing key has an item for another pool than Sapling.
+///   Such an account spends with its seed, because the Sapling key cannot spend all its funds.
+/// - The wallet itself derived the account from a seed.
 ///
 /// Side effects: None.
 pub(crate) fn imported_sapling_viewing_key<A: Account>(
@@ -51,40 +61,88 @@ pub(crate) fn imported_sapling_viewing_key<A: Account>(
 ) -> Option<&DiversifiableFullViewingKey> {
     match account.source() {
         AccountSource::Imported {
-            purpose: AccountPurpose::Spending { derivation: None },
+            purpose: AccountPurpose::Spending { derivation },
             ..
-        } => account.ufvk()?.sapling(),
+        } => account
+            .ufvk()
+            .filter(|ufvk| derivation.is_none() || is_sapling_only(ufvk))?
+            .sapling(),
         _ => None,
     }
 }
 
+/// Returns whether a viewing key has an item for Sapling, and none for another pool.
+fn is_sapling_only(ufvk: &UnifiedFullViewingKey) -> bool {
+    ufvk.has_sapling()
+        && !ufvk.has_orchard()
+        && !ufvk.has_zip273()
+        && ufvk.p2pkh().is_none()
+        && ufvk.p2sh().is_none()
+}
+
+/// Returns the derivation with which a seed yields the spending key of an account.
+///
+/// Preconditions: None.
+///
+/// Inputs: `account` is an account of the wallet.
+///
+/// Outputs: the derivation. `None` if the account records no seed, or if it has the keys of one
+/// legacy Sapling address of zcashd. The key of such an address is a child of the key that
+/// [`UnifiedSpendingKey::from_seed`] returns, which cannot spend the funds of the address.
+///
+/// Side effects: None.
+pub(crate) fn seed_derivation<A: Account>(account: &A) -> Option<&Zip32Derivation> {
+    account
+        .source()
+        .key_derivation()
+        .filter(|derivation| derivation.legacy_address_index().is_none())
+}
+
+/// Returns whether a spending key is the key of a viewing key. The comparison covers the P2PKH,
+/// Sapling and Orchard items of `ufvk`, which are the items that a unified spending key can have,
+/// and requires at least one of them.
+fn derives(usk: &UnifiedSpendingKey, ufvk: &UnifiedFullViewingKey) -> bool {
+    /// Whether the account's item equals the derived one. `None` if the account has no item.
+    fn matches<T: PartialEq>(recorded: Option<&T>, derived: Option<&T>) -> Option<bool> {
+        recorded.map(|recorded| derived == Some(recorded))
+    }
+
+    let derived = usk.to_unified_full_viewing_key();
+    let items = [
+        matches(
+            ufvk.p2pkh().map(|key| key.serialize()).as_ref(),
+            derived.p2pkh().map(|key| key.serialize()).as_ref(),
+        ),
+        matches(ufvk.sapling(), derived.sapling()),
+        matches(ufvk.orchard(), derived.orchard()),
+    ];
+    items.iter().any(Option::is_some) && items.iter().flatten().all(|equal| *equal)
+}
+
 /// Decrypted spending keys of a wallet.
 pub(crate) struct KeyStore {
-    seed: Option<SecretVec<u8>>,
+    seeds: Vec<Seed>,
     sapling: Vec<ExtendedSpendingKey>,
 }
 
 /// The keys that spend from one account.
 pub(crate) enum SpendAuthority {
-    /// The account is derived from the wallet's seed.
+    /// The account is derived from `seed`.
     Seed {
         usk: Box<UnifiedSpendingKey>,
-        seed: SecretVec<u8>,
+        seed: Seed,
     },
     /// The user imported the Sapling key of the account. `usk` holds only that key.
     SaplingKey { usk: Box<UnifiedSpendingKey> },
 }
 
 impl KeyStore {
-    /// Constructs a key store from a seed, if any, and imported Sapling keys.
-    pub(crate) fn from_parts(
-        seed: Option<SecretVec<u8>>,
-        sapling: Vec<ExtendedSpendingKey>,
-    ) -> Self {
-        Self { seed, sapling }
+    /// Constructs a key store from seeds and imported Sapling keys.
+    pub(crate) fn from_parts(seeds: Vec<Seed>, sapling: Vec<ExtendedSpendingKey>) -> Self {
+        Self { seeds, sapling }
     }
 
-    /// Decrypts the keys that spend from `accounts`, and no other key.
+    /// Decrypts the keys that spend from `accounts`.
     ///
     /// Preconditions: None.
     ///
@@ -93,31 +151,49 @@ impl KeyStore {
     ///
     /// Outputs: the keys. The store has no key for an account that the wallet cannot spend
     /// from; [`Self::authority`] then gives the reason. An error if a key cannot be decrypted.
+    /// The function decrypts no imported key that the accounts do not need. It decrypts the
+    /// wallet's own mnemonic phrase if an account records a seed that is not an imported one,
+    /// because the config does not record the fingerprint of that phrase.
     ///
     /// Side effects: None.
     pub(crate) fn for_accounts<'a, A: Account + 'a>(
-        config: &mut WalletConfig,
+        config: &WalletConfig,
         identities: &[Box<dyn Identity + Send + Sync>],
         accounts: impl IntoIterator<Item = &'a A>,
     ) -> anyhow::Result<Self> {
-        let (derived, others): (Vec<_>, Vec<_>) = accounts
+        accounts
             .into_iter()
-            .partition(|account| account.source().key_derivation().is_some());
-        let seed = if derived.is_empty() {
-            None
-        } else {
-            config.decrypt_seed(identities.iter().map(|i| i.as_ref() as _))?
-        };
-        let sapling = others
-            .into_iter()
-            .filter_map(imported_sapling_viewing_key)
-            .filter_map(|viewing_key| {
-                config
-                    .decrypt_sapling_key(identities.iter().map(|i| i.as_ref() as _), viewing_key)
-                    .transpose()
+            .try_fold(Self::from_parts(vec![], vec![]), |mut store, account| {
+                let sapling = imported_sapling_viewing_key(account)
+                    .map(|viewing_key| {
+                        config.decrypt_sapling_key(
+                            identities.iter().map(|i| i.as_ref() as _),
+                            viewing_key,
+                        )
+                    })
+                    .transpose()?
+                    .flatten();
+                match (sapling, seed_derivation(account)) {
+                    (Some(key), _) => store.sapling.push(key),
+                    (None, Some(derivation))
+                        if store.seed(derivation.seed_fingerprint()).is_none() =>
+                    {
+                        store.seeds.extend(config.decrypt_seed_with_fingerprint(
+                            identities,
+                            derivation.seed_fingerprint(),
+                        )?)
+                    }
+                    (None, _) => {}
+                }
+                Ok(store)
             })
-            .collect::<Result<_, _>>()?;
-        Ok(Self::from_parts(seed, sapling))
+    }
+
+    /// The seed with a fingerprint, if the store holds it.
+    fn seed(&self, fingerprint: &SeedFingerprint) -> Option<&Seed> {
+        self.seeds
+            .iter()
+            .find(|seed| seed.fingerprint() == fingerprint)
     }
 
     /// Finds the keys that spend from an account.
@@ -126,7 +202,9 @@ impl KeyStore {
     ///
     /// Inputs: `params` is the network of the wallet; `account` is an account of the wallet.
     ///
-    /// Outputs: the keys, or the [`SpendAuthorityError`] that prevents a spend.
+    /// Outputs: the keys, or the [`SpendAuthorityError`] that prevents a spend. The imported
+    /// Sapling key of the account comes before a seed. The function returns a key of a seed only
+    /// if that key has the viewing key of the account.
     ///
     /// Side effects: None.
     pub(crate) fn authority<P: Parameters, A: Account>(
@@ -134,42 +212,37 @@ impl KeyStore {
         params: &P,
         account: &A,
     ) -> Result<SpendAuthority, SpendAuthorityError> {
-        match account.source().key_derivation() {
-            Some(derivation) => {
-                let seed = self
-                    .seed
-                    .as_ref()
-                    .ok_or(SpendAuthorityError::WalletWithoutSeed)?;
-                // A seed without a fingerprint is outside the ZIP 32 length bounds, which
-                // `UnifiedSpendingKey::from_seed` also requires.
-                let fingerprint = SeedFingerprint::from_seed(seed.expose_secret())
-                    .ok_or(SpendAuthorityError::InvalidSeed)?;
-                if &fingerprint != derivation.seed_fingerprint() {
-                    return Err(SpendAuthorityError::SeedMismatch);
-                }
-                let usk = UnifiedSpendingKey::from_seed(
-                    params,
-                    seed.expose_secret(),
-                    derivation.account_index(),
-                )
+        let sapling = imported_sapling_viewing_key(account).and_then(|viewing_key| {
+            self.sapling
+                .iter()
+                .find(|key| &key.to_diversifiable_full_viewing_key() == viewing_key)
+        });
+        if let Some(key) = sapling {
+            let usk = UnifiedSpendingKey::from_parts(None, Some(key.clone()), None)
                 .map_err(SpendAuthorityError::Derivation)?;
-                Ok(SpendAuthority::Seed {
-                    usk: Box::new(usk),
-                    seed: SecretVec::new(seed.expose_secret().clone()),
-                })
-            }
-            None => {
-                let viewing_key =
-                    imported_sapling_viewing_key(account).ok_or(SpendAuthorityError::ViewOnly)?;
-                let key = self
-                    .sapling
-                    .iter()
-                    .find(|key| &key.to_diversifiable_full_viewing_key() == viewing_key)
-                    .ok_or(SpendAuthorityError::ViewOnly)?;
-                let usk = UnifiedSpendingKey::from_parts(None, Some(key.clone()), None)
-                    .map_err(SpendAuthorityError::Derivation)?;
-                Ok(SpendAuthority::SaplingKey { usk: Box::new(usk) })
-            }
+            return Ok(SpendAuthority::SaplingKey { usk: Box::new(usk) });
+        }
+
+        if account.source().key_derivation().is_none() {
+            return Err(SpendAuthorityError::ViewOnly);
+        }
+        let derivation = seed_derivation(account).ok_or(SpendAuthorityError::LegacyAddress)?;
+        let seed = self
+            .seed(derivation.seed_fingerprint())
+            .ok_or(SpendAuthorityError::SeedNotHeld)?;
+        let usk = UnifiedSpendingKey::from_seed(
+            params,
+            seed.bytes().expose_secret(),
+            derivation.account_index(),
+        )
+        .map_err(SpendAuthorityError::Derivation)?;
+        if account.ufvk().is_some_and(|ufvk| derives(&usk, ufvk)) {
+            Ok(SpendAuthority::Seed {
+                usk: Box::new(usk),
+                seed: seed.clone(),
+            })
+        } else {
+            Err(SpendAuthorityError::ViewingKeyMismatch)
         }
     }
 }
@@ -205,7 +278,7 @@ impl SpendAuthority {
                 SpendingKeys::from_unified_spending_key(*usk),
                 wallet,
                 account,
-                &seed,
+                seed.bytes(),
             ),
             SpendAuthority::SaplingKey { usk } => Ok(SpendingKeys::from_unified_spending_key(*usk)),
         }
@@ -220,6 +293,7 @@ mod tests {
     use bip0039::{Count, English, Mnemonic};
     use rand::{rand_core::UnwrapErr, rngs::SysRng};
     use sapling::prover::mock::{MockOutputProver, MockSpendProver};
+    use secrecy::{SecretString, SecretVec};
     use zcash_client_backend::{
         data_api::{
             WalletWrite as _,
@@ -235,16 +309,19 @@ mod tests {
         },
         util::SystemClock,
     };
-    use zcash_keys::address::Address;
+    use zcash_keys::{address::Address, keys::zcashd::LegacyAddressIndex};
     use zcash_primitives::block::BlockHash;
     use zcash_protocol::{
         PoolType, consensus::BlockHeight, local_consensus::LocalNetwork, value::Zatoshis,
     };
+    use zip32::{AccountId, ChildIndex};
     use zip321::{Payment, TransactionRequest};
 
     use crate::{
         commands::wallet::propose::{FundingPolicy, propose_payment, split_policy},
+        config::NewKeys,
         data::Network,
+        seed::{PhraseLanguage, SeedMaterial},
     };
 
     type State = TestState<BlockCache, TestDb, LocalNetwork>;
@@ -259,8 +336,42 @@ mod tests {
             .build()
     }
 
-    fn seed(st: &State) -> SecretVec<u8> {
-        SecretVec::new(st.test_seed().unwrap().expose_secret().clone())
+    /// The seed of the account of [`wallet`].
+    fn test_seed(st: &State) -> Seed {
+        Seed::from_bytes(SecretVec::new(
+            st.test_seed().unwrap().expose_secret().clone(),
+        ))
+        .unwrap()
+    }
+
+    fn seed(byte: u8) -> Seed {
+        Seed::from_bytes(SecretVec::new(vec![byte; 32])).unwrap()
+    }
+
+    /// The purpose of an account that is derived from `seed`.
+    fn derived_from(
+        seed: &Seed,
+        account: u32,
+        legacy_address_index: Option<u32>,
+    ) -> AccountPurpose {
+        AccountPurpose::Spending {
+            derivation: Some(Zip32Derivation::new(
+                *seed.fingerprint(),
+                AccountId::try_from(account).unwrap(),
+                legacy_address_index.map(|index| LegacyAddressIndex::try_from(index).unwrap()),
+            )),
+        }
+    }
+
+    /// The unified spending key of the first account of `seed`.
+    fn first_usk(st: &State, seed: &Seed) -> UnifiedSpendingKey {
+        UnifiedSpendingKey::from_seed(st.network(), seed.bytes().expose_secret(), AccountId::ZERO)
+            .unwrap()
+    }
+
+    /// A Sapling-only unified spending key with the Sapling key of `usk`.
+    fn only_sapling(usk: &UnifiedSpendingKey) -> UnifiedSpendingKey {
+        UnifiedSpendingKey::from_parts(None, usk.sapling().cloned(), None).unwrap()
     }
 
     fn sapling_key(seed: u8) -> ExtendedSpendingKey {
@@ -325,7 +436,7 @@ mod tests {
         assert_eq!(change_pools, [PoolType::SAPLING]);
 
         // The wallet has no seed.
-        let keys = KeyStore::from_parts(None, vec![sapling_key(8), sapling_key(9)])
+        let keys = KeyStore::from_parts(vec![], vec![sapling_key(8), sapling_key(9)])
             .authority(&params, &account)
             .unwrap()
             .into_spending_keys(st.wallet().db(), account.id())
@@ -359,7 +470,7 @@ mod tests {
     fn an_account_of_the_seed_has_the_key_that_the_seed_derives() {
         let st = wallet();
         let account = st.test_account().unwrap().account().clone();
-        let authority = KeyStore::from_parts(Some(seed(&st)), vec![])
+        let authority = KeyStore::from_parts(vec![seed(1), test_seed(&st)], vec![])
             .authority(st.network(), &account)
             .unwrap();
         assert!(matches!(authority, SpendAuthority::Seed { .. }));
@@ -376,14 +487,14 @@ mod tests {
     fn an_account_without_a_key_is_view_only() {
         let mut st = wallet();
         let account = import(&mut st, &sapling_usk(9), AccountPurpose::ViewOnly);
-        let store = KeyStore::from_parts(Some(seed(&st)), vec![sapling_key(8)]);
+        let store = KeyStore::from_parts(vec![test_seed(&st)], vec![sapling_key(8)]);
         assert!(matches!(
             store.authority(st.network(), &account),
             Err(SpendAuthorityError::ViewOnly)
         ));
         // `wallet delete-account` keeps the key. An account that the user then imports as
         // view-only stays so.
-        let store = KeyStore::from_parts(None, vec![sapling_key(9)]);
+        let store = KeyStore::from_parts(vec![], vec![sapling_key(9)]);
         assert!(matches!(
             store.authority(st.network(), &account),
             Err(SpendAuthorityError::ViewOnly)
@@ -394,60 +505,175 @@ mod tests {
     fn an_account_of_a_seed_needs_that_seed() {
         let st = wallet();
         let account = st.test_account().unwrap().account().clone();
+        for seeds in [vec![], vec![seed(42)]] {
+            assert!(matches!(
+                KeyStore::from_parts(seeds, vec![]).authority(st.network(), &account),
+                Err(SpendAuthorityError::SeedNotHeld)
+            ));
+        }
+    }
+
+    #[test]
+    fn an_account_whose_seed_does_not_derive_its_viewing_key_has_no_authority() {
+        let mut st = wallet();
+        let (right, wrong) = (seed(1), seed(2));
+        let usk = first_usk(&st, &right);
+        let wrong_seed = import(&mut st, &usk, derived_from(&wrong, 0, None));
+        let store = KeyStore::from_parts(vec![right, wrong], vec![]);
         assert!(matches!(
-            KeyStore::from_parts(None, vec![]).authority(st.network(), &account),
-            Err(SpendAuthorityError::WalletWithoutSeed)
+            store.authority(st.network(), &wrong_seed),
+            Err(SpendAuthorityError::ViewingKeyMismatch)
         ));
-        let other = SecretVec::new(vec![42; 32]);
+
+        let mut st = wallet();
+        let wrong_index = import(&mut st, &usk, derived_from(&seed(1), 1, None));
         assert!(matches!(
-            KeyStore::from_parts(Some(other), vec![]).authority(st.network(), &account),
-            Err(SpendAuthorityError::SeedMismatch)
+            store.authority(st.network(), &wrong_index),
+            Err(SpendAuthorityError::ViewingKeyMismatch)
         ));
     }
 
-    /// A wallet config with a mnemonic encrypted to the first identity, and `sapling_key(9)`
-    /// encrypted to the second.
-    fn config() -> (WalletConfig, pq::Identity, pq::Identity) {
-        let dir = tempfile::tempdir().unwrap();
-        let (for_seed, for_key) = (pq::Identity::generate(), pq::Identity::generate());
-        WalletConfig::init_with_mnemonic(
-            Some(dir.path()),
-            std::iter::once(&for_seed.to_public() as _),
-            &<Mnemonic<English>>::generate(Count::Words24),
-            BlockHeight::from_u32(500_000),
-            Network::Main,
+    #[test]
+    fn a_legacy_sapling_address_of_zcashd_spends_only_with_its_own_key() {
+        let mut st = wallet();
+        let seed = seed(1);
+        let parent = UnifiedSpendingKey::from_seed(
+            st.network(),
+            seed.bytes().expose_secret(),
+            AccountId::try_from(0x7FFF_FFFF).unwrap(),
         )
         .unwrap();
-        WalletConfig::store_sapling_key(
-            Some(dir.path()),
-            std::iter::once(&for_key.to_public() as _),
-            &sapling_key(9),
-        )
-        .unwrap();
-        (
-            WalletConfig::read(Some(dir.path())).unwrap(),
-            for_seed,
-            for_key,
-        )
+        let key = parent
+            .sapling()
+            .unwrap()
+            .derive_child(ChildIndex::hardened(3))
+            .unwrap();
+        let usk = UnifiedSpendingKey::from_parts(None, Some(key.clone()), None).unwrap();
+        let account = import(&mut st, &usk, derived_from(&seed, 0x7FFF_FFFF, Some(3)));
+
+        let store = KeyStore::from_parts(vec![seed.clone()], vec![]);
+        assert!(matches!(
+            store.authority(st.network(), &account),
+            Err(SpendAuthorityError::LegacyAddress)
+        ));
+        let store = KeyStore::from_parts(vec![seed], vec![key.clone()]);
+        let authority = store.authority(st.network(), &account).unwrap();
+        assert!(matches!(authority, SpendAuthority::SaplingKey { .. }));
+        assert_eq!(authority.usk().sapling(), Some(&key));
+    }
+
+    #[test]
+    fn a_sapling_account_of_a_seed_spends_with_its_own_key_or_with_the_seed() {
+        let mut st = wallet();
+        let seed = seed(1);
+        let usk = only_sapling(&first_usk(&st, &seed));
+        let account = import(&mut st, &usk, derived_from(&seed, 0, None));
+        let key = usk.sapling().unwrap().clone();
+
+        let with_key = KeyStore::from_parts(vec![seed.clone()], vec![key]);
+        assert!(matches!(
+            with_key.authority(st.network(), &account),
+            Ok(SpendAuthority::SaplingKey { .. })
+        ));
+        let with_seed = KeyStore::from_parts(vec![seed], vec![]);
+        assert!(matches!(
+            with_seed.authority(st.network(), &account),
+            Ok(SpendAuthority::Seed { .. })
+        ));
+    }
+
+    #[test]
+    fn an_account_with_an_orchard_key_and_a_seed_does_not_spend_with_a_sapling_key() {
+        let mut st = wallet();
+        let seed = seed(1);
+        let usk = first_usk(&st, &seed);
+        let account = import(&mut st, &usk, derived_from(&seed, 0, None));
+        let store = KeyStore::from_parts(vec![], vec![usk.sapling().unwrap().clone()]);
+        assert!(matches!(
+            store.authority(st.network(), &account),
+            Err(SpendAuthorityError::SeedNotHeld)
+        ));
     }
 
     #[test]
     fn only_the_keys_of_the_given_accounts_are_decrypted() {
         let mut st = wallet();
-        let derived = st.test_account().unwrap().account().clone();
-        let imported = import(&mut st, &sapling_usk(9), IMPORTED_KEY);
-        let (mut config, for_seed, for_key) = config();
-        let for_seed: [Box<dyn Identity + Send + Sync>; 1] = [Box::new(for_seed)];
-        let for_key: [Box<dyn Identity + Send + Sync>; 1] = [Box::new(for_key)];
+        let dir = tempfile::tempdir().unwrap();
+        let (for_mnemonic, for_seed, for_key) = (
+            pq::Identity::generate(),
+            pq::Identity::generate(),
+            pq::Identity::generate(),
+        );
+        let identities = |ids: &[&pq::Identity]| {
+            ids.iter()
+                .map(|id| Box::new((*id).clone()) as Box<dyn Identity + Send + Sync>)
+                .collect::<Vec<_>>()
+        };
+        let mnemonic = <Mnemonic<English>>::generate(Count::Words24);
+        let own = SeedMaterial::Bip39 {
+            phrase: SecretString::new(mnemonic.phrase().to_owned()),
+            language: PhraseLanguage::English,
+        }
+        .seed()
+        .unwrap();
+        // Each of the three identities decrypts one of the three keys, so that a needless
+        // decryption fails.
+        WalletConfig::init_with_mnemonic(
+            Some(dir.path()),
+            std::iter::once(&for_mnemonic.to_public() as _),
+            &mnemonic,
+            BlockHeight::from_u32(500_000),
+            Network::Main,
+        )
+        .unwrap();
+        WalletConfig::store_keys(
+            Some(dir.path()),
+            &identities(&[&for_mnemonic]),
+            &[Box::new(for_seed.to_public())],
+            &NewKeys {
+                seeds: vec![SeedMaterial::Raw(SecretVec::new(vec![1; 32]))],
+                sapling: vec![],
+            },
+        )
+        .unwrap();
+        WalletConfig::store_keys(
+            Some(dir.path()),
+            &identities(&[&for_mnemonic, &for_seed]),
+            &[Box::new(for_key.to_public())],
+            &NewKeys {
+                seeds: vec![],
+                sapling: vec![sapling_key(9)],
+            },
+        )
+        .unwrap();
+        let config = WalletConfig::read(Some(dir.path())).unwrap();
 
-        // Each identity decrypts one of the two keys, so a needless decryption would fail.
-        let store = KeyStore::for_accounts(&mut config, &for_seed, [&derived]).unwrap();
-        assert!(store.seed.is_some() && store.sapling.is_empty());
-        let store = KeyStore::for_accounts(&mut config, &for_key, [&imported]).unwrap();
-        assert!(store.seed.is_none() && store.sapling == [sapling_key(9)]);
+        let usk = first_usk(&st, &own);
+        let of_mnemonic = import(&mut st, &usk, derived_from(&own, 0, None));
+        let usk = first_usk(&st, &seed(1));
+        let of_seed = import(&mut st, &usk, derived_from(&seed(1), 0, None));
+        let of_key = import(&mut st, &sapling_usk(9), IMPORTED_KEY);
 
-        // The wrong identity is an error, and not an account without a key.
-        assert!(KeyStore::for_accounts(&mut config, &for_seed, [&imported]).is_err());
-        assert!(KeyStore::for_accounts(&mut config, &for_key, [&derived]).is_err());
+        for (id, account, others) in [
+            (&for_mnemonic, &of_mnemonic, [&of_seed, &of_key]),
+            (&for_seed, &of_seed, [&of_mnemonic, &of_key]),
+            (&for_key, &of_key, [&of_mnemonic, &of_seed]),
+        ] {
+            let store = KeyStore::for_accounts(&config, &identities(&[id]), [account]).unwrap();
+            assert_eq!(store.seeds.len() + store.sapling.len(), 1);
+            assert!(store.authority(st.network(), account).is_ok());
+            for other in others {
+                assert!(store.authority(st.network(), other).is_err());
+                // The wrong identity is an error, and not an account without a key.
+                assert!(KeyStore::for_accounts(&config, &identities(&[id]), [other]).is_err());
+            }
+        }
+
+        let all = identities(&[&for_mnemonic, &for_seed, &for_key]);
+        let accounts = [&of_mnemonic, &of_seed, &of_key];
+        let store = KeyStore::for_accounts(&config, &all, accounts).unwrap();
+        for account in accounts {
+            assert!(store.authority(st.network(), account).is_ok());
+        }
     }
 }

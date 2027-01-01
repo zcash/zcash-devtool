@@ -162,10 +162,6 @@ impl WalletConfig {
     /// does not record the fingerprint of that phrase.
     ///
     /// Side effects: None.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the search for the key of an account will use it")
-    )]
     pub(crate) fn decrypt_seed_with_fingerprint(
         &self,
         identities: &[Box<dyn Identity + Send + Sync>],

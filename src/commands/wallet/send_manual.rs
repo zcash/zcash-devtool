@@ -12,7 +12,9 @@ use zcash_proofs::prover::LocalTxProver;
 use zcash_protocol::consensus::NetworkType;
 
 use crate::{
-    config::WalletConfig, remote::ConnectionArgs, spend_authority::KeyStore,
+    config::WalletConfig,
+    remote::ConnectionArgs,
+    spend_authority::{KeyStore, seed_derivation},
     wallet_db::open_wallet_db,
 };
 
@@ -188,7 +190,7 @@ impl Command {
     /// sends the transaction to the light wallet server and records the transaction in the
     /// wallet. Then prints the txid to standard output.
     pub(crate) async fn run(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
-        let mut config = WalletConfig::read(wallet_dir.as_ref())?;
+        let config = WalletConfig::read(wallet_dir.as_ref())?;
         let params = config.network();
         if params.network_type() == NetworkType::Main && !self.mainnet {
             return Err(SendManualError::MainnetRefused.into());
@@ -220,7 +222,7 @@ impl Command {
             .into_iter()
             .filter_map(|account| db.get_account(account).transpose())
             .collect::<Result<Vec<_>, _>>()?;
-        let keys = KeyStore::for_accounts(&mut config, &identities, &accounts)?;
+        let keys = KeyStore::for_accounts(&config, &identities, &accounts)?;
         let prover = LocalTxProver::bundled();
         let tx = prepared.sign(&db, &keys, &prover, &prover)?;
 
@@ -372,7 +374,7 @@ where
         && settlement.change.is_some()
         && db
             .get_account(account)?
-            .is_none_or(|a| a.source().key_derivation().is_none())
+            .is_none_or(|a| seed_derivation(&a).is_none())
     {
         return Err(SendManualError::ChangeAccountWithoutKey {
             account: account.expose_uuid(),

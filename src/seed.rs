@@ -78,8 +78,22 @@ impl Seed {
     }
 
     /// The bytes of the seed, which are between 32 and 252 in number.
+    pub(crate) fn bytes(&self) -> &SecretVec<u8> {
+        &self.bytes
+    }
+
+    /// The bytes of the seed, which are between 32 and 252 in number.
     pub(crate) fn into_bytes(self) -> SecretVec<u8> {
         self.bytes
+    }
+}
+
+impl Clone for Seed {
+    fn clone(&self) -> Self {
+        Self {
+            fingerprint: self.fingerprint,
+            bytes: SecretVec::new(self.bytes.expose_secret().clone()),
+        }
     }
 }
 

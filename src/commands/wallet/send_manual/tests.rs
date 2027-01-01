@@ -7,7 +7,7 @@ use sapling::{
     prover::mock::{MockOutputProver, MockSpendProver},
     zip32::ExtendedSpendingKey,
 };
-use secrecy::ExposeSecret as _;
+use secrecy::{ExposeSecret as _, SecretVec};
 use transparent::address::TransparentAddress;
 use zcash_client_backend::{
     TransferType,
@@ -50,7 +50,7 @@ use super::{
     spelling::{InputPool, InputRef, OutputPool, OutputSpec},
 };
 
-use crate::spend_authority::KeyStore;
+use crate::{seed::Seed, spend_authority::KeyStore};
 
 type State = TestState<BlockCache, TestDb, LocalNetwork>;
 
@@ -250,7 +250,7 @@ fn a_seed_that_is_not_the_wallets_is_refused() {
     let req = request(orchard_inputs(&st), vec![transparent_output(&st, 10_000)]);
     let params = *st.network();
     let prepared = prepare(st.wallet_mut().db_mut(), &params, &[], &req).unwrap();
-    let other_seed = KeyStore::from_parts(Some(secrecy::SecretVec::new(vec![42u8; 32])), vec![]);
+    let other_seed = KeyStore::from_parts(vec![seed(vec![42; 32])], vec![]);
     assert!(matches!(
         prepared.sign(
             st.wallet().db(),
@@ -258,7 +258,7 @@ fn a_seed_that_is_not_the_wallets_is_refused() {
             &MockSpendProver,
             &MockOutputProver
         ),
-        Err(SendManualError::SeedMismatch { .. })
+        Err(SendManualError::SeedNotHeld { .. })
     ));
 }
 
@@ -362,8 +362,12 @@ fn internal_orchard_address(st: &State, account: AccountUuid) -> orchard::Addres
 
 /// The keys of a wallet with the test seed and the imported Sapling keys `sapling`.
 fn keys(st: &State, sapling: Vec<ExtendedSpendingKey>) -> KeyStore {
-    let seed = secrecy::SecretVec::new(st.test_seed().unwrap().expose_secret().clone());
-    KeyStore::from_parts(Some(seed), sapling)
+    let seed = seed(st.test_seed().unwrap().expose_secret().clone());
+    KeyStore::from_parts(vec![seed], sapling)
+}
+
+fn seed(bytes: Vec<u8>) -> Seed {
+    Seed::from_bytes(SecretVec::new(bytes)).unwrap()
 }
 
 fn sign(st: &State, prepared: &super::Prepared<LocalNetwork>) -> Transaction {
@@ -893,7 +897,7 @@ fn a_wallet_without_a_seed_signs_with_an_imported_sapling_key() {
     let tx = prepared
         .sign(
             st.wallet().db(),
-            &KeyStore::from_parts(None, vec![key]),
+            &KeyStore::from_parts(vec![], vec![key]),
             &MockSpendProver,
             &MockOutputProver,
         )
@@ -991,11 +995,11 @@ fn a_seed_account_is_refused_when_the_wallet_has_no_seed() {
     assert!(matches!(
         prepared.sign(
             st.wallet().db(),
-            &KeyStore::from_parts(None, vec![]),
+            &KeyStore::from_parts(vec![], vec![]),
             &MockSpendProver,
             &MockOutputProver
         ),
-        Err(SendManualError::WalletWithoutSeed)
+        Err(SendManualError::SeedNotHeld { .. })
     ));
 }
 
