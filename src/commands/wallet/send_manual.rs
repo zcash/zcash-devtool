@@ -2,7 +2,7 @@
 //! names. The command does not use the input selection, change strategy or proposal checks of
 //! the wallet backend.
 
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use clap::Args;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
@@ -11,7 +11,10 @@ use zcash_client_sqlite::util::SystemClock;
 use zcash_proofs::prover::LocalTxProver;
 use zcash_protocol::consensus::NetworkType;
 
-use crate::{config::WalletConfig, remote::ConnectionArgs, wallet_db::open_wallet_db};
+use crate::{
+    config::WalletConfig, remote::ConnectionArgs, spend_authority::KeyStore,
+    wallet_db::open_wallet_db,
+};
 
 pub(crate) mod deliver;
 pub(crate) mod error;
@@ -22,7 +25,7 @@ pub(crate) mod settle;
 pub(crate) mod shape;
 pub(crate) mod spelling;
 
-use secrecy::SecretVec;
+use sapling::zip32::DiversifiableFullViewingKey;
 use zcash_client_backend::data_api::{
     Account as _, InputSource, WalletCommitmentTrees, WalletRead,
 };
@@ -43,8 +46,8 @@ use self::{
 // Options accepted for the `wallet send-manual` command
 #[derive(Debug, Args)]
 pub(crate) struct Command {
-    /// The age identity file of the wallet. The command uses it to decrypt the wallet's
-    /// mnemonic. Not needed with --dry-run.
+    /// The age identity file of the wallet. The command uses it to decrypt the keys
+    /// that sign the transaction. Not needed with --dry-run.
     #[arg(short, long, required_unless_present = "dry_run")]
     identity: Option<String>,
 
@@ -176,8 +179,7 @@ impl Command {
     /// Outputs: None. Errors: [`SendManualError::MainnetRefused`] for a Mainnet wallet without
     /// `--mainnet`; the errors of [`prepare`]; [`SendManualError::IdentityRequired`] when
     /// `--identity` is absent; an error when the identity file cannot be read or does not
-    /// decrypt the mnemonic; [`SendManualError::WalletWithoutSeed`] when the wallet has no
-    /// mnemonic; the errors of [`Prepared::sign`], [`deliver::write_transaction`],
+    /// decrypt the keys that sign the transaction; the errors of [`Prepared::sign`], [`deliver::write_transaction`],
     /// [`deliver::broadcast`] and [`deliver::record`].
     ///
     /// Side effects: reads the wallet; prints a warning to standard error when the change
@@ -193,7 +195,7 @@ impl Command {
         }
         let request = self.request();
         let mut db = open_wallet_db(wallet_dir.as_ref(), params, SystemClock, UnwrapErr(SysRng))?;
-        let prepared = prepare(&mut db, &params, &request)?;
+        let prepared = prepare(&mut db, &params, &config.sapling_viewing_keys(), &request)?;
         if let Some(dust) = prepared.uneconomic_change() {
             eprintln!(
                 "warning: the change output of {} zatoshis is at or below the ZIP 317 marginal \
@@ -213,11 +215,14 @@ impl Command {
             .as_ref()
             .ok_or(SendManualError::IdentityRequired)?;
         let identities = age::IdentityFile::from_file(identity.clone())?.into_identities()?;
-        let seed = config
-            .decrypt_seed(identities.iter().map(|i| i.as_ref() as _))?
-            .ok_or(SendManualError::WalletWithoutSeed)?;
+        let accounts = prepared
+            .signing_accounts()
+            .into_iter()
+            .filter_map(|account| db.get_account(account).transpose())
+            .collect::<Result<Vec<_>, _>>()?;
+        let keys = KeyStore::for_accounts(&mut config, &identities, &accounts)?;
         let prover = LocalTxProver::bundled();
-        let tx = prepared.sign(&db, &seed, &prover, &prover)?;
+        let tx = prepared.sign(&db, &keys, &prover, &prover)?;
 
         match &self.out {
             Some(path) => deliver::write_transaction(&tx, path)?,
@@ -265,7 +270,9 @@ pub(crate) struct Prepared<P> {
 ///
 /// Preconditions: None.
 ///
-/// Inputs: `db` is the wallet; `params` is its network; `request` is the operator's request.
+/// Inputs: `db` is the wallet; `params` is its network; `sapling_viewing_keys` are the Sapling
+/// viewing keys of the spending keys that the user imported; `request` is the operator's
+/// request.
 ///
 /// Outputs: the prepared transaction. For each pool, the default anchor height is at or below
 /// both the chain tip and the target height minus one. Errors:
@@ -275,7 +282,7 @@ pub(crate) struct Prepared<P> {
 ///   [`shape::witness_inputs`] and [`settle::settle_fee`];
 /// - [`SendManualError::NoChangeReceiver`] when a change account that owns no input has no
 ///   unified full viewing key;
-/// - [`SendManualError::ChangeAccountWithoutSeed`] when the transaction has Orchard change
+/// - [`SendManualError::ChangeAccountWithoutKey`] when the transaction has Orchard change
 ///   after NU6.3 and the change account is not derived from a seed. The builder pairs such
 ///   change with a spend, which needs the change account's spend authorizing key;
 /// - the errors of [`TxShape::populate`] for the settled transaction.
@@ -284,6 +291,7 @@ pub(crate) struct Prepared<P> {
 pub(crate) fn prepare<P, DbT>(
     db: &mut DbT,
     params: &P,
+    sapling_viewing_keys: &[DiversifiableFullViewingKey],
     request: &Request,
 ) -> Result<Prepared<P>, SendManualError>
 where
@@ -295,7 +303,7 @@ where
     let chain_tip = db.chain_height()?.ok_or(SendManualError::ScanRequired)?;
     let target_height = request.target_height.unwrap_or(chain_tip + 1);
     let inputs = resolve::resolve_inputs(db, &request.inputs, target_height.into())?;
-    let mut spend_data = keys::spend_data(db, &inputs)?;
+    let mut spend_data = keys::spend_data(db, &inputs, sapling_viewing_keys)?;
     let outputs = request
         .outputs
         .iter()
@@ -366,7 +374,7 @@ where
             .get_account(account)?
             .is_none_or(|a| a.source().key_derivation().is_none())
     {
-        return Err(SendManualError::ChangeAccountWithoutSeed {
+        return Err(SendManualError::ChangeAccountWithoutKey {
             account: account.expose_uuid(),
         });
     }
@@ -405,11 +413,40 @@ impl<P: Parameters + Clone> Prepared<P> {
             })
     }
 
-    /// Derives the signing keys from `seed` and returns the signed transaction.
+    /// Returns each account whose spending key signs the transaction, once.
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs: None.
+    ///
+    /// Outputs: the accounts that own an input, and the account of the Orchard change if the
+    /// builder pairs that change with a spend.
+    ///
+    /// Side effects: None.
+    pub(crate) fn signing_accounts(&self) -> Vec<AccountUuid> {
+        self.shape
+            .inputs
+            .iter()
+            .map(|(input, _)| input.account)
+            .chain(self.change_signer())
+            .map(|account| (account.expose_uuid(), account))
+            .collect::<BTreeMap<_, _>>()
+            .into_values()
+            .collect()
+    }
+
+    /// The account of the Orchard change, if the builder pairs that change with a spend.
+    fn change_signer(&self) -> Option<AccountUuid> {
+        self.settlement
+            .change
+            .and(self.shape.orchard_change_account())
+    }
+
+    /// Signs the transaction with the wallet's keys.
     ///
     /// Preconditions: `db` is the wallet that [`prepare`] read.
     ///
-    /// Inputs: `db` is the wallet; `seed` is the wallet's seed; `spend_prover` and
+    /// Inputs: `db` is the wallet; `keys` holds the wallet's decrypted keys; `spend_prover` and
     /// `output_prover` create the Sapling proofs.
     ///
     /// Outputs: the signed transaction. Errors: those of [`keys::signing_keys`] and
@@ -419,7 +456,7 @@ impl<P: Parameters + Clone> Prepared<P> {
     pub(crate) fn sign<DbT, SP, OP>(
         &self,
         db: &DbT,
-        seed: &SecretVec<u8>,
+        keys: &KeyStore,
         spend_prover: &SP,
         output_prover: &OP,
     ) -> Result<Transaction, SendManualError>
@@ -429,17 +466,13 @@ impl<P: Parameters + Clone> Prepared<P> {
         OP: sapling::prover::OutputProver,
     {
         let inputs: Vec<_> = self.shape.inputs.iter().map(|(i, _)| i.clone()).collect();
-        let change_signer = self
-            .settlement
-            .change
-            .and(self.shape.orchard_change_account());
         let keys = keys::signing_keys(
             db,
             &self.shape.params,
-            seed,
+            keys,
             &inputs,
             &self.shape.spend_data,
-            change_signer,
+            self.change_signer(),
         )?;
         self.shape
             .sign(&self.settlement, &keys, spend_prover, output_prover)

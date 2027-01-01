@@ -17,7 +17,9 @@ mod data;
 mod error;
 mod helpers;
 mod remote;
+mod sapling_key;
 mod socks;
+mod spend_authority;
 mod ui;
 mod wallet_db;
 
@@ -148,12 +150,18 @@ fn main() -> Result<(), anyhow::Error> {
                 commands::wallet::Command::Bonsai(command) => command.run(wallet_dir).await,
                 commands::wallet::Command::Init(command) => command.run(wallet_dir).await,
                 commands::wallet::Command::InitFvk(command) => command.run(wallet_dir).await,
+                commands::wallet::Command::InitSaplingExtsk(command) => {
+                    command.run(wallet_dir).await
+                }
                 commands::wallet::Command::RestoreMnemonic(command) => {
                     command.run(wallet_dir).await
                 }
                 commands::wallet::Command::DisplayMnemonic(command) => command.run(wallet_dir),
                 commands::wallet::Command::Reset(command) => command.run(wallet_dir).await,
                 commands::wallet::Command::ImportUfvk(command) => command.run(wallet_dir).await,
+                commands::wallet::Command::ImportSaplingExtsk(command) => {
+                    command.run(wallet_dir).await
+                }
                 commands::wallet::Command::Upgrade(command) => command.run(wallet_dir),
                 commands::wallet::Command::Sync(command) => {
                     command

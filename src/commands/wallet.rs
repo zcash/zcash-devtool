@@ -12,9 +12,11 @@ pub(crate) mod find_account;
 pub(crate) mod gen_account;
 pub(crate) mod gen_addr;
 pub(crate) mod get_info;
+pub(crate) mod import_sapling_extsk;
 pub(crate) mod import_ufvk;
 pub(crate) mod init;
 pub(crate) mod init_fvk;
+pub(crate) mod init_sapling_extsk;
 pub(crate) mod list_accounts;
 pub(crate) mod list_addresses;
 pub(crate) mod list_tx;
@@ -42,17 +44,33 @@ pub(crate) enum Command {
     /// Initialise a new view-only light wallet
     InitFvk(init_fvk::Command),
 
+    /// Initialise a new light wallet, without a seed, from a Sapling extended spending key
+    ///
+    /// The command prompts for the key, or reads one line from stdin when stdin is not a
+    /// terminal.
+    InitSaplingExtsk(init_sapling_extsk::Command),
+
     /// Restore a wallet from an existing mnemonic phrase
     RestoreMnemonic(restore_mnemonic::Command),
 
     /// Decrypt and display the wallet's mnemonic recovery phrase, if any.
     DisplayMnemonic(display_mnemonic::Command),
 
-    /// Reset an existing light wallet (does not preserve imported UFVKs)
+    /// Reset an existing light wallet
+    ///
+    /// The command restores the first account of the wallet's mnemonic, and every account of an
+    /// imported Sapling spending key. It does not restore imported UFVKs or other accounts of
+    /// the mnemonic.
     Reset(reset::Command),
 
     /// Import a UFVK
     ImportUfvk(import_ufvk::Command),
+
+    /// Import a Sapling extended spending key as a new account of an existing wallet
+    ///
+    /// The command prompts for the key, or reads one line from stdin when stdin is not a
+    /// terminal.
+    ImportSaplingExtsk(import_sapling_extsk::Command),
 
     /// Upgrade an existing light wallet
     Upgrade(upgrade::Command),

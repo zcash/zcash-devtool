@@ -93,49 +93,10 @@ impl Command {
             .try_into()
             .expect("block heights must fit into u32");
 
-        let recipients = if tokio::fs::try_exists(&opts.identity).await? {
-            age::IdentityFile::from_file(opts.identity)?.to_recipients()?
-        } else {
-            eprintln!("Generating a new age identity to encrypt the mnemonic phrase");
-            let identity = age::x25519::Identity::generate();
-            let recipient = identity.to_public();
+        let recipients = recipients_or_generate(&opts.identity).await?;
 
-            // Write it to the provided path so we have it for next time.
-            let mut f = tokio::fs::File::create_new(opts.identity).await?;
-            f.write_all(
-                format!(
-                    "# created: {}\n",
-                    chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-                )
-                .as_bytes(),
-            )
-            .await?;
-            f.write_all(format!("# public key: {recipient}\n").as_bytes())
-                .await?;
-            f.write_all(format!("{}\n", identity.to_string().expose_secret()).as_bytes())
-                .await?;
-            f.flush().await?;
-
-            vec![Box::new(recipient) as _]
-        };
-
-        // Parse or create the wallet's mnemonic phrase. `rpassword`
-        // requires a controlling terminal (it prompts and reads via
-        // /dev/tty, failing with ENXIO when there is none), so when
-        // stdin is not a terminal — automation piping the phrase in,
-        // e.g. the `zcash_local_net` test harness — read a line from
-        // stdin instead.
-        let phrase = if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-            SecretString::new(rpassword::prompt_password(
-                "Enter mnemonic (or just press Enter to generate a new one):",
-            )?)
-        } else {
-            let mut line = String::new();
-            std::io::BufRead::read_line(&mut std::io::stdin().lock(), &mut line)?;
-            let phrase = SecretString::new(line.trim().to_string());
-            line.zeroize();
-            phrase
-        };
+        // Parse or create the wallet's mnemonic phrase.
+        let phrase = read_secret("Enter mnemonic (or just press Enter to generate a new one):")?;
         let (mnemonic, recover_until) = if !phrase.expose_secret().is_empty() {
             (
                 <Mnemonic<English>>::from_phrase(phrase.expose_secret())?,
@@ -251,5 +212,70 @@ impl Command {
         db_data.create_account(account_name, seed, &birthday, key_source)?;
 
         Ok(())
+    }
+}
+
+/// Returns the age recipients of an identity file, which this function creates if it does not
+/// exist.
+///
+/// Preconditions: None.
+///
+/// Inputs: `path` is the path of the identity file.
+///
+/// Outputs: the recipients of the identities in the file. An error if the file exists and is
+/// not an identity file, or if it cannot be written.
+///
+/// Side effects: if no file exists at `path`, writes a new identity there, and prints a line
+/// that says so.
+pub(crate) async fn recipients_or_generate(
+    path: &str,
+) -> anyhow::Result<Vec<Box<dyn age::Recipient + Send>>> {
+    if tokio::fs::try_exists(path).await? {
+        return Ok(age::IdentityFile::from_file(path.to_owned())?.to_recipients()?);
+    }
+    eprintln!("Generating a new age identity to encrypt the wallet's keys");
+    let identity = age::x25519::Identity::generate();
+    let recipient = identity.to_public();
+
+    // Write it to the provided path so we have it for next time.
+    let mut f = tokio::fs::File::create_new(path).await?;
+    f.write_all(
+        format!(
+            "# created: {}\n",
+            chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        )
+        .as_bytes(),
+    )
+    .await?;
+    f.write_all(format!("# public key: {recipient}\n").as_bytes())
+        .await?;
+    f.write_all(format!("{}\n", identity.to_string().expose_secret()).as_bytes())
+        .await?;
+    f.flush().await?;
+
+    Ok(vec![Box::new(recipient)])
+}
+
+/// Reads a secret from the user.
+///
+/// Preconditions: None.
+///
+/// Inputs: `prompt` is the text that asks for the secret on a terminal.
+///
+/// Outputs: the secret. It can be empty. An error if the terminal or stdin cannot be read.
+///
+/// Side effects: on a terminal, prompts for the secret and hides what the user types. When
+/// stdin is not a terminal, reads one line from stdin, and removes the whitespace around it.
+pub(crate) fn read_secret(prompt: &str) -> anyhow::Result<SecretString> {
+    // `rpassword` needs a controlling terminal: it fails with ENXIO when there is none, as for
+    // automation that writes the secret to stdin.
+    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        Ok(SecretString::new(rpassword::prompt_password(prompt)?))
+    } else {
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::stdin().lock(), &mut line)?;
+        let secret = SecretString::new(line.trim().to_string());
+        line.zeroize();
+        Ok(secret)
     }
 }

@@ -89,11 +89,15 @@ def indexed(ops_port, height):
         return False
 
 
-def start_chain(args, directory, services, initial_blocks):
+def start_chain(args, directory, services, initial_blocks, nu8_height=NU8_HEIGHT):
+    activations = [
+        (node, wallet, nu8_height if wallet == "nu8" else height)
+        for node, wallet, height in ACTIVATIONS
+    ]
     p2p_port, rpc_port, grpc_port, ops_port, control_port, query_port = local_ports(6)
     server = f"127.0.0.1:{grpc_port}"
     node_config = directory / "zebrad.toml"
-    node_activations = "\n".join(f'"{node}" = {height}' for node, _, height in ACTIVATIONS)
+    node_activations = "\n".join(f'"{node}" = {height}' for node, _, height in activations)
     node_config.write_text(f"""
 [network]
 network = "Regtest"
@@ -118,7 +122,7 @@ ephemeral = true
 """)
     wallet_config = directory / "activation-heights.toml"
     wallet_config.write_text(
-        "".join(f"{wallet} = {height}\n" for _, wallet, height in ACTIVATIONS)
+        "".join(f"{wallet} = {height}\n" for _, wallet, height in activations)
     )
     node = services.enter_context(
         daemon([args.zebrad, "-c", node_config, "start"], directory / "zebrad.log")
