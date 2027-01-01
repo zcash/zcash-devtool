@@ -70,7 +70,7 @@ clap = { version = "4.5", features = ["derive", "string", "unstable-styles"] }
 rand = { version = "0.10", default-features = false, features = ["sys_rng"] }
 
 # Seed encryption
-age = { version = "0.12", features = ["armor", "plugin"] }
+age = { version = "0.13", features = ["armor", "plugin"] }
 chrono = "0.4"
 rpassword = "7"
 

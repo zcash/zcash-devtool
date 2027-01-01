@@ -14,8 +14,8 @@ use super::private_file::create_private_file;
 ///   encrypts, for the message that tells the operator about a new identity.
 /// - Outputs: the recipients that correspond to the identities in the file, or an error if
 ///   the file cannot be read, parsed or created.
-/// - Side effects: if the file does not exist, creates it with a new X25519 identity as
-///   [`create_private_file`] does, and prints a message on standard error.
+/// - Side effects: if the file does not exist, creates it with a new post-quantum
+///   identity as [`create_private_file`] does, and prints a message on standard error.
 pub(crate) fn recipients_for_identity_file(
     identity: String,
     secret: &str,
@@ -25,7 +25,7 @@ pub(crate) fn recipients_for_identity_file(
     }
 
     eprintln!("Generating a new age identity to encrypt {secret}");
-    let new_identity = age::x25519::Identity::generate();
+    let new_identity = age::pq::Identity::generate();
     let recipient = new_identity.to_public();
     let created = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
@@ -40,6 +40,8 @@ pub(crate) fn recipients_for_identity_file(
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+
     use super::*;
 
     #[test]
@@ -62,6 +64,40 @@ mod tests {
             1
         );
         assert_eq!(fs::read(&path).unwrap(), created);
+    }
+
+    /// Earlier versions of this tool wrote X25519 identities.
+    #[test]
+    fn an_x25519_identity_file_still_encrypts_and_decrypts() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("identity.txt");
+        fs::write(
+            &path,
+            "AGE-SECRET-KEY-1T2376TDD3NNRFPKVU9VAK8E8HP6P5HW6KL0WTYZAFKAFMQX8SKMSHNQELQ\n",
+        )
+        .unwrap();
+        let identity = path.to_str().unwrap().to_owned();
+
+        let recipients = recipients_for_identity_file(identity.clone(), "a test").unwrap();
+        let encryptor =
+            age::Encryptor::with_recipients(recipients.iter().map(|r| r.as_ref() as _)).unwrap();
+        let mut ciphertext = vec![];
+        let mut writer = encryptor.wrap_output(&mut ciphertext).unwrap();
+        writer.write_all(b"secret").unwrap();
+        writer.finish().unwrap();
+
+        let identities = age::IdentityFile::from_file(identity)
+            .unwrap()
+            .into_identities()
+            .unwrap();
+        let mut plaintext = vec![];
+        age::Decryptor::new(&ciphertext[..])
+            .unwrap()
+            .decrypt(identities.iter().map(|i| i.as_ref() as _))
+            .unwrap()
+            .read_to_end(&mut plaintext)
+            .unwrap();
+        assert_eq!(plaintext, b"secret");
     }
 
     #[cfg(unix)]

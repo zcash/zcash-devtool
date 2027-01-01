@@ -302,7 +302,7 @@ fn sapling_usk(key: &ExtendedSpendingKey) -> Result<UnifiedSpendingKey, ImportEr
 mod tests {
     use super::*;
 
-    use age::{Identity, x25519};
+    use age::{Identity, pq};
     use zcash_client_backend::data_api::{
         AccountSource,
         testing::{TestBuilder, TestState},
@@ -318,7 +318,7 @@ mod tests {
     struct Wallet {
         st: TestState<(), TestDb, LocalNetwork>,
         dir: tempfile::TempDir,
-        identity: x25519::Identity,
+        identity: pq::Identity,
     }
 
     impl Wallet {
@@ -337,7 +337,7 @@ mod tests {
             Self {
                 st,
                 dir,
-                identity: x25519::Identity::generate(),
+                identity: pq::Identity::generate(),
             }
         }
 

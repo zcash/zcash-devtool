@@ -216,7 +216,7 @@ impl SpendAuthority {
 mod tests {
     use super::*;
 
-    use age::x25519;
+    use age::pq;
     use bip0039::{Count, English, Mnemonic};
     use rand::{rand_core::UnwrapErr, rngs::SysRng};
     use sapling::prover::mock::{MockOutputProver, MockSpendProver};
@@ -407,9 +407,9 @@ mod tests {
 
     /// A wallet config with a mnemonic encrypted to the first identity, and `sapling_key(9)`
     /// encrypted to the second.
-    fn config() -> (WalletConfig, x25519::Identity, x25519::Identity) {
+    fn config() -> (WalletConfig, pq::Identity, pq::Identity) {
         let dir = tempfile::tempdir().unwrap();
-        let (for_seed, for_key) = (x25519::Identity::generate(), x25519::Identity::generate());
+        let (for_seed, for_key) = (pq::Identity::generate(), pq::Identity::generate());
         WalletConfig::init_with_mnemonic(
             Some(dir.path()),
             std::iter::once(&for_seed.to_public() as _),
