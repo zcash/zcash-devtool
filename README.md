@@ -111,6 +111,12 @@ you sync. `import-sapling-extsk` also adds a key to a wallet that has a mnemonic
 zcash-devtool wallet -w <wallet_dir> import-sapling-extsk --name <name> -i <identity_file> -s zecrocks
 ```
 
+Both commands can read the key from a QR code that holds the text of the key. This needs a camera
+and a build with the `pczt-qr` feature (`cargo build --release --features pczt-qr`). Add
+`--from-qr`, and hold the code so that it fills the frame that the terminal shows. If the computer
+has several cameras, the command asks which one to use; `--camera <NAME>` selects one by a part of
+its name.
+
 `wallet send`, `wallet pay`, `wallet fan-out` and `wallet send-manual` then spend from the
 account. The `pczt` commands cannot sign with an imported key.
 

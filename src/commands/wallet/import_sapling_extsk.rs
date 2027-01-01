@@ -18,9 +18,12 @@ use zcash_keys::{
 use zcash_protocol::consensus::{self, BlockHeight, NetworkType, NetworkUpgrade, Parameters};
 
 use super::init;
+#[cfg(feature = "pczt-qr")]
+use crate::commands::pczt::qr::{ScanOptions, scan_text};
 use crate::{
-    config::WalletConfig, data::Network, remote::ConnectionArgs, sapling_key::decode_sapling_key,
-    spend_authority::imported_sapling_viewing_key, wallet_db::open_wallet_db,
+    ShutdownListener, config::WalletConfig, data::Network, remote::ConnectionArgs,
+    sapling_key::decode_sapling_key, spend_authority::imported_sapling_viewing_key,
+    wallet_db::open_wallet_db,
 };
 
 // Options accepted for the `import-sapling-extsk` command
@@ -40,7 +43,78 @@ pub(crate) struct Command {
     birthday: Option<u32>,
 
     #[command(flatten)]
+    key_source: KeySource,
+
+    #[command(flatten)]
     connection: ConnectionArgs,
+}
+
+// Where a command reads a Sapling spending key from. Without an option, the command prompts for
+// the key, or reads it from stdin.
+#[derive(Debug, Args)]
+pub(crate) struct KeySource {
+    /// Read the key from a QR code with a camera, instead of the prompt
+    ///
+    /// The QR code holds the text of the key and nothing else. The terminal shows the camera
+    /// feed. The scan goes on until it finds a Sapling extended spending key.
+    #[cfg(feature = "pczt-qr")]
+    #[arg(long)]
+    from_qr: bool,
+
+    /// Select the camera whose name contains this text (case-insensitive)
+    #[cfg(feature = "pczt-qr")]
+    #[arg(long, requires = "from_qr")]
+    camera: Option<String>,
+
+    /// The duration in milliseconds to wait between scans for QR codes
+    #[cfg(feature = "pczt-qr")]
+    #[arg(long, requires = "from_qr", default_value_t = 500,
+        value_parser = clap::value_parser!(u64).range(1..))]
+    interval: u64,
+
+    /// Don't show the camera feed in the terminal
+    #[cfg(feature = "pczt-qr")]
+    #[arg(long, requires = "from_qr")]
+    no_preview: bool,
+}
+
+impl KeySource {
+    /// Reads a Sapling extended spending key from the source that the user chose.
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs: `shutdown` tells a camera scan to stop.
+    ///
+    /// Outputs: the network that the encoding of the key names, and the key. `None` if a
+    /// shutdown was requested during a camera scan. A
+    /// [`SaplingKeyError`](crate::sapling_key::SaplingKeyError) if the text from the prompt or
+    /// stdin is not a key; an error if the source cannot be read.
+    ///
+    /// Side effects: uses the camera, or prompts for the key on a terminal, or reads one line
+    /// from stdin.
+    pub(crate) async fn read(
+        self,
+        #[cfg_attr(not(feature = "pczt-qr"), allow(unused_mut, unused_variables))]
+        mut shutdown: ShutdownListener,
+    ) -> anyhow::Result<Option<(NetworkType, ExtendedSpendingKey)>> {
+        #[cfg(feature = "pczt-qr")]
+        if self.from_qr {
+            eprintln!("Show the QR code of the Sapling extended spending key to the camera.");
+            return scan_text(
+                &ScanOptions {
+                    camera: self.camera,
+                    interval: self.interval,
+                    no_preview: self.no_preview,
+                },
+                decode_sapling_key,
+                &mut shutdown,
+            )
+            .await;
+        }
+
+        let text = init::read_secret("Enter the Sapling extended spending key:")?;
+        Ok(Some(decode_sapling_key(text.expose_secret())?))
+    }
 }
 
 /// A reason why the wallet refuses to import a Sapling spending key.
@@ -89,16 +163,20 @@ fn network_name(network: NetworkType) -> &'static str {
 }
 
 impl Command {
-    pub(crate) async fn run(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
+    pub(crate) async fn run(
+        self,
+        shutdown: ShutdownListener,
+        wallet_dir: Option<String>,
+    ) -> anyhow::Result<()> {
         let config = WalletConfig::read(wallet_dir.as_ref())?;
         let params = config.network();
         let mut db_data =
             open_wallet_db(wallet_dir.as_ref(), params, SystemClock, UnwrapErr(SysRng))?;
         let recipients = age::IdentityFile::from_file(self.identity)?.to_recipients()?;
 
-        let (key_network, key) = decode_sapling_key(
-            init::read_secret("Enter the Sapling extended spending key:")?.expose_secret(),
-        )?;
+        let Some((key_network, key)) = self.key_source.read(shutdown).await? else {
+            return Ok(());
+        };
         // Refuse the key before the command connects to a server.
         check_importable(&db_data, &params, &config, key_network, &key)?;
 
