@@ -39,6 +39,21 @@ struct StoredSaplingKey {
 #[error("the wallet config holds a spending key that does not match its viewing key")]
 struct SaplingKeyMismatch;
 
+/// A reason why the config file cannot be interpreted.
+#[derive(Debug, thiserror::Error)]
+enum ConfigFileError {
+    /// The file is not valid TOML, or has a field that this build does not know.
+    #[error(
+        "cannot read the wallet config {}. If another build of this tool wrote the file, use that \
+         build",
+        path.display()
+    )]
+    Parse {
+        path: PathBuf,
+        source: toml::de::Error,
+    },
+}
+
 impl WalletConfig {
     pub(crate) fn init_with_mnemonic<'a, P: AsRef<Path>>(
         wallet_dir: Option<P>,
@@ -278,7 +293,12 @@ impl WalletConfig {
     }
 }
 
+/// The contents of the config file.
+///
+/// An unknown field is an error. To add a key, this tool rewrites the whole file, and would
+/// otherwise delete a key that a later build stored in a field of its own.
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct ConfigEncoding {
     mnemonic: Option<String>,
     network: Option<String>,
@@ -295,7 +315,12 @@ impl ConfigEncoding {
     fn read(path: &Path) -> Result<Self, anyhow::Error> {
         let mut text = String::new();
         BufReader::new(File::open(path)?).read_to_string(&mut text)?;
-        Ok(toml::from_str(&text)?)
+        Ok(
+            toml::from_str(&text).map_err(|source| ConfigFileError::Parse {
+                path: path.to_owned(),
+                source,
+            })?,
+        )
     }
 
     fn to_toml(&self) -> Result<String, anyhow::Error> {
@@ -326,6 +351,7 @@ fn keys_file_path<P: AsRef<Path>>(wallet_dir: Option<P>) -> PathBuf {
 
 /// An imported Sapling extended spending key, as the config file holds it.
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct SaplingKeyEncoding {
     /// The unified full viewing key whose only item is the Sapling viewing key of the key.
     ufvk: String,
@@ -631,6 +657,56 @@ mod sapling_key_tests {
         let (dir, id) = wallet(Network::Main);
         store(dir.path(), &id, 1);
         assert!(decrypt(dir.path(), &age::pq::Identity::generate(), 1).is_err());
+    }
+
+    /// Writes `text` into the config file after the first occurrence of `after`.
+    fn insert(dir: &Path, after: &str, text: &str) {
+        let path = dir.join(KEYS_FILE);
+        let (before, rest) = {
+            let file = fs::read_to_string(&path).unwrap();
+            let at = file.find(after).unwrap() + after.len();
+            (file[..at].to_owned(), file[at..].to_owned())
+        };
+        fs::write(&path, format!("{before}{text}{rest}")).unwrap();
+    }
+
+    #[test]
+    fn a_config_with_an_unknown_field_is_refused_and_kept() {
+        for (after, text) in [
+            ("network = \"main\"\n", "later = 1\n"),
+            ("[[sapling_extsk]]\n", "later = 1\n"),
+            ("", "[[later]]\nciphertext = \"x\"\n\n"),
+        ] {
+            let (dir, id) = wallet(Network::Main);
+            store(dir.path(), &id, 1);
+            if after.is_empty() {
+                // A table must follow the fields of the top level.
+                let path = dir.path().join(KEYS_FILE);
+                let file = fs::read_to_string(&path).unwrap();
+                fs::write(&path, format!("{file}\n{text}")).unwrap();
+            } else {
+                insert(dir.path(), after, text);
+            }
+            let before = fs::read(dir.path().join(KEYS_FILE)).unwrap();
+
+            let error = WalletConfig::read(Some(dir.path())).err().unwrap();
+            assert!(
+                matches!(
+                    error.downcast_ref::<ConfigFileError>(),
+                    Some(ConfigFileError::Parse { .. })
+                ),
+                "{error:?}"
+            );
+            assert!(
+                WalletConfig::store_sapling_key(
+                    Some(dir.path()),
+                    std::iter::once(&id.to_public() as _),
+                    &key(2),
+                )
+                .is_err()
+            );
+            assert_eq!(fs::read(dir.path().join(KEYS_FILE)).unwrap(), before);
+        }
     }
 
     #[test]
