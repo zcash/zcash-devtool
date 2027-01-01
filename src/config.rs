@@ -142,17 +142,21 @@ impl WalletConfig {
     /// cannot be decrypted, or if it does not match its entry.
     ///
     /// Side effects: None.
-    pub(crate) fn decrypt_seed<'a>(
+    pub(crate) fn decrypt_default_seed(
         &self,
-        mut identities: impl Iterator<Item = &'a dyn age::Identity>,
-    ) -> Result<Option<SecretVec<u8>>, anyhow::Error> {
+        identities: &[Box<dyn Identity + Send + Sync>],
+    ) -> Result<Option<Seed>, anyhow::Error> {
+        let mut identities = identities.iter().map(|i| i.as_ref() as _);
         match &self.seed_ciphertext {
-            Some(ciphertext) => decrypt_seed(identities, ciphertext).map(Some),
+            Some(ciphertext) => {
+                let bytes = decrypt_seed(identities, ciphertext)?;
+                Ok(Some(Seed::from_bytes(bytes)?))
+            }
             None => self
                 .seeds
                 .iter()
                 .find(|stored| matches!(stored.kind, SeedKind::Bip39(_)))
-                .map(|stored| Ok(stored.decrypt(&mut identities)?.1.into_bytes()))
+                .map(|stored| Ok(stored.decrypt(&mut identities)?.1))
                 .transpose(),
         }
     }
@@ -239,10 +243,9 @@ impl WalletConfig {
         &self,
         identities: &[Box<dyn Identity + Send + Sync>],
     ) -> Result<Seed, anyhow::Error> {
-        let seed = self
-            .decrypt_seed(identities.iter().map(|i| i.as_ref() as _))?
-            .ok_or(NoDefaultSeed)?;
-        Ok(Seed::from_bytes(seed)?)
+        Ok(self
+            .decrypt_default_seed(identities)?
+            .ok_or(NoDefaultSeed)?)
     }
 
     /// Returns whether a wallet directory, or the default directory, holds a wallet config.
@@ -1298,9 +1301,9 @@ mod seed_tests {
 
         fn default_seed(&self) -> Option<SeedFingerprint> {
             self.config()
-                .decrypt_seed(std::iter::once(&self.id as _))
+                .decrypt_default_seed(&identities(&self.id))
                 .unwrap()
-                .map(|seed| SeedFingerprint::from_seed(seed.expose_secret()).unwrap())
+                .map(|seed| *seed.fingerprint())
         }
 
         fn holds(&self, fingerprint: &SeedFingerprint) -> bool {

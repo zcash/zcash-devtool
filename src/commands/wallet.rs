@@ -65,9 +65,9 @@ pub(crate) enum Command {
 
     /// Reset an existing light wallet
     ///
-    /// The command restores the first account of the wallet's mnemonic, and every account of an
-    /// imported Sapling spending key. It does not restore imported UFVKs or other accounts of
-    /// the mnemonic.
+    /// The command restores every account for which the wallet holds a seed or an imported
+    /// Sapling spending key. It refuses to delete an account for which the wallet holds no key,
+    /// unless you pass `--drop-view-only`.
     Reset(reset::Command),
 
     /// Import a UFVK

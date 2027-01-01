@@ -114,7 +114,9 @@ zcash-devtool wallet -w <wallet_dir> import-sapling-extsk --name <name> -i <iden
 `wallet send`, `wallet pay`, `wallet fan-out` and `wallet send-manual` then spend from the
 account. The `pczt` commands cannot sign with an imported key.
 
-`wallet reset` restores the account of every imported key, with its name and birthday.
+`wallet reset` restores every account for which the wallet holds a seed or an imported key, with its
+name and birthday. It refuses to delete an account for which the wallet holds no key, unless you pass
+`--drop-view-only`.
 
 ### Bonsai on NU8 Testnet and regtest
 
