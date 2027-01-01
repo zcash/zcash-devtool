@@ -60,6 +60,22 @@ def run(args, directory, services):
     def identity(name):
         return directory / f"{name}.identity"
 
+    def account_totals(name):
+        """Returns the name, the total and the signatures of each account by its UUID."""
+        return json.loads(wallet(name, "balance", "--json").stdout)["accounts"]
+
+    def own_account(name):
+        """Returns the UUID of the account of a wallet that is not of a threshold wallet."""
+        uuid, = (
+            uuid for uuid, total in account_totals(name).items()
+            if total["threshold_wallet"] is None
+        )
+        return uuid
+
+    def balance(name, uuid):
+        """Returns the balance of one account in detail."""
+        return json.loads(wallet(name, "balance", uuid, "--json").stdout)
+
     hardware = HARDWARE_COSIGNER if args.device_emulator else None
     # The wallet that pays to the threshold wallet and submits the transactions. It needs
     # a seed, so it is not the wallet of the hardware cosigner.
@@ -267,31 +283,45 @@ def run(args, directory, services):
             wallet(name, "enhance", "-s", server)
         # Every accepted policy has its wallet account now, so one more sync makes none.
         assert REGISTERED not in wallet(name, "sync", "-s", server).stderr
-        # Without an account, `balance` shows the account of this wallet and each
-        # threshold wallet.
-        own = json.loads(wallet(name, "balance", "--json").stdout)
-        shown, = own["threshold_wallets"]
-        assert shown["name"] == "Treasury", shown
-        assert (shown["required"], shown["cosigners"]) == (REQUIRED, len(COSIGNERS)), shown
+        # Without an account, `balance` shows the total of the account of this wallet and of
+        # each threshold wallet.
+        totals = account_totals(name)
+        own = balance(name, own_account(name))
         assert own["pq_spendable"] == 0, own
+        assert own["threshold_wallets"] == [], own
+        (uuid, total), = (
+            item for item in totals.items() if item[1]["threshold_wallet"] is not None
+        )
+        assert total["name"] == "Treasury", total
+        assert total["threshold_wallet"] == {
+            "required": REQUIRED, "cosigners": len(COSIGNERS),
+        }, total
         # With the account of the threshold wallet, `balance` shows that account.
-        account = json.loads(wallet(name, "balance", shown["account"], "--json").stdout)
+        account = balance(name, uuid)
+        shown, = account["threshold_wallets"]
+        assert shown == {
+            "account": uuid, "name": "Treasury", "required": REQUIRED,
+            "cosigners": len(COSIGNERS), "value": total["total"],
+        }, (shown, total)
         assert account["total"] == shown["value"], (account, shown)
         assert account["pq_spendable"] == 0, account
-        assert account["threshold_wallets"] == [shown], account
         # `list-addresses` shows the addresses of the policy for that account.
         listed = wallet(name, "list-addresses", shown["account"]).stdout
         assert f"Address 0: {threshold_address}" in listed, listed
         listed = wallet(name, "list-addresses", shown["account"], "--receiver", "pq").stdout
         assert f"Receiver(pq): {threshold_address}" in listed.splitlines(), listed
         line, = (
-            line for line in wallet(name, "balance").stdout.splitlines()
+            line for line in wallet(name, "balance", uuid).stdout.splitlines()
             if line.startswith("Threshold wallet ")
         )
         zec, zatoshis = divmod(shown["value"], 100_000_000)
         assert line.startswith(f"Threshold wallet Treasury (account {shown['account']}): "), line
         assert f"{zec}.{zatoshis:08} REG" in line, line
         assert line.endswith(f"(needs {REQUIRED} of {len(COSIGNERS)} signatures)"), line
+        lines = wallet(name, "balance").stdout.splitlines()
+        assert len(lines) == len(totals), lines
+        line, = (line for line in lines if line.startswith(f"{uuid}: "))
+        assert f"{zec}.{zatoshis:08} REG  Treasury" in line, line
         return shown["value"]
 
     def pay(value):
@@ -454,7 +484,7 @@ def run(args, directory, services):
         for line in multisig(payer, "check", "-i", identity(payer), reserve).stdout.splitlines()
         if line.startswith("Policy ID: ")
     )
-    before = json.loads(wallet(payer, "balance", "--json").stdout)
+    before = balance(payer, own_account(payer))
     assert before["total"] > 0, before
     for name in members:
         other, = (member for member in members if member != name)
@@ -469,15 +499,15 @@ def run(args, directory, services):
     ), second.stderr
     sync(payer)
     wallet(payer, "enhance", "-s", server)
-    after = json.loads(wallet(payer, "balance", "--json").stdout)
+    totals = account_totals(payer)
     assert {
-        (shown["name"], shown["required"], shown["cosigners"], shown["value"])
-        for shown in after.pop("threshold_wallets")
+        (shown["name"], policy["required"], policy["cosigners"], shown["total"])
+        for shown in totals.values() if (policy := shown["threshold_wallet"]) is not None
     } == {
         ("Treasury", REQUIRED, len(COSIGNERS), 0),
         ("Reserve", len(members), len(members), 0),
-    }, after
-    del before["threshold_wallets"]
+    }, totals
+    after = balance(payer, own_account(payer))
     assert after == before, (before, after)
     print(
         f"{payer} accepted a second policy, and the wallet of {payer} kept its balance.",
