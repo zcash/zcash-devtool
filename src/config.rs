@@ -98,6 +98,14 @@ enum ConfigFileError {
     },
 }
 
+/// The wallet has no default seed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the wallet holds no mnemonic phrase; this command does not use a seed that the wallet holds \
+     without a phrase"
+)]
+pub(crate) struct NoDefaultSeed;
+
 impl WalletConfig {
     pub(crate) fn init_with_mnemonic<'a, P: AsRef<Path>>(
         wallet_dir: Option<P>,
@@ -135,7 +143,7 @@ impl WalletConfig {
     ///
     /// Side effects: None.
     pub(crate) fn decrypt_seed<'a>(
-        &mut self,
+        &self,
         mut identities: impl Iterator<Item = &'a dyn age::Identity>,
     ) -> Result<Option<SecretVec<u8>>, anyhow::Error> {
         match &self.seed_ciphertext {
@@ -216,14 +224,25 @@ impl WalletConfig {
             .collect()
     }
 
-    pub(crate) fn decrypt_mnemonic<'a>(
-        &mut self,
-        identities: impl Iterator<Item = &'a dyn age::Identity>,
-    ) -> Result<Option<SecretVec<u8>>, anyhow::Error> {
-        self.seed_ciphertext
-            .as_ref()
-            .map(|ciphertext| decrypt_armored(identities, ciphertext))
-            .transpose()
+    /// Decrypts the default seed, for a command that cannot work without it.
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs: `identities` are the age identities to decrypt with.
+    ///
+    /// Outputs: the seed of the wallet's own mnemonic phrase, or else the first imported seed
+    /// that has a mnemonic phrase. [`NoDefaultSeed`] if the wallet holds neither. An error if the
+    /// seed cannot be decrypted, or if it does not match its entry.
+    ///
+    /// Side effects: None.
+    pub(crate) fn require_default_seed(
+        &self,
+        identities: &[Box<dyn Identity + Send + Sync>],
+    ) -> Result<Seed, anyhow::Error> {
+        let seed = self
+            .decrypt_seed(identities.iter().map(|i| i.as_ref() as _))?
+            .ok_or(NoDefaultSeed)?;
+        Ok(Seed::from_bytes(seed)?)
     }
 
     /// Returns whether a wallet directory, or the default directory, holds a wallet config.
@@ -755,14 +774,6 @@ pub(crate) fn get_wallet_network<P: AsRef<Path>>(
     wallet_dir: Option<P>,
 ) -> Result<Network, anyhow::Error> {
     Ok(WalletConfig::read(wallet_dir)?.network)
-}
-
-pub(crate) fn get_wallet_seed<'a, P: AsRef<Path>>(
-    wallet_dir: Option<P>,
-    identities: impl Iterator<Item = &'a dyn age::Identity>,
-) -> Result<Option<SecretVec<u8>>, anyhow::Error> {
-    let mut config = WalletConfig::read(wallet_dir)?;
-    config.decrypt_seed(identities)
 }
 
 #[cfg(all(test, feature = "regtest_support"))]

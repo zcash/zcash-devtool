@@ -26,6 +26,23 @@ pub(crate) enum PhraseLanguage {
     Spanish,
 }
 
+impl fmt::Display for PhraseLanguage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            PhraseLanguage::English => "english",
+            PhraseLanguage::SimplifiedChinese => "simplified-chinese",
+            PhraseLanguage::TraditionalChinese => "traditional-chinese",
+            PhraseLanguage::Czech => "czech",
+            PhraseLanguage::French => "french",
+            PhraseLanguage::Italian => "italian",
+            PhraseLanguage::Japanese => "japanese",
+            PhraseLanguage::Korean => "korean",
+            PhraseLanguage::Portuguese => "portuguese",
+            PhraseLanguage::Spanish => "spanish",
+        })
+    }
+}
+
 /// What a user keeps in order to recover a seed.
 pub(crate) enum SeedMaterial {
     /// A BIP 39 mnemonic phrase. The seed is its BIP 39 seed with an empty passphrase.

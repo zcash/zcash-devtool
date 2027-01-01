@@ -35,22 +35,18 @@ impl Command {
     pub(crate) fn run(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
         let path = parse_path(&self.path)?;
 
-        let mut config = WalletConfig::read(wallet_dir.as_ref())?;
+        let config = WalletConfig::read(wallet_dir.as_ref())?;
         let params = config.network();
 
-        // Decrypt the mnemonic to access the seed.
         let identities = age::IdentityFile::from_file(self.identity)?.into_identities()?;
-        let seed = config
-            .decrypt_seed(identities.iter().map(|i| i.as_ref() as _))?
-            .ok_or(anyhow!(
-                "Seed must be present to enable generating a new account"
-            ))?;
+        let seed = config.require_default_seed(&identities)?;
 
         match self.pool {
             PoolType::Transparent(_) => {
-                let mut xprv =
-                    bip32::ExtendedPrivateKey::<secp256k1::SecretKey>::new(seed.expose_secret())
-                        .map_err(|e| anyhow!("{e}"))?;
+                let mut xprv = bip32::ExtendedPrivateKey::<secp256k1::SecretKey>::new(
+                    seed.bytes().expose_secret(),
+                )
+                .map_err(|e| anyhow!("{e}"))?;
 
                 for (index, hardened) in &path {
                     let child_number =
@@ -191,7 +187,7 @@ impl Command {
                                             .then(|| {
                                                 let extsk =
                                                     sapling::zip32::ExtendedSpendingKey::master(
-                                                        seed.expose_secret(),
+                                                        seed.bytes().expose_secret(),
                                                     )
                                                     .and_then(|k| {
                                                         k.derive_child(zip32::ChildIndex::hardened(
@@ -281,7 +277,7 @@ impl Command {
                                         network_match
                                             .then(|| {
                                                 orchard::keys::SpendingKey::from_zip32_seed(
-                                                    seed.expose_secret(),
+                                                    seed.bytes().expose_secret(),
                                                     *coin_type,
                                                     zip32::AccountId::try_from(*account)
                                                         .expect("in range"),

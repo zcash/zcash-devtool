@@ -18,7 +18,6 @@ use zcash_protocol::{
     consensus::{self, NetworkConstants, Parameters},
 };
 use zcash_script::solver;
-use zip32::fingerprint::SeedFingerprint;
 
 use crate::{config::WalletConfig, error::Error};
 
@@ -48,7 +47,7 @@ impl Command {
     pub(crate) async fn run(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
         let path = parse_path(&self.path)?;
 
-        let mut config = WalletConfig::read(wallet_dir.as_ref())?;
+        let config = WalletConfig::read(wallet_dir.as_ref())?;
         let params = config.network();
 
         let mut buf = vec![];
@@ -60,16 +59,11 @@ impl Command {
 
         let pczt = Pczt::parse(&buf).map_err(|e| anyhow!("Failed to read PCZT: {:?}", e))?;
 
-        // Decrypt the mnemonic to access the seed.
         let identities = age::IdentityFile::from_file(self.identity)?.into_identities()?;
-        let seed = config
-            .decrypt_seed(identities.iter().map(|i| i.as_ref() as _))?
-            .ok_or(anyhow!(
-                "Seed must be present to enable updating a PCZT with a derivation path"
-            ))?;
+        let seed = config.require_default_seed(&identities)?;
 
-        let seed_fp = SeedFingerprint::from_seed(seed.expose_secret())
-            .ok_or_else(|| anyhow!("Invalid seed length"))?;
+        let seed_fp = *seed.fingerprint();
+        let seed = seed.bytes();
 
         let updater = Updater::new(pczt).map_err(|e| anyhow!("Invalid PCZT: {e:?}"))?;
 
