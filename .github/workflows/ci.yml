@@ -103,6 +103,9 @@ jobs:
         run: nix flake check --no-build
       - name: Build package
         run: nix build --no-link --print-build-logs
+      # No other job runs the installed package.
+      - name: Export a zcashd wallet with the installed package
+        run: nix build --no-link --print-build-logs .#checks.x86_64-linux.export
 
   # This is the only job that the merge requirements ruleset needs to name. Add each
   # new job that must pass before a merge to `needs`.

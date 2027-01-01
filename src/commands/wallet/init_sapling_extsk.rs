@@ -157,7 +157,7 @@ mod tests {
 
     fn create(
         wallet_dir: &Option<String>,
-        recipients: &[age::x25519::Recipient],
+        recipients: &[age::pq::Recipient],
     ) -> anyhow::Result<AccountUuid> {
         let prior = ChainState::empty(BlockHeight::from_u32(499_999), BlockHash([0; 32]));
         create_wallet(
@@ -183,7 +183,7 @@ mod tests {
         assert!(matches!(error.downcast(), Ok(InitError::NoRecipients)));
         assert!(!wallet.exists());
 
-        let recipient = age::x25519::Identity::generate().to_public();
+        let recipient = age::pq::Identity::generate().to_public();
         create(&wallet_dir, std::slice::from_ref(&recipient)).unwrap();
 
         let config = || std::fs::read(wallet.join("keys.toml")).unwrap();
@@ -201,7 +201,7 @@ mod tests {
     fn an_init_that_cannot_create_the_databases_can_run_again() {
         let wallet = tempfile::tempdir().unwrap();
         let wallet_dir = Some(wallet.path().to_str().unwrap().to_owned());
-        let recipient = [age::x25519::Identity::generate().to_public()];
+        let recipient = [age::pq::Identity::generate().to_public()];
         let obstacle = wallet.path().join("blockmeta.sqlite");
         std::fs::create_dir(&obstacle).unwrap();
         assert!(create(&wallet_dir, &recipient).is_err());

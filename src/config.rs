@@ -19,7 +19,7 @@ use crate::{
     sapling_key::{decode_sapling_key, encode_sapling_key},
 };
 
-const KEYS_FILE: &str = "keys.toml";
+pub(crate) const KEYS_FILE: &str = "keys.toml";
 
 pub(crate) struct WalletConfig {
     network: Network,
@@ -562,9 +562,9 @@ mod sapling_key_tests {
     }
 
     /// A wallet directory of `network` with the mnemonic [`PHRASE`], and its identity.
-    fn wallet(network: Network) -> (tempfile::TempDir, age::x25519::Identity) {
+    fn wallet(network: Network) -> (tempfile::TempDir, age::pq::Identity) {
         let dir = tempfile::tempdir().unwrap();
-        let id = age::x25519::Identity::generate();
+        let id = age::pq::Identity::generate();
         WalletConfig::init_with_mnemonic(
             Some(dir.path()),
             std::iter::once(&id.to_public() as _),
@@ -576,7 +576,7 @@ mod sapling_key_tests {
         (dir, id)
     }
 
-    fn store(dir: &Path, id: &age::x25519::Identity, seed: u8) {
+    fn store(dir: &Path, id: &age::pq::Identity, seed: u8) {
         WalletConfig::store_sapling_key(
             Some(dir),
             std::iter::once(&id.to_public() as _),
@@ -587,7 +587,7 @@ mod sapling_key_tests {
 
     fn decrypt(
         dir: &Path,
-        id: &age::x25519::Identity,
+        id: &age::pq::Identity,
         seed: u8,
     ) -> Result<Option<ExtendedSpendingKey>, anyhow::Error> {
         WalletConfig::read(Some(dir))
@@ -615,7 +615,7 @@ mod sapling_key_tests {
     fn storing_a_key_again_replaces_its_entry() {
         let (dir, id) = wallet(Network::Main);
         store(dir.path(), &id, 1);
-        let other = age::x25519::Identity::generate();
+        let other = age::pq::Identity::generate();
         store(dir.path(), &other, 1);
         assert_eq!(
             WalletConfig::read(Some(dir.path()))
@@ -630,7 +630,7 @@ mod sapling_key_tests {
     fn another_identity_does_not_decrypt_a_key() {
         let (dir, id) = wallet(Network::Main);
         store(dir.path(), &id, 1);
-        assert!(decrypt(dir.path(), &age::x25519::Identity::generate(), 1).is_err());
+        assert!(decrypt(dir.path(), &age::pq::Identity::generate(), 1).is_err());
     }
 
     #[test]

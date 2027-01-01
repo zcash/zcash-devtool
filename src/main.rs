@@ -63,6 +63,9 @@ pub(crate) enum Command {
     Keystone(commands::Keystone),
 
     CreateMultisigAddress(commands::create_multisig_address::Command),
+
+    /// Export the contents of a zcashd `wallet.dat` file as a ZeWIF interchange file
+    ZcashdToZewif(commands::zcashd_to_zewif::Command),
 }
 
 fn main() -> Result<(), anyhow::Error> {
@@ -153,6 +156,7 @@ fn main() -> Result<(), anyhow::Error> {
                 commands::wallet::Command::InitSaplingExtsk(command) => {
                     command.run(wallet_dir).await
                 }
+                commands::wallet::Command::InitZewif(command) => command.run(wallet_dir).await,
                 commands::wallet::Command::RestoreMnemonic(command) => {
                     command.run(wallet_dir).await
                 }
@@ -162,6 +166,7 @@ fn main() -> Result<(), anyhow::Error> {
                 commands::wallet::Command::ImportSaplingExtsk(command) => {
                     command.run(wallet_dir).await
                 }
+                commands::wallet::Command::ImportZewif(command) => command.run(wallet_dir).await,
                 commands::wallet::Command::Upgrade(command) => command.run(wallet_dir),
                 commands::wallet::Command::Sync(command) => {
                     command
@@ -301,6 +306,7 @@ fn main() -> Result<(), anyhow::Error> {
             },
 
             Command::CreateMultisigAddress(command) => command.run(),
+            Command::ZcashdToZewif(command) => command.run().await,
         }
     })
 }

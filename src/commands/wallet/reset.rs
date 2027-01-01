@@ -282,7 +282,7 @@ fn rebuild_wallet(
 mod tests {
     use super::*;
 
-    use age::x25519;
+    use age::pq;
     use bip0039::{Count, English, Mnemonic};
     use zcash_client_backend::data_api::{
         AccountPurpose,
@@ -301,7 +301,7 @@ mod tests {
     struct Wallet {
         st: TestState<(), TestDb, LocalNetwork>,
         dir: tempfile::TempDir,
-        identity: x25519::Identity,
+        identity: pq::Identity,
     }
 
     fn key(seed: u8) -> ExtendedSpendingKey {
@@ -321,7 +321,7 @@ mod tests {
                 .with_data_store_factory(TestDbFactory::default())
                 .build();
             let dir = tempfile::tempdir().unwrap();
-            let identity = x25519::Identity::generate();
+            let identity = pq::Identity::generate();
             let height = BlockHeight::from_u32(SEED_BIRTHDAY);
             match mnemonic {
                 Some(mnemonic) => WalletConfig::init_with_mnemonic(
@@ -382,7 +382,7 @@ mod tests {
             self.add_account(name, key, height, purpose);
         }
 
-        fn plan_with(&self, identity: &x25519::Identity) -> anyhow::Result<ResetPlan> {
+        fn plan_with(&self, identity: &pq::Identity) -> anyhow::Result<ResetPlan> {
             let db = self.st.wallet();
             let accounts: Vec<(WalletAccount, BlockHeight)> = db
                 .get_account_ids()
@@ -479,7 +479,7 @@ mod tests {
 
     #[test]
     fn the_wrong_identity_is_refused() {
-        let wrong = x25519::Identity::generate();
+        let wrong = pq::Identity::generate();
         let mut without_seed = Wallet::new(None);
         without_seed.add_key_account("paper", &key(1), 500_000);
         assert!(without_seed.plan_with(&wrong).is_err());

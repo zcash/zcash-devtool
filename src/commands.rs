@@ -11,6 +11,7 @@ pub(crate) mod inspect;
 pub(crate) mod migration;
 pub(crate) mod pczt;
 pub(crate) mod wallet;
+pub(crate) mod zcashd_to_zewif;
 pub(crate) mod zip48;
 
 #[cfg(feature = "pczt-qr")]
