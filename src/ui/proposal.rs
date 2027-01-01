@@ -28,6 +28,9 @@ pub(crate) fn print_proposal<P: Parameters, FeeRuleT: Debug, NoteRef>(
         u32::from(proposal.min_target_height()),
     );
     println!("  Fee rule: {:?}", proposal.fee_rule());
+    if let Some(version) = proposal.proposed_version() {
+        println!("  Transaction version: {version:?}");
+    }
     let steps = proposal.steps();
     println!("  Steps ({}):", steps.len());
     let net = params.network_type();
