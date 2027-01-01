@@ -1,22 +1,27 @@
+use age::{Identity, Recipient};
 use anyhow::anyhow;
-use bip0039::{English, Mnemonic};
+use bip0039::Mnemonic;
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use sapling::zip32::{DiversifiableFullViewingKey, ExtendedSpendingKey};
-use secrecy::{ExposeSecret, SecretVec, Zeroize};
+use secrecy::{ExposeSecret, SecretString, SecretVec};
 use serde::{Deserialize, Serialize};
 
 use zcash_keys::keys::{UnifiedFullViewingKey, UnifiedSpendingKey};
 use zcash_protocol::consensus::{self, BlockHeight, Parameters};
+use zip32::fingerprint::SeedFingerprint;
 
 #[cfg(feature = "regtest_support")]
 use crate::data::ActivationHeights;
 use crate::{
     data::{DEFAULT_WALLET_DIR, Network},
     error,
+    helpers::identity::FileIdentity,
     sapling_key::{decode_sapling_key, encode_sapling_key},
+    seed::{PhraseLanguage, Seed, SeedMaterial},
 };
 
 pub(crate) const KEYS_FILE: &str = "keys.toml";
@@ -25,7 +30,36 @@ pub(crate) struct WalletConfig {
     network: Network,
     seed_ciphertext: Option<String>,
     birthday: BlockHeight,
+    seeds: Vec<StoredSeed>,
     sapling_keys: Vec<StoredSaplingKey>,
+}
+
+/// An imported seed.
+struct StoredSeed {
+    fingerprint: SeedFingerprint,
+    kind: SeedKind,
+    ciphertext: String,
+}
+
+/// The form in which a wallet stores a seed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeedKind {
+    Bip39(PhraseLanguage),
+    Raw,
+}
+
+/// Keys to add to the config of a wallet.
+#[derive(Default)]
+pub(crate) struct NewKeys {
+    pub(crate) seeds: Vec<SeedMaterial>,
+    pub(crate) sapling: Vec<ExtendedSpendingKey>,
+}
+
+/// The numbers of keys that [`WalletConfig::store_keys`] added to a config.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AddedKeys {
+    pub(crate) seeds: usize,
+    pub(crate) sapling: usize,
 }
 
 /// An imported Sapling extended spending key.
@@ -34,10 +68,49 @@ struct StoredSaplingKey {
     ciphertext: String,
 }
 
+/// The identities do not decrypt every key that the wallet holds.
+#[derive(Debug, thiserror::Error)]
+#[error("cannot decrypt the keys that the wallet already holds with this identity file")]
+pub(crate) struct HeldKeysError;
+
 /// The config file decrypts to a Sapling spending key that its entry does not describe.
 #[derive(Debug, thiserror::Error)]
 #[error("the wallet config holds a spending key that does not match its viewing key")]
 struct SaplingKeyMismatch;
+
+/// The config file decrypts to a seed that its entry does not describe.
+#[derive(Debug, thiserror::Error)]
+enum StoredSeedError {
+    /// The seed has another fingerprint.
+    #[error("the wallet config holds a seed that does not match its fingerprint")]
+    Mismatch,
+    /// The plaintext of a raw seed is not hexadecimal.
+    #[error("the wallet config holds a raw seed that is not hexadecimal")]
+    NotHexadecimal,
+}
+
+/// A reason why the config file cannot be interpreted.
+#[derive(Debug, thiserror::Error)]
+enum ConfigFileError {
+    /// The file is not valid TOML, or has a field that this build does not know.
+    #[error(
+        "cannot read the wallet config {}. If another build of this tool wrote the file, use that \
+         build",
+        path.display()
+    )]
+    Parse {
+        path: PathBuf,
+        source: toml::de::Error,
+    },
+}
+
+/// The wallet has no default seed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the wallet holds no mnemonic phrase; this command does not use a seed that the wallet holds \
+     without a phrase"
+)]
+pub(crate) struct NoDefaultSeed;
 
 impl WalletConfig {
     pub(crate) fn init_with_mnemonic<'a, P: AsRef<Path>>(
@@ -63,24 +136,122 @@ impl WalletConfig {
         init_wallet_config(wallet_dir, None, birthday, network)
     }
 
-    pub(crate) fn decrypt_seed<'a>(
-        &mut self,
-        identities: impl Iterator<Item = &'a dyn age::Identity>,
-    ) -> Result<Option<SecretVec<u8>>, anyhow::Error> {
-        self.seed_ciphertext
-            .as_ref()
-            .map(|ciphertext| decrypt_seed(identities, ciphertext))
-            .transpose()
+    /// Decrypts the default seed, which a command uses if the command does not work on an existing
+    /// account.
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs: `identities` are the age identities to decrypt with.
+    ///
+    /// Outputs: the seed of the wallet's own mnemonic phrase, or else the first imported seed
+    /// that has a mnemonic phrase. `None` if the wallet holds neither. An error if the seed
+    /// cannot be decrypted, or if it does not match its entry.
+    ///
+    /// Side effects: None.
+    pub(crate) fn decrypt_default_seed(
+        &self,
+        identities: &[Box<dyn Identity + Send + Sync>],
+    ) -> Result<Option<Seed>, anyhow::Error> {
+        let mut identities = identities.iter().map(|i| i.as_ref() as _);
+        match &self.seed_ciphertext {
+            Some(ciphertext) => {
+                let bytes = decrypt_seed(identities, ciphertext)?;
+                Ok(Some(Seed::from_bytes(bytes)?))
+            }
+            None => self
+                .seeds
+                .iter()
+                .find(|stored| matches!(stored.kind, SeedKind::Bip39(_)))
+                .map(|stored| Ok(stored.decrypt(&mut identities)?.1))
+                .transpose(),
+        }
     }
 
-    pub(crate) fn decrypt_mnemonic<'a>(
-        &mut self,
-        identities: impl Iterator<Item = &'a dyn age::Identity>,
-    ) -> Result<Option<SecretVec<u8>>, anyhow::Error> {
-        self.seed_ciphertext
-            .as_ref()
-            .map(|ciphertext| decrypt_armored(identities, ciphertext))
-            .transpose()
+    /// Decrypts the seed with a fingerprint, and no other imported seed.
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs: `identities` are the age identities to decrypt with; `fingerprint` is the
+    /// fingerprint of the seed.
+    ///
+    /// Outputs: the seed, or `None` if the wallet does not hold it. An error if the seed cannot
+    /// be decrypted, or if it does not match its entry. If no imported seed has `fingerprint`,
+    /// also an error if the wallet's own mnemonic phrase cannot be decrypted, because the config
+    /// does not record the fingerprint of that phrase.
+    ///
+    /// Side effects: None.
+    pub(crate) fn decrypt_seed_with_fingerprint(
+        &self,
+        identities: &[Box<dyn Identity + Send + Sync>],
+        fingerprint: &SeedFingerprint,
+    ) -> Result<Option<Seed>, anyhow::Error> {
+        let mut identities = identities.iter().map(|i| i.as_ref() as _);
+        match self
+            .seeds
+            .iter()
+            .find(|stored| &stored.fingerprint == fingerprint)
+        {
+            Some(stored) => Ok(Some(stored.decrypt(&mut identities)?.1)),
+            None => Ok(self
+                .seed_ciphertext
+                .as_ref()
+                .map(|ciphertext| decrypt_seed(identities, ciphertext))
+                .transpose()?
+                .map(Seed::from_bytes)
+                .transpose()?
+                .filter(|seed| seed.fingerprint() == fingerprint)),
+        }
+    }
+
+    /// Decrypts every seed of the wallet.
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs: `identities` are the age identities to decrypt with.
+    ///
+    /// Outputs: each seed with its material. The wallet's own mnemonic phrase comes first, and
+    /// then the imported seeds in the order of import. An error if a seed cannot be decrypted, or
+    /// if it does not match its entry.
+    ///
+    /// Side effects: None.
+    pub(crate) fn decrypt_seeds(
+        &self,
+        identities: &[Box<dyn Identity + Send + Sync>],
+    ) -> Result<Vec<(SeedMaterial, Seed)>, anyhow::Error> {
+        let identities = || identities.iter().map(|i| i.as_ref() as _);
+        let own = self.seed_ciphertext.as_ref().map(|ciphertext| {
+            let material = SeedKind::Bip39(PhraseLanguage::English)
+                .material(decrypt_armored(identities(), ciphertext)?)?;
+            let seed = material.seed()?;
+            Ok((material, seed))
+        });
+        own.into_iter()
+            .chain(
+                self.seeds
+                    .iter()
+                    .map(|stored| stored.decrypt(&mut identities())),
+            )
+            .collect()
+    }
+
+    /// Decrypts the default seed, for a command that cannot work without it.
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs: `identities` are the age identities to decrypt with.
+    ///
+    /// Outputs: the seed of the wallet's own mnemonic phrase, or else the first imported seed
+    /// that has a mnemonic phrase. [`NoDefaultSeed`] if the wallet holds neither. An error if the
+    /// seed cannot be decrypted, or if it does not match its entry.
+    ///
+    /// Side effects: None.
+    pub(crate) fn require_default_seed(
+        &self,
+        identities: &[Box<dyn Identity + Send + Sync>],
+    ) -> Result<Seed, anyhow::Error> {
+        Ok(self
+            .decrypt_default_seed(identities)?
+            .ok_or(NoDefaultSeed)?)
     }
 
     /// Returns whether a wallet directory, or the default directory, holds a wallet config.
@@ -149,14 +320,7 @@ impl WalletConfig {
         let config = Self::from_encoding(&file)?;
         let viewing_key = key.to_diversifiable_full_viewing_key();
 
-        let encoded = encode_sapling_key(config.network.network_type(), key);
-        let entry = SaplingKeyEncoding {
-            ufvk: UnifiedSpendingKey::from_parts(None, Some(key.clone()), None)
-                .map_err(error::Error::from)?
-                .to_unified_full_viewing_key()
-                .encode(&config.network)?,
-            ciphertext: encrypt_armored(recipients, encoded.expose_secret().as_bytes())?,
-        };
+        let entry = SaplingKeyEncoding::encrypt(recipients, &config.network, key)?;
         let sapling_extsk = file
             .sapling_extsk
             .into_iter()
@@ -170,6 +334,135 @@ impl WalletConfig {
             ..file
         }
         .replace(&path)
+    }
+
+    /// Chooses the age recipients for a key that the wallet adds to its config.
+    ///
+    /// age cannot encrypt to an X25519 and a post-quantum recipient together, but a user can have
+    /// both kinds of identity in one file.
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs: `identities` are the identities of the file that the user gives.
+    ///
+    /// Outputs: the recipients of the identities that decrypt the first key of the wallet, so that
+    /// the user does not need another identity for the new key. If no identity decrypts that key, or
+    /// if the wallet holds no key, the recipients of the first identity, and all others to which age
+    /// can encrypt together with them.
+    ///
+    /// Side effects: None.
+    pub(crate) fn recipients_for_new_keys<'a>(
+        &self,
+        identities: &'a [FileIdentity],
+    ) -> Vec<&'a dyn Recipient> {
+        let recipients_of = |entry: &'a FileIdentity| {
+            entry
+                .recipients
+                .iter()
+                .map(|recipient| recipient.as_ref() as &dyn Recipient)
+        };
+        let first_key = self
+            .seed_ciphertext
+            .iter()
+            .chain(self.seeds.iter().map(|seed| &seed.ciphertext))
+            .chain(self.sapling_keys.iter().map(|key| &key.ciphertext))
+            .next();
+        let holders: Vec<_> = identities
+            .iter()
+            .filter(|entry| {
+                let identities = || entry.identities.iter().map(|i| i.as_ref() as _);
+                first_key.is_some_and(|key| decrypt_armored(identities(), key).is_ok())
+            })
+            .flat_map(recipients_of)
+            .collect();
+        if !holders.is_empty() {
+            return holders;
+        }
+        let first: Vec<_> = identities.iter().take(1).flat_map(recipients_of).collect();
+        let others = identities
+            .iter()
+            .skip(1)
+            .map(recipients_of)
+            .filter(|other| {
+                let together = first.iter().copied().chain(other.clone());
+                age::Encryptor::with_recipients(together).is_ok()
+            });
+        first.iter().copied().chain(others.flatten()).collect()
+    }
+
+    /// Adds the seeds and the Sapling spending keys that the wallet does not hold yet to the
+    /// config of an existing wallet.
+    ///
+    /// Preconditions: No other process writes the config of the wallet at the same time.
+    ///
+    /// Inputs: `wallet_dir` is the wallet directory, or `None` for the default directory;
+    /// `identities` are the age identities that decrypt the keys of the wallet; `recipients` are
+    /// the age recipients to encrypt the new keys to; `keys` are the keys to add.
+    ///
+    /// Outputs: the numbers of keys that the function added. [`HeldKeysError`] if `identities` do not
+    /// decrypt a key that the wallet holds. An error if a seed of `keys` is not valid, or if the config
+    /// cannot be read, encrypted or replaced.
+    ///
+    /// Side effects: replaces the config file in one step, so that a failure leaves the earlier
+    /// file. Does not write if the wallet holds every key of `keys`.
+    pub(crate) fn store_keys<P: AsRef<Path>>(
+        wallet_dir: Option<P>,
+        identities: &[Box<dyn Identity + Send + Sync>],
+        recipients: &[&dyn Recipient],
+        keys: &NewKeys,
+    ) -> Result<AddedKeys, anyhow::Error> {
+        let path = keys_file_path(wallet_dir);
+        let file = ConfigEncoding::read(&path)?;
+        let config = Self::from_encoding(&file)?;
+        let recipients = || recipients.iter().copied();
+
+        // `wallet reset` needs one identity file that decrypts every key of the wallet.
+        let mut held_seeds = config
+            .decrypt_seeds(identities)
+            .map_err(|e| e.context(HeldKeysError))?
+            .iter()
+            .map(|(_, seed)| seed.fingerprint().to_bytes())
+            .collect::<HashSet<_>>();
+        let mut held_sapling = config.sapling_viewing_keys();
+        for viewing_key in &held_sapling {
+            config
+                .decrypt_sapling_key(identities.iter().map(|i| i.as_ref() as _), viewing_key)
+                .map_err(|e| e.context(HeldKeysError))?;
+        }
+
+        let mut seeds = vec![];
+        for material in &keys.seeds {
+            let fingerprint = *material.seed()?.fingerprint();
+            if held_seeds.insert(fingerprint.to_bytes()) {
+                seeds.push(SeedEncoding::encrypt(recipients(), material, &fingerprint)?);
+            }
+        }
+        let mut sapling = vec![];
+        for key in &keys.sapling {
+            let viewing_key = key.to_diversifiable_full_viewing_key();
+            if !held_sapling.contains(&viewing_key) {
+                sapling.push(SaplingKeyEncoding::encrypt(
+                    recipients(),
+                    &config.network,
+                    key,
+                )?);
+                held_sapling.push(viewing_key);
+            }
+        }
+
+        let added = AddedKeys {
+            seeds: seeds.len(),
+            sapling: sapling.len(),
+        };
+        if added != AddedKeys::default() {
+            ConfigEncoding {
+                seed: file.seed.into_iter().chain(seeds).collect(),
+                sapling_extsk: file.sapling_extsk.into_iter().chain(sapling).collect(),
+                ..file
+            }
+            .replace(&path)?;
+        }
+        Ok(added)
     }
 
     pub(crate) fn network(&self) -> Network {
@@ -211,6 +504,7 @@ fn init_wallet_config<P: AsRef<Path>>(
             Network::Regtest(heights) => Some(heights.stated()),
             _ => None,
         },
+        seed: vec![],
         sapling_extsk: vec![],
     };
 
@@ -269,16 +563,28 @@ impl WalletConfig {
             })
             .collect::<Result<_, error::Error>>()?;
 
+        let seeds = config
+            .seed
+            .iter()
+            .map(StoredSeed::from_encoding)
+            .collect::<Result<_, _>>()?;
+
         Ok(Self {
             network,
             seed_ciphertext: config.mnemonic.clone(),
             birthday,
+            seeds,
             sapling_keys,
         })
     }
 }
 
+/// The contents of the config file.
+///
+/// An unknown field is an error. To add a key, this tool rewrites the whole file, and would
+/// otherwise delete a key that a later build stored in a field of its own.
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct ConfigEncoding {
     mnemonic: Option<String>,
     network: Option<String>,
@@ -286,6 +592,9 @@ struct ConfigEncoding {
     /// Regtest activation heights, present only for `network = "regtest"`.
     #[cfg(feature = "regtest_support")]
     activation_heights: Option<ActivationHeights>,
+    /// The imported seeds. The field `mnemonic` holds the wallet's own seed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    seed: Vec<SeedEncoding>,
     /// The imported Sapling spending keys.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sapling_extsk: Vec<SaplingKeyEncoding>,
@@ -295,7 +604,12 @@ impl ConfigEncoding {
     fn read(path: &Path) -> Result<Self, anyhow::Error> {
         let mut text = String::new();
         BufReader::new(File::open(path)?).read_to_string(&mut text)?;
-        Ok(toml::from_str(&text)?)
+        Ok(
+            toml::from_str(&text).map_err(|source| ConfigFileError::Parse {
+                path: path.to_owned(),
+                source,
+            })?,
+        )
     }
 
     fn to_toml(&self) -> Result<String, anyhow::Error> {
@@ -326,11 +640,142 @@ fn keys_file_path<P: AsRef<Path>>(wallet_dir: Option<P>) -> PathBuf {
 
 /// An imported Sapling extended spending key, as the config file holds it.
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct SaplingKeyEncoding {
     /// The unified full viewing key whose only item is the Sapling viewing key of the key.
     ufvk: String,
     /// The armored age file whose plaintext is the Bech32 encoding of the key.
     ciphertext: String,
+}
+
+impl SaplingKeyEncoding {
+    /// Encrypts a Sapling spending key of `network`.
+    fn encrypt<'a>(
+        recipients: impl Iterator<Item = &'a dyn age::Recipient>,
+        network: &Network,
+        key: &ExtendedSpendingKey,
+    ) -> Result<Self, anyhow::Error> {
+        let encoded = encode_sapling_key(network.network_type(), key);
+        Ok(Self {
+            ufvk: UnifiedSpendingKey::from_parts(None, Some(key.clone()), None)
+                .map_err(error::Error::from)?
+                .to_unified_full_viewing_key()
+                .encode(network)?,
+            ciphertext: encrypt_armored(recipients, encoded.expose_secret().as_bytes())?,
+        })
+    }
+}
+
+/// An imported seed, as the config file holds it.
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+enum SeedEncoding {
+    Bip39 {
+        /// The Bech32m encoding of the ZIP 32 fingerprint of the seed.
+        fingerprint: String,
+        language: PhraseLanguage,
+        /// The armored age file whose plaintext is the mnemonic phrase.
+        ciphertext: String,
+    },
+    Raw {
+        /// The Bech32m encoding of the ZIP 32 fingerprint of the seed.
+        fingerprint: String,
+        /// The armored age file whose plaintext is the seed in hexadecimal.
+        ciphertext: String,
+    },
+}
+
+impl SeedEncoding {
+    /// Encrypts a seed. `fingerprint` is the fingerprint of the seed of `material`.
+    fn encrypt<'a>(
+        recipients: impl Iterator<Item = &'a dyn age::Recipient>,
+        material: &SeedMaterial,
+        fingerprint: &SeedFingerprint,
+    ) -> Result<Self, anyhow::Error> {
+        let fingerprint = fingerprint.to_string();
+        Ok(match material {
+            SeedMaterial::Bip39 { phrase, language } => SeedEncoding::Bip39 {
+                fingerprint,
+                language: *language,
+                ciphertext: encrypt_armored(recipients, phrase.expose_secret().as_bytes())?,
+            },
+            SeedMaterial::Raw(bytes) => {
+                let hexadecimal = SecretString::new(hex::encode(bytes.expose_secret()));
+                SeedEncoding::Raw {
+                    fingerprint,
+                    ciphertext: encrypt_armored(
+                        recipients,
+                        hexadecimal.expose_secret().as_bytes(),
+                    )?,
+                }
+            }
+        })
+    }
+}
+
+impl SeedKind {
+    /// Interprets the plaintext of a stored seed of this kind.
+    fn material(self, plaintext: SecretVec<u8>) -> Result<SeedMaterial, anyhow::Error> {
+        let text = std::str::from_utf8(plaintext.expose_secret())?;
+        Ok(match self {
+            SeedKind::Bip39(language) => SeedMaterial::Bip39 {
+                phrase: SecretString::new(text.to_owned()),
+                language,
+            },
+            SeedKind::Raw => SeedMaterial::Raw(SecretVec::new(
+                hex::decode(text).map_err(|_| StoredSeedError::NotHexadecimal)?,
+            )),
+        })
+    }
+}
+
+impl StoredSeed {
+    /// Interprets an entry of the config file.
+    fn from_encoding(encoding: &SeedEncoding) -> Result<Self, error::Error> {
+        let (fingerprint, kind, ciphertext) = match encoding {
+            SeedEncoding::Bip39 {
+                fingerprint,
+                language,
+                ciphertext,
+            } => (fingerprint, SeedKind::Bip39(*language), ciphertext),
+            SeedEncoding::Raw {
+                fingerprint,
+                ciphertext,
+            } => (fingerprint, SeedKind::Raw, ciphertext),
+        };
+        Ok(Self {
+            fingerprint: fingerprint
+                .parse()
+                .map_err(|_| error::Error::InvalidKeysFile)?,
+            kind,
+            ciphertext: ciphertext.clone(),
+        })
+    }
+
+    /// Decrypts the seed.
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs: `identities` are the age identities to decrypt with.
+    ///
+    /// Outputs: the seed with its material. An error if no identity decrypts the seed, if the
+    /// plaintext is not a seed of this kind, or if the seed has another fingerprint.
+    ///
+    /// Side effects: None.
+    fn decrypt(
+        &self,
+        identities: &mut dyn Iterator<Item = &dyn age::Identity>,
+    ) -> Result<(SeedMaterial, Seed), anyhow::Error> {
+        let material = self
+            .kind
+            .material(decrypt_armored(identities, &self.ciphertext)?)?;
+        let seed = material.seed()?;
+        if seed.fingerprint() == &self.fingerprint {
+            Ok((material, seed))
+        } else {
+            Err(StoredSeedError::Mismatch.into())
+        }
+    }
 }
 
 fn encrypt_mnemonic<'a>(
@@ -378,28 +823,16 @@ fn decrypt_seed<'a>(
     identities: impl Iterator<Item = &'a dyn age::Identity>,
     ciphertext: &str,
 ) -> Result<SecretVec<u8>, anyhow::Error> {
-    let mnemonic_bytes = decrypt_armored(identities, ciphertext)?;
-    let mnemonic = std::str::from_utf8(mnemonic_bytes.expose_secret())?;
-
-    let mut seed_bytes = <Mnemonic<English>>::from_phrase(mnemonic)?.to_seed("");
-    let seed = SecretVec::new(seed_bytes.to_vec());
-    seed_bytes.zeroize();
-
-    Ok(seed)
+    Ok(SeedKind::Bip39(PhraseLanguage::English)
+        .material(decrypt_armored(identities, ciphertext)?)?
+        .seed()?
+        .into_bytes())
 }
 
 pub(crate) fn get_wallet_network<P: AsRef<Path>>(
     wallet_dir: Option<P>,
 ) -> Result<Network, anyhow::Error> {
     Ok(WalletConfig::read(wallet_dir)?.network)
-}
-
-pub(crate) fn get_wallet_seed<'a, P: AsRef<Path>>(
-    wallet_dir: Option<P>,
-    identities: impl Iterator<Item = &'a dyn age::Identity>,
-) -> Result<Option<SecretVec<u8>>, anyhow::Error> {
-    let mut config = WalletConfig::read(wallet_dir)?;
-    config.decrypt_seed(identities)
 }
 
 #[cfg(all(test, feature = "regtest_support"))]
@@ -547,6 +980,7 @@ mod tests {
 mod sapling_key_tests {
     use super::*;
     use crate::sapling_key::decode_sapling_key;
+    use bip0039::English;
     use zcash_protocol::consensus::NetworkType;
 
     const PHRASE: &str = "wine gesture someone salmon deposit fit depart marble seed chat sick \
@@ -633,6 +1067,56 @@ mod sapling_key_tests {
         assert!(decrypt(dir.path(), &age::pq::Identity::generate(), 1).is_err());
     }
 
+    /// Writes `text` into the config file after the first occurrence of `after`.
+    fn insert(dir: &Path, after: &str, text: &str) {
+        let path = dir.join(KEYS_FILE);
+        let (before, rest) = {
+            let file = fs::read_to_string(&path).unwrap();
+            let at = file.find(after).unwrap() + after.len();
+            (file[..at].to_owned(), file[at..].to_owned())
+        };
+        fs::write(&path, format!("{before}{text}{rest}")).unwrap();
+    }
+
+    #[test]
+    fn a_config_with_an_unknown_field_is_refused_and_kept() {
+        for (after, text) in [
+            ("network = \"main\"\n", "later = 1\n"),
+            ("[[sapling_extsk]]\n", "later = 1\n"),
+            ("", "[[later]]\nciphertext = \"x\"\n\n"),
+        ] {
+            let (dir, id) = wallet(Network::Main);
+            store(dir.path(), &id, 1);
+            if after.is_empty() {
+                // A table must follow the fields of the top level.
+                let path = dir.path().join(KEYS_FILE);
+                let file = fs::read_to_string(&path).unwrap();
+                fs::write(&path, format!("{file}\n{text}")).unwrap();
+            } else {
+                insert(dir.path(), after, text);
+            }
+            let before = fs::read(dir.path().join(KEYS_FILE)).unwrap();
+
+            let error = WalletConfig::read(Some(dir.path())).err().unwrap();
+            assert!(
+                matches!(
+                    error.downcast_ref::<ConfigFileError>(),
+                    Some(ConfigFileError::Parse { .. })
+                ),
+                "{error:?}"
+            );
+            assert!(
+                WalletConfig::store_sapling_key(
+                    Some(dir.path()),
+                    std::iter::once(&id.to_public() as _),
+                    &key(2),
+                )
+                .is_err()
+            );
+            assert_eq!(fs::read(dir.path().join(KEYS_FILE)).unwrap(), before);
+        }
+    }
+
     #[test]
     fn an_entry_whose_key_is_not_the_key_of_its_viewing_key_is_refused() {
         let (dir, id) = wallet(Network::Main);
@@ -712,6 +1196,7 @@ mod sapling_key_tests {
 #[cfg(test)]
 mod age_compat_tests {
     use super::*;
+    use bip0039::English;
 
     /// Test-only key. It protects nothing but the fixture below.
     const TEST_IDENTITY: &str =
@@ -805,6 +1290,322 @@ jRW+ziYGUZgR+/lTdkPqVkIYF3HD73VeQcAN6Q==
         assert_eq!(
             std::str::from_utf8(recovered.expose_secret()).unwrap(),
             phrase(),
+        );
+    }
+}
+
+#[cfg(test)]
+mod seed_tests {
+    use super::*;
+    use bip0039::{Count, English, Japanese};
+
+    /// A wallet directory, and the identity that decrypts the keys of the wallet.
+    struct Wallet {
+        dir: tempfile::TempDir,
+        id: age::pq::Identity,
+    }
+
+    fn identities(id: &age::pq::Identity) -> [Box<dyn Identity + Send + Sync>; 1] {
+        [Box::new(id.clone())]
+    }
+
+    impl Wallet {
+        fn new(own: Option<&Mnemonic<English>>) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let id = age::pq::Identity::generate();
+            let birthday = BlockHeight::from_u32(500_000);
+            match own {
+                Some(mnemonic) => WalletConfig::init_with_mnemonic(
+                    Some(dir.path()),
+                    std::iter::once(&id.to_public() as _),
+                    mnemonic,
+                    birthday,
+                    Network::Main,
+                ),
+                None => {
+                    WalletConfig::init_without_mnemonic(Some(dir.path()), birthday, Network::Main)
+                }
+            }
+            .unwrap();
+            Self { dir, id }
+        }
+
+        fn store_as(
+            &self,
+            id: &age::pq::Identity,
+            keys: &NewKeys,
+        ) -> Result<AddedKeys, anyhow::Error> {
+            WalletConfig::store_keys(
+                Some(self.dir.path()),
+                &identities(id),
+                &[&id.to_public()],
+                keys,
+            )
+        }
+
+        fn store(&self, keys: &NewKeys) -> AddedKeys {
+            self.store_as(&self.id, keys).unwrap()
+        }
+
+        fn config(&self) -> WalletConfig {
+            WalletConfig::read(Some(self.dir.path())).unwrap()
+        }
+
+        fn file(&self) -> String {
+            fs::read_to_string(self.dir.path().join(KEYS_FILE)).unwrap()
+        }
+
+        fn default_seed(&self) -> Option<SeedFingerprint> {
+            self.config()
+                .decrypt_default_seed(&identities(&self.id))
+                .unwrap()
+                .map(|seed| *seed.fingerprint())
+        }
+
+        fn holds(&self, fingerprint: &SeedFingerprint) -> bool {
+            self.config()
+                .decrypt_seed_with_fingerprint(&identities(&self.id), fingerprint)
+                .unwrap()
+                .is_some_and(|seed| seed.fingerprint() == fingerprint)
+        }
+    }
+
+    fn raw(byte: u8) -> SeedMaterial {
+        SeedMaterial::Raw(SecretVec::new(vec![byte; 32]))
+    }
+
+    fn bip39(mnemonic: &Mnemonic<English>) -> SeedMaterial {
+        SeedMaterial::Bip39 {
+            phrase: SecretString::new(mnemonic.phrase().to_owned()),
+            language: PhraseLanguage::English,
+        }
+    }
+
+    fn japanese() -> SeedMaterial {
+        SeedMaterial::Bip39 {
+            phrase: SecretString::new(
+                <Mnemonic<Japanese>>::from_entropy([3; 32])
+                    .unwrap()
+                    .phrase()
+                    .to_owned(),
+            ),
+            language: PhraseLanguage::Japanese,
+        }
+    }
+
+    fn fingerprint(material: &SeedMaterial) -> SeedFingerprint {
+        *material.seed().unwrap().fingerprint()
+    }
+
+    fn sapling(seed: u8) -> ExtendedSpendingKey {
+        ExtendedSpendingKey::master(&[seed; 32]).unwrap()
+    }
+
+    fn seeds(seeds: Vec<SeedMaterial>) -> NewKeys {
+        NewKeys {
+            seeds,
+            sapling: vec![],
+        }
+    }
+
+    #[test]
+    fn stored_seeds_are_found_by_fingerprint() {
+        let own = <Mnemonic<English>>::generate(Count::Words24);
+        let wallet = Wallet::new(Some(&own));
+        let added = wallet.store(&NewKeys {
+            seeds: vec![raw(1), japanese()],
+            sapling: vec![sapling(1)],
+        });
+        assert_eq!(
+            added,
+            AddedKeys {
+                seeds: 2,
+                sapling: 1
+            }
+        );
+
+        let all = [bip39(&own), raw(1), japanese()].map(|material| fingerprint(&material));
+        for fingerprint in &all {
+            assert!(wallet.holds(fingerprint));
+        }
+        assert!(!wallet.holds(&fingerprint(&raw(2))));
+        let decrypted = wallet
+            .config()
+            .decrypt_seeds(&identities(&wallet.id))
+            .unwrap();
+        assert!(
+            decrypted
+                .iter()
+                .map(|(_, seed)| seed.fingerprint())
+                .eq(all.iter())
+        );
+        assert_eq!(
+            wallet.config().sapling_viewing_keys(),
+            vec![sapling(1).to_diversifiable_full_viewing_key()]
+        );
+    }
+
+    #[test]
+    fn the_default_seed_is_the_own_mnemonic_or_the_first_imported_one() {
+        let own = <Mnemonic<English>>::generate(Count::Words24);
+        let wallet = Wallet::new(Some(&own));
+        wallet.store(&seeds(vec![japanese()]));
+        assert_eq!(wallet.default_seed(), Some(fingerprint(&bip39(&own))));
+
+        let wallet = Wallet::new(None);
+        assert_eq!(wallet.default_seed(), None);
+        wallet.store(&seeds(vec![raw(1)]));
+        assert_eq!(wallet.default_seed(), None);
+        wallet.store(&seeds(vec![japanese(), bip39(&own)]));
+        assert_eq!(wallet.default_seed(), Some(fingerprint(&japanese())));
+    }
+
+    #[test]
+    fn a_key_that_the_wallet_holds_is_not_stored_again() {
+        let own = <Mnemonic<English>>::generate(Count::Words24);
+        let wallet = Wallet::new(Some(&own));
+        let keys = NewKeys {
+            seeds: vec![bip39(&own), raw(1), raw(1)],
+            sapling: vec![sapling(1), sapling(1)],
+        };
+        assert_eq!(
+            wallet.store(&keys),
+            AddedKeys {
+                seeds: 1,
+                sapling: 1
+            }
+        );
+        let file = wallet.file();
+        assert_eq!(wallet.store(&keys), AddedKeys::default());
+        assert_eq!(wallet.file(), file);
+    }
+
+    #[test]
+    fn keys_are_not_stored_for_an_identity_that_does_not_decrypt_the_held_ones() {
+        let other = age::pq::Identity::generate();
+        let held = [
+            NewKeys::default(),
+            seeds(vec![raw(1)]),
+            NewKeys {
+                seeds: vec![],
+                sapling: vec![sapling(1)],
+            },
+        ];
+        for (own, held) in [
+            (
+                Some(<Mnemonic<English>>::generate(Count::Words24)),
+                &held[0],
+            ),
+            (None, &held[1]),
+            (None, &held[2]),
+        ] {
+            let wallet = Wallet::new(own.as_ref());
+            wallet.store(held);
+            let file = wallet.file();
+            assert!(wallet.store_as(&other, &seeds(vec![raw(2)])).is_err());
+            assert_eq!(wallet.file(), file);
+        }
+    }
+
+    #[test]
+    fn an_invalid_seed_stores_no_key() {
+        let wallet = Wallet::new(None);
+        let file = wallet.file();
+        let short = SeedMaterial::Raw(SecretVec::new(vec![1; 31]));
+        assert!(
+            wallet
+                .store_as(&wallet.id, &seeds(vec![raw(1), short]))
+                .is_err()
+        );
+        assert_eq!(wallet.file(), file);
+    }
+
+    #[test]
+    fn the_file_holds_a_seed_only_as_an_age_file() {
+        let wallet = Wallet::new(None);
+        let own = <Mnemonic<English>>::generate(Count::Words24);
+        wallet.store(&seeds(vec![bip39(&own), raw(0xAB)]));
+        let text = wallet.file();
+        assert!(!text.contains(own.phrase()) && !text.contains("abababab"));
+
+        let file: ConfigEncoding = toml::from_str(&text).unwrap();
+        let [
+            SeedEncoding::Bip39 {
+                fingerprint: first,
+                language: PhraseLanguage::English,
+                ciphertext: phrase,
+            },
+            SeedEncoding::Raw {
+                fingerprint: second,
+                ciphertext: hexadecimal,
+            },
+        ] = &file.seed[..]
+        else {
+            panic!("unexpected entries: {text}");
+        };
+        assert_eq!(first, &fingerprint(&bip39(&own)).to_string());
+        assert_eq!(second, &fingerprint(&raw(0xAB)).to_string());
+        let plaintext = |ciphertext| {
+            let plaintext = decrypt_armored(std::iter::once(&wallet.id as _), ciphertext).unwrap();
+            String::from_utf8(plaintext.expose_secret().clone()).unwrap()
+        };
+        assert_eq!(plaintext(phrase), own.phrase());
+        assert_eq!(plaintext(hexadecimal), "ab".repeat(32));
+    }
+
+    #[test]
+    fn the_entry_of_a_seed_names_its_kind_and_its_language() {
+        let wallet = Wallet::new(None);
+        wallet.store(&seeds(vec![japanese(), raw(1)]));
+        let file: toml::Table = toml::from_str(&wallet.file()).unwrap();
+        let entry = |index: usize, field: &str| {
+            file["seed"][index]
+                .get(field)
+                .map(|value| value.as_str().unwrap().to_owned())
+        };
+        assert_eq!(entry(0, "kind").as_deref(), Some("bip39"));
+        assert_eq!(entry(0, "language").as_deref(), Some("japanese"));
+        assert_eq!(entry(1, "kind").as_deref(), Some("raw"));
+        assert_eq!(entry(1, "language"), None);
+    }
+
+    #[test]
+    fn a_seed_entry_with_an_unknown_field_is_refused() {
+        for material in [japanese(), raw(1)] {
+            let wallet = Wallet::new(None);
+            wallet.store(&seeds(vec![material]));
+            let file = wallet.file();
+            fs::write(
+                wallet.dir.path().join(KEYS_FILE),
+                file.replace("[[seed]]\n", "[[seed]]\nlater = 1\n"),
+            )
+            .unwrap();
+            assert!(WalletConfig::read(Some(wallet.dir.path())).is_err());
+        }
+    }
+
+    #[test]
+    fn a_seed_that_does_not_match_its_entry_is_refused() {
+        let wallet = Wallet::new(None);
+        wallet.store(&seeds(vec![raw(1)]));
+        let (right, wrong) = (fingerprint(&raw(1)), fingerprint(&raw(2)));
+        let file = wallet.file();
+        fs::write(
+            wallet.dir.path().join(KEYS_FILE),
+            file.replace(&right.to_string(), &wrong.to_string()),
+        )
+        .unwrap();
+        assert!(
+            wallet
+                .config()
+                .decrypt_seed_with_fingerprint(&identities(&wallet.id), &wrong)
+                .is_err()
+        );
+        assert!(
+            wallet
+                .config()
+                .decrypt_seeds(&identities(&wallet.id))
+                .is_err()
         );
     }
 }

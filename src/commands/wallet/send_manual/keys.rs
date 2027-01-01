@@ -3,10 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use sapling::zip32::DiversifiableFullViewingKey;
-use secrecy::{ExposeSecret as _, SecretVec};
-use transparent::builder::{
-    NoPqKeys, PqInputInfo, PqSigner, PqSigningOutcome, PqSigningRequest, TransparentSigningSet,
-};
+use transparent::builder::{PqInputInfo, TransparentSigningSet};
 use uuid::Uuid;
 use zcash_client_backend::{
     data_api::{Account as _, WalletRead},
@@ -18,19 +15,23 @@ use zcash_keys::{
     keys::{
         UnifiedFullViewingKey,
         transparent::{NonHardenedChildIndex, TransparentKeyScope},
-        zip273::{SeedSigner, public_key_receiver},
+        zip273::public_key_receiver,
     },
 };
 use zcash_protocol::{consensus::Parameters, value::Zatoshis};
 use zcash_script::script;
 
 use super::{
-    error::{PqSignerError, SendManualError},
+    error::SendManualError,
     resolve::{InputSpend, ResolvedInput},
     spelling::{InputRef, OutputPool},
 };
-use crate::spend_authority::{
-    KeyStore, SpendAuthority, SpendAuthorityError, imported_sapling_viewing_key,
+use crate::{
+    pq_keys::PqKeys,
+    spend_authority::{
+        KeyStore, SpendAuthority, SpendAuthorityError, imported_sapling_viewing_key,
+        seed_derivation,
+    },
 };
 
 /// What the builder needs to add each input, apart from secret keys.
@@ -49,8 +50,8 @@ pub(crate) struct SpendData {
 /// Sapling viewing keys of the spending keys that the user imported.
 ///
 /// Outputs: the spend data. Errors: [`SendManualError::AccountWithoutKey`] when an input's
-/// account has no full viewing key, or when the account is not derived from a seed and the
-/// input is not a Sapling note of one of `sapling_viewing_keys`;
+/// account has no full viewing key, or when neither a seed nor one of `sapling_viewing_keys` can
+/// spend the input;
 /// [`SendManualError::UnsupportedTransparentInput`] for a legacy coin at an address that the
 /// wallet did not derive as P2PKH; [`SendManualError::PqKeyNotRegistered`] for a PQ coin whose
 /// receiver has no registered public key; a wallet error.
@@ -80,7 +81,7 @@ where
         let has_imported_key = matches!(input.spend, InputSpend::Sapling { .. })
             && imported_sapling_viewing_key(&account)
                 .is_some_and(|key| sapling_viewing_keys.contains(key));
-        if account.source().key_derivation().is_none() && !has_imported_key {
+        if seed_derivation(&account).is_none() && !has_imported_key {
             return Err(without_key());
         }
         let ufvk = &*data
@@ -137,22 +138,6 @@ where
     Ok(data)
 }
 
-/// The signer of the post-quantum inputs. It holds the wallet's seed only if the transaction
-/// has such an input.
-#[derive(Default)]
-pub(crate) struct PqKeys(Option<SeedSigner>);
-
-impl PqSigner for PqKeys {
-    type Error = PqSignerError;
-
-    fn sign(&self, requests: &[PqSigningRequest]) -> Result<PqSigningOutcome, Self::Error> {
-        match &self.0 {
-            Some(signer) => signer.sign(requests),
-            None => NoPqKeys.sign(requests).map_err(|never| match never {}),
-        }
-    }
-}
-
 /// The secret keys that sign every input of a transaction.
 pub(crate) struct SigningKeys {
     pub(crate) transparent: TransparentSigningSet,
@@ -174,11 +159,11 @@ pub(crate) struct SigningKeys {
 /// Sapling keys include the internal key of each account, for change notes. The Orchard keys
 /// also sign Ironwood spends. Errors: [`SendManualError::AccountWithoutKey`] or
 /// [`SendManualError::ChangeAccountWithoutKey`] when `store` has no key for an account;
-/// [`SendManualError::WalletWithoutSeed`] when an account is derived from a seed and `store`
-/// has none; [`SendManualError::SeedMismatch`] or
-/// [`SendManualError::ChangeAccountSeedMismatch`] when an account is derived from another
-/// seed; [`SendManualError::InvalidSeed`] when the seed is not a ZIP 32 seed;
-/// [`SendManualError::SpendingKeyDerivation`] and [`SendManualError::KeyDerivation`] when a
+/// [`SendManualError::SeedNotHeld`] or [`SendManualError::ChangeAccountSeedNotHeld`] when an
+/// account is derived from a seed that `store` does not hold;
+/// [`SendManualError::ViewingKeyMismatch`] when the seed of an account does not derive the
+/// viewing key of the account; [`SendManualError::InvalidSeed`] when a seed cannot derive
+/// post-quantum keys; [`SendManualError::SpendingKeyDerivation`] and [`SendManualError::KeyDerivation`] when a
 /// key cannot be derived; a wallet error. The errors that name a change account are for a
 /// `change_signer` that owns no input.
 ///
@@ -230,16 +215,17 @@ where
         let authority = store
             .authority(params, &account)
             .map_err(|error| match error {
-                SpendAuthorityError::ViewOnly => without_key(),
-                SpendAuthorityError::WalletWithoutSeed => SendManualError::WalletWithoutSeed,
-                SpendAuthorityError::SeedMismatch => match first_input {
-                    Some(input) => SendManualError::SeedMismatch {
+                SpendAuthorityError::ViewOnly | SpendAuthorityError::LegacyAddress => without_key(),
+                SpendAuthorityError::SeedNotHeld => match first_input {
+                    Some(input) => SendManualError::SeedNotHeld {
                         input: input.clone(),
                         account: uuid,
                     },
-                    None => SendManualError::ChangeAccountSeedMismatch { account: uuid },
+                    None => SendManualError::ChangeAccountSeedNotHeld { account: uuid },
                 },
-                SpendAuthorityError::InvalidSeed => SendManualError::InvalidSeed,
+                SpendAuthorityError::ViewingKeyMismatch => {
+                    SendManualError::ViewingKeyMismatch { account: uuid }
+                }
                 SpendAuthorityError::Derivation(cause) => SendManualError::SpendingKeyDerivation {
                     account: uuid,
                     cause,
@@ -273,15 +259,9 @@ where
             let SpendAuthority::Seed { seed, .. } = &authority else {
                 return Err(without_key());
             };
-            let mut signer = match keys.pq.0.take() {
-                Some(signer) => signer,
-                None => SeedSigner::new(SecretVec::new(seed.expose_secret().clone()))
-                    .map_err(|_| SendManualError::InvalidSeed)?,
-            };
-            for (public_key, origin) in db.get_pq_spending_key_origins(account_id)? {
-                signer.register(origin, public_key);
-            }
-            keys.pq = PqKeys(Some(signer));
+            keys.pq
+                .register(seed, db.get_pq_spending_key_origins(account_id)?)
+                .map_err(|_| SendManualError::InvalidSeed { account: uuid })?;
         }
     }
     Ok(keys)

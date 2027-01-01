@@ -231,15 +231,12 @@ pub(crate) enum SeedError {
     /// The selected wallet account is not derived from a seed.
     #[error("the selected wallet account is not derived from a seed")]
     AccountWithoutSeed,
-    /// The wallet holds no seed.
-    #[error("the wallet holds no seed")]
-    WalletWithoutSeed,
-    /// The seed of the wallet is not the seed of the selected wallet account.
-    #[error("the wallet seed is not the seed of the selected wallet account")]
-    SeedAccountMismatch,
+    /// The wallet does not hold the seed of the selected wallet account.
+    #[error("the wallet does not hold the seed of the selected wallet account")]
+    SeedNotHeld,
 }
 
-/// The seed of a Testnet or regtest wallet, checked against the selected wallet account.
+/// The seed of the selected wallet account of a Testnet or regtest wallet.
 struct WalletSeed {
     network: Network,
     /// The ZIP 32 account index of the selected wallet account.
@@ -294,8 +291,7 @@ fn load_seed_account(
 /// with the age identity file `identity`.
 ///
 /// The single-key commands and the multisig commands both use this function, so that one
-/// place holds the check of the seed against the account. [`load_seed_account`] holds the
-/// Mainnet refusal.
+/// place finds the seed of the account. [`load_seed_account`] holds the Mainnet refusal.
 fn load_wallet_seed(
     account: Option<Uuid>,
     identity: &str,
@@ -307,14 +303,11 @@ fn load_wallet_seed(
         account,
         fingerprint,
     } = load_seed_account(account, wallet_dir, allow_mainnet)?;
-    let mut config = WalletConfig::read(wallet_dir)?;
     let identities = age::IdentityFile::from_file(identity.to_owned())?.into_identities()?;
-    let seed = config
-        .decrypt_seed(identities.iter().map(|identity| identity.as_ref() as _))?
-        .ok_or(SeedError::WalletWithoutSeed)?;
-    if SeedFingerprint::from_seed(seed.expose_secret()) != Some(fingerprint) {
-        return Err(SeedError::SeedAccountMismatch.into());
-    }
+    let seed = WalletConfig::read(wallet_dir)?
+        .decrypt_seed_with_fingerprint(&identities, &fingerprint)?
+        .ok_or(SeedError::SeedNotHeld)?
+        .into_bytes();
     Ok(WalletSeed {
         network,
         account,
@@ -1002,6 +995,7 @@ fn ensure_test_network(network: Network) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{self, DiskWallet};
     use transparent::bundle::TxOut;
 
     fn test_transfer(dir: &Path) -> Transfer {
@@ -1289,6 +1283,31 @@ mod tests {
         assert!(check_broadcast_target(Network::Test, &info, BlockHeight::from_u32(0)).is_ok());
         info.consensus_branch_id = "77190ad9".into();
         assert!(check_broadcast_target(Network::Test, &info, BlockHeight::from_u32(0)).is_err());
+    }
+
+    #[test]
+    fn the_seed_of_a_bonsai_command_is_the_one_that_the_account_records() {
+        let wallet = DiskWallet::new(Network::Test, None);
+        wallet.store_seeds(&[&testing::seed(1), &testing::seed(2)]);
+        let load = |account: &zcash_client_sqlite::wallet::Account| {
+            load_wallet_seed(
+                Some(account.id().expose_uuid()),
+                &wallet.identity(),
+                Some(&wallet.dir()),
+                false,
+            )
+        };
+        for byte in [1, 2] {
+            let account = wallet.import_account_of(&testing::seed(byte), 3);
+            let loaded = load(&account).unwrap();
+            assert_eq!(loaded.seed.expose_secret(), &vec![byte; 32]);
+            assert_eq!(loaded.account, AccountId::try_from(3).unwrap());
+        }
+        let account = wallet.import_account_of(&testing::seed(3), 0);
+        assert_eq!(
+            load(&account).err().unwrap().downcast_ref::<SeedError>(),
+            Some(&SeedError::SeedNotHeld)
+        );
     }
 
     #[test]

@@ -7,7 +7,7 @@ use clap::Args;
 use secrecy::ExposeSecret;
 use zcash_keys::keys::transparent::zip48;
 
-use crate::config::WalletConfig;
+use crate::{config::WalletConfig, seed::Seed};
 
 // Options accepted for the `zip48 verify-account` command
 #[derive(Debug, Args)]
@@ -24,14 +24,14 @@ pub(crate) struct Command {
     #[clap(long)]
     required: u8,
 
-    /// age identity file to decrypt the mnemonic phrase with
+    /// age identity file to decrypt the seeds of the wallet with
     #[arg(short, long)]
     identity: String,
 }
 
 impl Command {
     pub(crate) fn run(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
-        let mut config = WalletConfig::read(wallet_dir.as_ref())?;
+        let config = WalletConfig::read(wallet_dir.as_ref())?;
         let params = config.network();
 
         let key_info_vector = fs::read_to_string(&self.key_info)?;
@@ -59,26 +59,63 @@ impl Command {
         }
         println!();
 
-        // Decrypt the mnemonic to access the seed.
         let identities = age::IdentityFile::from_file(self.identity)?.into_identities()?;
-        let seed = config
-            .decrypt_seed(identities.iter().map(|i| i.as_ref() as _))
-            .context("Failed to decrypt wallet seed phrase")?
-            .ok_or(anyhow!(
-                "Seed must be present to enable generating a new account"
-            ))?;
+        let seeds = config
+            .decrypt_seeds(&identities)
+            .context("Failed to decrypt the seeds of the wallet")?
+            .into_iter()
+            .map(|(_, seed)| seed)
+            .collect::<Vec<_>>();
+        if seeds.is_empty() {
+            return Err(anyhow!("Seed must be present to verify a ZIP 48 account"));
+        }
 
-        let privkey = fvk
-            .derive_matching_account_priv_key(seed.expose_secret())
-            .map_err(|e| anyhow!("Failed to derive privkey from seed: {e}"))?;
-
-        match privkey {
-            None => println!("WARNING: This wallet is not a participant in the ZIP 48 account!"),
-            Some(_) => {
-                println!("This wallet is a participant in the ZIP 48 account.");
-            }
+        if is_participant(&fvk, &seeds)? {
+            println!("This wallet is a participant in the ZIP 48 account.");
+        } else {
+            println!("WARNING: This wallet is not a participant in the ZIP 48 account!");
         }
 
         Ok(())
+    }
+}
+
+/// Returns whether one of `seeds` derives a key of the ZIP 48 account that `fvk` views.
+fn is_participant(fvk: &zip48::FullViewingKey, seeds: &[Seed]) -> anyhow::Result<bool> {
+    seeds
+        .iter()
+        .map(|seed| {
+            fvk.derive_matching_account_priv_key(seed.bytes().expose_secret())
+                .map(|key| key.is_some())
+                .map_err(|e| anyhow!("Failed to derive privkey from seed: {e}"))
+        })
+        .try_fold(false, |any, found| Ok(any || found?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::{data::Network, testing};
+
+    #[test]
+    fn a_wallet_is_a_participant_if_any_of_its_seeds_is() {
+        let key = |byte| {
+            zip48::AccountPrivKey::from_seed(
+                &Network::Test,
+                testing::seed(byte).bytes().expose_secret(),
+                zip32::AccountId::ZERO,
+            )
+            .unwrap()
+            .to_account_pubkey()
+        };
+        let fvk = zip48::FullViewingKey::standard(NonZeroU8::MIN, vec![key(1), key(2)]).unwrap();
+        let participates = |bytes: &[u8]| {
+            let seeds: Vec<_> = bytes.iter().map(|byte| testing::seed(*byte)).collect();
+            is_participant(&fvk, &seeds).unwrap()
+        };
+        assert!(participates(&[1]));
+        assert!(participates(&[3, 2]));
+        assert!(!participates(&[3, 4]));
     }
 }

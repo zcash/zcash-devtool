@@ -4,7 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-use age::secrecy::ExposeSecret;
+use age::secrecy::{ExposeSecret, SecretString};
 
 use super::private_file::create_private_file;
 
@@ -43,6 +43,36 @@ pub(crate) fn recipients_for_identity_file(
     f.flush()?;
 
     Ok(vec![Box::new(recipient)])
+}
+
+/// One identity of an age identity file, and the recipients to which it corresponds.
+pub(crate) struct FileIdentity {
+    pub(crate) identities: Vec<Box<dyn age::Identity + Send + Sync>>,
+    pub(crate) recipients: Vec<Box<dyn age::Recipient + Send>>,
+}
+
+/// Reads each identity of an age identity file together with its recipients.
+///
+/// - Preconditions: none.
+/// - Inputs: `path` is the path of the identity file.
+/// - Outputs: the identities in the order of the file, or an error if the file cannot be read or
+///   parsed.
+/// - Side effects: none.
+pub(crate) fn file_identities(path: &str) -> Result<Vec<FileIdentity>, anyhow::Error> {
+    // This error names the line that age cannot parse.
+    age::IdentityFile::from_file(path.to_owned())?;
+    let text = SecretString::from(fs::read_to_string(path)?);
+    text.expose_secret()
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            let file = || age::IdentityFile::from_buffer(line.as_bytes());
+            Ok(FileIdentity {
+                recipients: file()?.to_recipients()?,
+                identities: file()?.into_identities()?,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

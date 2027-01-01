@@ -1,34 +1,225 @@
-//! Shared pipeline for the `init-zewif` and `import-zewif` commands.
+//! The steps that the `init-zewif` and `import-zewif` commands have in common.
 //!
-//! In this iteration, imports are strictly view-only: the document handed to
-//! the importer never carries a secret store, and every account's purpose is
-//! normalized to `ViewOnly`, so the wallet database cannot record spending
-//! capability that devtool does not hold. Spending imports await a multi-seed
-//! keystore.
+//! An import with `--view-only` leaves the secret store of the document unread, and every account
+//! becomes view-only. An import with `--identity` first stores keys in the wallet config, and then
+//! adds the accounts. The wallet database therefore marks an account as spending only if the
+//! config holds its key.
+
+#[cfg(test)]
+mod fixtures;
+#[cfg(test)]
+mod key_tests;
+mod secrets;
 
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 
+use age::Identity;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use tonic::transport::Channel;
 
 use transparent::address::TransparentAddress;
 use zcash_client_backend::{
-    data_api::{WalletRead, WalletWrite, chain::ChainState},
+    data_api::{Account as _, WalletRead, WalletWrite, chain::ChainState},
     proto::service::{self, compact_tx_streamer_client::CompactTxStreamerClient},
 };
 use zcash_client_sqlite::{
     AccountUuid, WalletDb,
     error::SqliteClientError,
     util::SystemClock,
-    zewif::{DiscardSecrets, ZewifImportError, ZewifImportReport},
+    wallet::Account,
+    zewif::{SecretSink, ZewifImportError, ZewifImportReport},
 };
 use zcash_keys::address::TransparentReceiver;
 use zcash_protocol::{
     consensus::{BlockHeight, NetworkType, NetworkUpgrade, Parameters},
     zip315,
 };
+
+use crate::{
+    config::{AddedKeys, WalletConfig},
+    helpers::identity::{file_identities, recipients_for_identity_file},
+};
+use secrets::{
+    ImportMethod, ImportPlan, OmittedKeys, Position, accounts, decrypt_secrets, plan_import,
+};
+
+/// The options that select the keys to import.
+#[derive(Debug, clap::Args)]
+#[group(required = true, multiple = false)]
+pub(crate) struct KeyOptions {
+    /// Import no spending keys. Every account becomes view-only, and the keys in the ZeWIF file
+    /// are neither decrypted nor stored
+    #[arg(long)]
+    view_only: bool,
+
+    /// Import the seeds and the Sapling spending keys of the ZeWIF file. This age identity file
+    /// decrypts the keys in the ZeWIF file, and the wallet encrypts them to it
+    #[arg(short, long)]
+    identity: Option<String>,
+}
+
+impl KeyOptions {
+    /// Returns an error if the user gave the path of an identity file that does not exist.
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs: None.
+    ///
+    /// Outputs: [`MissingIdentityFile`] if the file does not exist. An error if its directory
+    /// cannot be read.
+    ///
+    /// Side effects: None.
+    pub(crate) fn require_identity_file(&self) -> anyhow::Result<()> {
+        match &self.identity {
+            Some(identity) if !std::fs::exists(identity)? => {
+                Err(MissingIdentityFile(identity.clone()).into())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Chooses what the import takes from a document.
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs: `params` is the network of the wallet; `document` is the document.
+    ///
+    /// Outputs: the plan. [`secrets::SecretsError`] if the document lacks keys although the user asked for
+    /// them, if the identity file does not decrypt them, or if [`plan_import`] refuses them.
+    /// [`MissingIdentityFile`] if the keys are encrypted and the identity file does not exist. An
+    /// error if the identity file cannot be read.
+    ///
+    /// Side effects: None.
+    pub(crate) fn plan<P: Parameters>(
+        &self,
+        params: &P,
+        document: &::zewif::Zewif,
+    ) -> anyhow::Result<ImportPlan> {
+        let Some(identity) = &self.identity else {
+            return Ok(plan_import(params, document, None)?);
+        };
+        let identities = if std::fs::exists(identity)? {
+            identities_of(identity)?
+        } else if matches!(document.secrets(), Some(::zewif::Secrets::Encrypted(_))) {
+            return Err(MissingIdentityFile(identity.clone()).into());
+        } else {
+            vec![]
+        };
+        let store = decrypt_secrets(document, &identities)?;
+        Ok(plan_import(params, document, Some(&store))?)
+    }
+
+    /// Stores the keys of a plan in the config of a wallet.
+    ///
+    /// Preconditions: the wallet has a config. [`KeyOptions::plan`] returned `plan`.
+    ///
+    /// Inputs: `wallet_dir` is the wallet directory, or `None` for the default directory; `plan`
+    /// is the plan.
+    ///
+    /// Outputs: the numbers of keys that the wallet did not hold before. An error if the identity
+    /// file does not decrypt the keys that the wallet holds, or if a file cannot be read or
+    /// written.
+    ///
+    /// Side effects: creates the identity file if it does not exist. Replaces the wallet config
+    /// if the wallet lacks a key of the plan. Does nothing for an import without keys.
+    pub(crate) fn store(
+        &self,
+        wallet_dir: Option<&String>,
+        plan: &ImportPlan,
+    ) -> anyhow::Result<AddedKeys> {
+        let Some(identity) = &self.identity else {
+            return Ok(AddedKeys::default());
+        };
+        // Creates the identity file if it does not exist.
+        recipients_for_identity_file(identity.clone(), "the keys of the wallet")?;
+        let file = file_identities(identity)?;
+        let recipients = WalletConfig::read(wallet_dir)?.recipients_for_new_keys(&file);
+        WalletConfig::store_keys(
+            wallet_dir,
+            &identities_of(identity)?,
+            &recipients,
+            &plan.keys,
+        )
+    }
+}
+
+/// Reads an age identity file.
+fn identities_of(path: &str) -> anyhow::Result<Vec<Box<dyn Identity + Send + Sync>>> {
+    Ok(age::IdentityFile::from_file(path.to_owned())?.into_identities()?)
+}
+
+/// The user gave the path of an identity file that does not exist.
+#[derive(Debug, thiserror::Error)]
+#[error("the identity file {0} does not exist")]
+pub(crate) struct MissingIdentityFile(String);
+
+/// The importer returned a key that the import did not store in the wallet config.
+#[derive(Debug, thiserror::Error)]
+#[error("the importer returned a key that the wallet config does not hold")]
+pub(crate) struct KeyNotStored;
+
+/// Receives the keys that the importer finds in a prepared document, which the wallet config
+/// already holds.
+struct StoredKeys<'a>(&'a ImportPlan);
+
+impl SecretSink for StoredKeys<'_> {
+    type Error = KeyNotStored;
+
+    fn store_seed(&mut self, entry: &::zewif::SeedEntry) -> Result<(), KeyNotStored> {
+        self.0
+            .secrets
+            .as_ref()
+            .is_some_and(|store| store.seeds().contains(entry))
+            .then_some(())
+            .ok_or(KeyNotStored)
+    }
+
+    fn store_transparent_key(
+        &mut self,
+        _: &::zewif::TransparentKeyEntry,
+    ) -> Result<(), KeyNotStored> {
+        Err(KeyNotStored)
+    }
+
+    fn store_sapling_key(&mut self, _: &::zewif::SaplingKeyEntry) -> Result<(), KeyNotStored> {
+        Err(KeyNotStored)
+    }
+
+    fn store_sprout_key(&mut self, _: &::zewif::SproutKeyEntry) -> Result<(), KeyNotStored> {
+        Err(KeyNotStored)
+    }
+
+    fn store_unified_key(&mut self, _: &::zewif::UnifiedKeyEntry) -> Result<(), KeyNotStored> {
+        Err(KeyNotStored)
+    }
+}
+
+/// An account of a document that has a viewing key in common with an account of the wallet.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct KnownAccount {
+    /// The name in the document.
+    document: String,
+    /// The name in the wallet.
+    wallet: String,
+    id: AccountUuid,
+}
+
+impl fmt::Display for KnownAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            document,
+            wallet,
+            id,
+        } = self;
+        let id = id.expose_uuid();
+        write!(
+            f,
+            "'{document}' in the file, '{wallet}' ({id}) in the wallet"
+        )
+    }
+}
 
 /// Errors produced by the ZeWIF import commands.
 #[derive(Debug)]
@@ -57,7 +248,11 @@ pub(crate) enum ZewifCommandError {
     /// The server returned a tree state that could not be interpreted.
     InvalidTreeState(std::io::Error),
     /// The importer rejected the document.
-    Import(ZewifImportError<std::convert::Infallible>),
+    Import(ZewifImportError<KeyNotStored>),
+    /// The wallet database cannot be read.
+    ReadWallet(SqliteClientError),
+    /// The wallet already has accounts of the document.
+    KnownAccounts(Vec<KnownAccount>),
     /// The accounts were imported, but the wallet database did not accept their standalone
     /// transparent keys.
     RegisterKeys(SqliteClientError),
@@ -91,6 +286,17 @@ impl fmt::Display for ZewifCommandError {
                 write!(f, "Invalid tree state received from server: {e}")
             }
             ZewifCommandError::Import(e) => write!(f, "ZeWIF import failed: {e}"),
+            ZewifCommandError::ReadWallet(e) => write!(f, "Cannot read the wallet: {e}"),
+            ZewifCommandError::KnownAccounts(known) => {
+                write!(
+                    f,
+                    "The wallet already has these accounts of the ZeWIF file, or accounts that \
+                     have a part of their viewing keys:"
+                )?;
+                known
+                    .iter()
+                    .try_for_each(|known| write!(f, "\n  - {known}"))
+            }
             ZewifCommandError::RegisterKeys(e) => write!(
                 f,
                 "The accounts were imported, but their standalone transparent keys were not \
@@ -120,11 +326,13 @@ impl std::error::Error for ZewifCommandError {
             ZewifCommandError::Rpc(e) => Some(e),
             ZewifCommandError::InvalidTreeState(e) => Some(e),
             ZewifCommandError::Import(e) => Some(e),
+            ZewifCommandError::ReadWallet(e) => Some(e),
             ZewifCommandError::RegisterKeys(e) => Some(e),
             ZewifCommandError::NoWallets
             | ZewifCommandError::NoAccounts
             | ZewifCommandError::NetworkMismatch { .. }
             | ZewifCommandError::SaplingActivationUnknown
+            | ZewifCommandError::KnownAccounts(_)
             | ZewifCommandError::UnexpectedReport
             | ZewifCommandError::NothingImported { .. } => None,
         }
@@ -208,6 +416,51 @@ pub(crate) fn check_document<P: Parameters>(
         })
 }
 
+/// Returns an error if a wallet already has an account of a document.
+///
+/// Call this function before the keys of the document are stored. The importer refuses most such
+/// accounts later. It adds keys to an existing account if the account of the document has more of
+/// them, and then leaves the account view-only.
+///
+/// Preconditions: [`KeyOptions::plan`] returned `plan` for `document`.
+///
+/// Inputs: `db` is the wallet database; `document` is the document; `plan` is the plan.
+///
+/// Outputs: [`ZewifCommandError::KnownAccounts`] with each account of the document that has an item
+/// of its viewing key in common with an account of the wallet. [`ZewifCommandError::ReadWallet`] if
+/// the database cannot be read.
+///
+/// Side effects: None.
+pub(crate) fn refuse_known_accounts<DbT>(
+    db: &DbT,
+    document: &::zewif::Zewif,
+    plan: &ImportPlan,
+) -> Result<(), ZewifCommandError>
+where
+    DbT: WalletRead<AccountId = AccountUuid, Account = Account, Error = SqliteClientError>,
+{
+    let known = accounts(document)
+        .filter_map(|(position, account)| Some((account, plan.methods.get(&position)?.ufvk()?)))
+        .filter_map(|(account, ufvk)| {
+            db.get_account_for_ufvk(&ufvk)
+                .map(|known| {
+                    known.map(|known| KnownAccount {
+                        document: account.name().to_owned(),
+                        wallet: known.name().unwrap_or_default().to_owned(),
+                        id: known.id(),
+                    })
+                })
+                .transpose()
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(ZewifCommandError::ReadWallet)?;
+    if known.is_empty() {
+        Ok(())
+    } else {
+        Err(ZewifCommandError::KnownAccounts(known))
+    }
+}
+
 /// The chain state to attach to an account whose document birthday lacked
 /// one, keyed in [`BirthdayEnrichments`] by (wallet index, account index).
 pub(crate) struct AccountEnrichment {
@@ -231,16 +484,27 @@ pub(crate) struct DocumentEnrichments {
     pub(crate) tx_mined_heights: HashMap<::zewif::TxId, BlockHeight>,
 }
 
-/// Rebuilds `document` for a view-only import.
+/// Makes the document that the importer gets.
 ///
-/// The result carries no secret store (an encrypted store is dropped without
-/// being decrypted), and every account's purpose is set to `ViewOnly`, so the
-/// importer cannot record spending capability the wallet does not hold.
-/// Accounts and transactions with entries in `enrichments` additionally
-/// receive the fetched birthday chain states and resolved mined heights.
-/// Address books and extensions are carried through unchanged.
+/// The importer ignores the purpose of an account that it derives from a seed. For any other
+/// account, the wallet records the purpose that this function sets.
+///
+/// Preconditions: [`KeyOptions::plan`] returned `plan` for `document`.
+///
+/// Inputs: `document` is the document; `plan` is the plan; `enrichments` is what the server added.
+///
+/// Outputs: the document, with these changes:
+///
+/// - The secret store has only the seeds of the plan. An import without keys has none.
+/// - An account with only a Sapling viewing key is `Spending` if the wallet can spend from it after
+///   the import. Every other account is `ViewOnly`.
+/// - An account does not record a derivation that the importer would follow to another account.
+/// - Accounts and transactions have the birthdays and the mined heights of `enrichments`.
+///
+/// Side effects: None.
 pub(crate) fn prepare_document(
     document: &::zewif::Zewif,
+    plan: &ImportPlan,
     enrichments: &DocumentEnrichments,
 ) -> ::zewif::Zewif {
     let mut out = ::zewif::Zewif::new(
@@ -253,6 +517,17 @@ pub(crate) fn prepare_document(
         for (a, account) in wallet.accounts().iter().enumerate() {
             let mut account = account.clone();
             account.set_purpose(::zewif::AccountPurpose::ViewOnly);
+            if let Some(ImportMethod::SaplingOnly {
+                omit_derivation, ..
+            }) = plan.methods.get(&(w, a))
+            {
+                if plan.spendable.contains(&(w, a)) {
+                    account.set_purpose(::zewif::AccountPurpose::Spending);
+                }
+                if *omit_derivation {
+                    account.set_key_source(::zewif::KeySource::Imported);
+                }
+            }
             if let Some(enrichment) = enrichments.birthdays.get(&(w, a)) {
                 account.set_birthday_chain_state(enrichment.chain_state.clone());
                 account.set_recover_until_height(::zewif::BlockHeight::from(u32::from(
@@ -290,6 +565,9 @@ pub(crate) fn prepare_document(
         out.set_embedded_schema(schema);
     }
     *out.extensions_mut() = document.extensions().clone();
+    if let Some(seeds) = &plan.secrets {
+        out.set_secrets(::zewif::Secrets::Plain(seeds.clone()));
+    }
     out
 }
 
@@ -570,34 +848,33 @@ fn print_report(report: &ZewifImportReport) {
     }
 }
 
+/// An account of a document with its position and its identifier in the wallet.
+type PairedAccount<'a> = (Position, &'a ::zewif::Account, AccountUuid);
+
 /// Pairs each imported account of a document with its identifier in the wallet.
 ///
 /// The names of accounts cannot identify them, because a ZeWIF document can contain accounts
 /// with empty and with equal names.
 ///
-/// - Preconditions: `report` describes the import of `document`, and `document` contains no
-///   secret store. Without one, the importer imports exactly the accounts that have a unified
-///   or a Sapling viewing key.
-/// - Inputs: the document, and the report of its import. The report lists the imported
+/// - Preconditions: `report` describes the import of `document`, which [`prepare_document`] made
+///   according to `plan`.
+/// - Inputs: the document, the plan, and the report of the import. The report lists the imported
 ///   accounts in the order of the document.
 /// - Outputs: the imported accounts, in the order of the document. Returns
 ///   [`ZewifCommandError::UnexpectedReport`] if the number or the names of the accounts in
-///   the report differ from those in the document.
+///   the report differ from those that the plan imports.
 /// - Side effects: none.
 fn imported_accounts<'a>(
     document: &'a ::zewif::Zewif,
+    plan: &ImportPlan,
     report: &ZewifImportReport,
-) -> Result<Vec<(&'a ::zewif::Account, AccountUuid)>, ZewifCommandError> {
-    let importable = document
-        .wallets()
-        .iter()
-        .flat_map(|wallet| wallet.accounts())
-        .filter(|account| match account.viewing_key() {
-            ::zewif::AccountViewingKey::Ufvk(_) | ::zewif::AccountViewingKey::SaplingExtFvk(_) => {
-                true
-            }
-            ::zewif::AccountViewingKey::SproutViewingKey(_)
-            | ::zewif::AccountViewingKey::TransparentAddressSet => false,
+) -> Result<Vec<PairedAccount<'a>>, ZewifCommandError> {
+    let importable = accounts(document)
+        .filter(|(position, _)| {
+            !matches!(
+                plan.methods.get(position),
+                None | Some(ImportMethod::Skipped)
+            )
         })
         .collect::<Vec<_>>();
     if importable.len() != report.imported_accounts.len() {
@@ -606,9 +883,9 @@ fn imported_accounts<'a>(
     importable
         .into_iter()
         .zip(&report.imported_accounts)
-        .map(|(account, imported)| {
+        .map(|((position, account), imported)| {
             (account.name() == imported.name)
-                .then_some((account, imported.account_uuid))
+                .then_some((position, account, imported.account_uuid))
                 .ok_or(ZewifCommandError::UnexpectedReport)
         })
         .collect()
@@ -648,7 +925,7 @@ struct WatchRegistration {
 /// - Side effects: creates the address rows, and marks the addresses as exposed.
 fn register_watch_pubkeys<DbT>(
     wdb: &mut DbT,
-    accounts: &[(&::zewif::Account, AccountUuid)],
+    accounts: &[PairedAccount<'_>],
     exposure_height: BlockHeight,
 ) -> Result<WatchRegistration, SqliteClientError>
 where
@@ -664,7 +941,7 @@ where
     }
 
     let mut result = WatchRegistration::default();
-    for (account, account_uuid) in accounts {
+    for (_, account, account_uuid) in accounts {
         let derived = wdb.get_transparent_receivers(*account_uuid, true, false)?;
 
         let mut pubkeys = Vec::new();
@@ -737,10 +1014,84 @@ fn print_watch_registration(registration: &WatchRegistration) {
     }
 }
 
+/// What an import did with the spending keys of a document.
+#[derive(Debug, Default)]
+struct KeyReport {
+    /// The names and the identifiers of the accounts from which the wallet can spend.
+    spendable: Vec<(String, AccountUuid)>,
+    /// The names of the accounts that the document marks as spending, and from which the wallet
+    /// cannot spend.
+    unspendable: Vec<String>,
+    omitted: OmittedKeys,
+}
+
+/// Describes what an import did with the spending keys of a document.
+///
+/// Preconditions: None.
+///
+/// Inputs: `report` is the report; `added` are the numbers of keys that the wallet did not hold
+/// before.
+///
+/// Outputs: lines for the user, with a `WARNING:` line for each kind of key that the import left
+/// out, and for each account of [`KeyReport::unspendable`].
+///
+/// Side effects: None.
+fn key_report_lines(report: &KeyReport, added: &AddedKeys) -> Vec<String> {
+    let OmittedKeys {
+        transparent,
+        sapling,
+        sprout,
+        unified,
+    } = report.omitted;
+    let stored = format!(
+        "Stored {} new seed(s) and {} new Sapling spending key(s)",
+        added.seeds, added.sapling
+    );
+    let spendable = report.spendable.iter().map(|(name, id)| {
+        let id = id.expose_uuid();
+        format!("  - '{name}' ({id})")
+    });
+    let unspendable = report.unspendable.iter().map(|name| {
+        format!(
+            "WARNING: the ZeWIF file marks account '{name}' as spending, but this wallet cannot \
+             spend from it"
+        )
+    });
+    let omitted = [
+        (transparent, "standalone transparent spending key(s)"),
+        (
+            sapling,
+            "Sapling spending key(s) that belong to no imported account",
+        ),
+        (sprout, "Sprout spending key(s)"),
+        (unified, "unified spending key(s)"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, kind)| format!("WARNING: this wallet did not store {count} {kind}"));
+    let keep = report.omitted.any().then(|| {
+        "Keep the ZeWIF file and its identity file: they may be the only copy of these keys."
+            .to_owned()
+    });
+
+    std::iter::once(stored)
+        .chain([format!(
+            "This wallet can spend from {} imported account(s):",
+            report.spendable.len()
+        )])
+        .chain(spendable)
+        .chain(unspendable)
+        .chain(omitted)
+        .chain(keep)
+        .collect()
+}
+
 /// What [`import_prepared`] added to the wallet, and what it left out.
 pub(crate) struct ImportOutcome {
     report: ZewifImportReport,
     registration: WatchRegistration,
+    /// `None` for an import without keys.
+    keys: Option<KeyReport>,
 }
 
 impl ImportOutcome {
@@ -751,19 +1102,25 @@ impl ImportOutcome {
     /// closed, which would interrupt the work that remains.
     ///
     /// - Preconditions: none.
-    /// - Inputs: none.
+    /// - Inputs: the numbers of keys that the import added to the wallet config.
     /// - Outputs: none.
     /// - Side effects: prints to standard output.
-    pub(crate) fn print(&self) {
+    pub(crate) fn print(&self, added: &AddedKeys) {
         print_report(&self.report);
         print_watch_registration(&self.registration);
+        if let Some(keys) = &self.keys {
+            key_report_lines(keys, added)
+                .iter()
+                .for_each(|line| println!("{line}"));
+        }
     }
 }
 
 /// Imports a prepared ZeWIF document into the wallet database.
 ///
-/// - Preconditions: `document` is the result of [`prepare_document`].
-/// - Inputs: the wallet database, and the document.
+/// - Preconditions: [`prepare_document`] made `document` according to `plan`. The wallet config
+///   holds the keys of `plan`.
+/// - Inputs: the wallet database, the document, and the plan.
 /// - Outputs: what the import added and what it left out. An account that the importer skips
 ///   is not an error. Errors: [`ZewifCommandError::NoAccounts`] if the document contains no
 ///   accounts; [`ZewifCommandError::NothingImported`] if the importer skipped all of them;
@@ -776,6 +1133,7 @@ impl ImportOutcome {
 pub(crate) fn import_prepared<P: Parameters + zip315::Parameters>(
     db_data: &mut WalletDb<rusqlite::Connection, P, SystemClock, UnwrapErr<SysRng>>,
     document: &::zewif::Zewif,
+    plan: &ImportPlan,
 ) -> Result<ImportOutcome, ZewifCommandError> {
     let document_account_count: usize = document
         .wallets()
@@ -787,8 +1145,9 @@ pub(crate) fn import_prepared<P: Parameters + zip315::Parameters>(
     }
 
     let exposure_height = min_birthday_height(db_data.params(), document);
-    let report = zcash_client_sqlite::zewif::import_wallet(db_data, document, &mut DiscardSecrets)
-        .map_err(ZewifCommandError::Import)?;
+    let report =
+        zcash_client_sqlite::zewif::import_wallet(db_data, document, &mut StoredKeys(plan))
+            .map_err(ZewifCommandError::Import)?;
     if report.imported_accounts.is_empty() {
         print_report(&report);
         return Err(ZewifCommandError::NothingImported {
@@ -797,13 +1156,23 @@ pub(crate) fn import_prepared<P: Parameters + zip315::Parameters>(
     }
 
     // `import_wallet` commits a transaction of its own, so the registration needs a second one.
-    let accounts = imported_accounts(document, &report)?;
+    let imported = imported_accounts(document, plan, &report)?;
     let registration = db_data
-        .transactionally(|wdb| register_watch_pubkeys(wdb, &accounts, exposure_height))
+        .transactionally(|wdb| register_watch_pubkeys(wdb, &imported, exposure_height))
         .map_err(ZewifCommandError::RegisterKeys)?;
+    let keys = plan.secrets.is_some().then(|| KeyReport {
+        spendable: imported
+            .iter()
+            .filter(|(position, _, _)| plan.spendable.contains(position))
+            .map(|(_, account, id)| (account.name().to_owned(), *id))
+            .collect(),
+        unspendable: plan.unspendable.clone(),
+        omitted: plan.omitted,
+    });
     Ok(ImportOutcome {
         report,
         registration,
+        keys,
     })
 }
 
@@ -849,8 +1218,26 @@ mod tests {
         account
     }
 
+    /// Prepares a document for an import without keys.
+    fn prepare_view_only(
+        document: &::zewif::Zewif,
+        enrichments: &DocumentEnrichments,
+    ) -> ::zewif::Zewif {
+        let plan = plan_import(&Network::Test, document, None).unwrap();
+        prepare_document(document, &plan, enrichments)
+    }
+
+    /// Imports a prepared document without keys.
+    fn import_view_only(
+        db: &mut WalletDb<rusqlite::Connection, Network, SystemClock, UnwrapErr<SysRng>>,
+        document: &::zewif::Zewif,
+    ) -> Result<ImportOutcome, ZewifCommandError> {
+        let plan = plan_import(&Network::Test, document, None).unwrap();
+        import_prepared(db, document, &plan)
+    }
+
     /// A testnet document holding the given accounts in a single wallet.
-    fn document(accounts: Vec<::zewif::Account>) -> ::zewif::Zewif {
+    pub(super) fn document(accounts: Vec<::zewif::Account>) -> ::zewif::Zewif {
         let mut doc = ::zewif::Zewif::new(
             ::zewif::BlockHeight::from(3_000_000u32),
             ::zewif::BlockHash::from_bytes([0xEE; 32]),
@@ -883,7 +1270,7 @@ mod tests {
         let mut doc = document(vec![ufvk_account("plain")]);
         doc.set_secrets(plain_secrets());
 
-        let prepared = prepare_document(&doc, &DocumentEnrichments::default());
+        let prepared = prepare_view_only(&doc, &DocumentEnrichments::default());
         assert!(prepared.secrets().is_none());
         // Everything else is carried through.
         assert_eq!(prepared.wallets().len(), 1);
@@ -898,7 +1285,7 @@ mod tests {
             ::zewif::Data::from_vec(vec![0u8; 16]),
         )));
 
-        let prepared = prepare_document(&doc, &DocumentEnrichments::default());
+        let prepared = prepare_view_only(&doc, &DocumentEnrichments::default());
         assert!(prepared.secrets().is_none());
     }
 
@@ -908,7 +1295,7 @@ mod tests {
         account.set_purpose(::zewif::AccountPurpose::Spending);
         let doc = document(vec![account]);
 
-        let prepared = prepare_document(&doc, &DocumentEnrichments::default());
+        let prepared = prepare_view_only(&doc, &DocumentEnrichments::default());
         assert_eq!(
             prepared.wallets()[0].accounts()[0].purpose(),
             Some(::zewif::AccountPurpose::ViewOnly),
@@ -934,7 +1321,7 @@ mod tests {
             tx_mined_heights: HashMap::new(),
         };
 
-        let prepared = prepare_document(&doc, &enrichments);
+        let prepared = prepare_view_only(&doc, &enrichments);
         let account = &prepared.wallets()[0].accounts()[0];
         assert_eq!(
             account
@@ -960,7 +1347,7 @@ mod tests {
             birthdays: HashMap::new(),
             tx_mined_heights: HashMap::from([(txid, BlockHeight::from_u32(1_500_000))]),
         };
-        let prepared = prepare_document(&doc, &enrichments);
+        let prepared = prepare_view_only(&doc, &enrichments);
         assert_eq!(
             prepared
                 .get_transaction(txid)
@@ -972,7 +1359,7 @@ mod tests {
 
     /// An unmined transaction that pays the default transparent address of
     /// [`test_ufvk`] and never expires.
-    fn unmined_transaction_without_expiry() -> ::zewif::Transaction {
+    pub(super) fn unmined_transaction_without_expiry() -> ::zewif::Transaction {
         use transparent::{
             address::Script,
             bundle::{Authorized, Bundle, OutPoint, TxIn, TxOut},
@@ -1025,8 +1412,8 @@ mod tests {
         let tx = unmined_transaction_without_expiry();
         doc.add_transaction(tx.txid(), tx);
 
-        let prepared = prepare_document(&doc, &DocumentEnrichments::default());
-        let report = import_prepared(&mut db, &prepared).unwrap().report;
+        let prepared = prepare_view_only(&doc, &DocumentEnrichments::default());
+        let report = import_view_only(&mut db, &prepared).unwrap().report;
         assert_eq!(report.transactions_stored, 1);
 
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1111,7 +1498,7 @@ mod tests {
     }
 
     use rand::{rand_core::UnwrapErr, rngs::SysRng};
-    use zcash_client_backend::data_api::{Account as _, AccountPurpose, AccountSource};
+    use zcash_client_backend::data_api::{AccountPurpose, AccountSource};
     use zcash_client_sqlite::{WalletDb, util::SystemClock, wallet::init::init_wallet_db};
 
     /// An initialized wallet database over a fresh temporary directory. The
@@ -1142,8 +1529,8 @@ mod tests {
         let (dir, mut db) = test_wallet_db("view-only");
         let doc = document(vec![ufvk_account("primary")]);
 
-        let prepared = prepare_document(&doc, &DocumentEnrichments::default());
-        let report = import_prepared(&mut db, &prepared).unwrap().report;
+        let prepared = prepare_view_only(&doc, &DocumentEnrichments::default());
+        let report = import_view_only(&mut db, &prepared).unwrap().report;
         assert_eq!(report.imported_accounts.len(), 1);
 
         let account_uuid = report.imported_accounts[0].account_uuid;
@@ -1169,8 +1556,8 @@ mod tests {
         let mut doc = document(vec![account]);
         doc.set_secrets(plain_secrets());
 
-        let prepared = prepare_document(&doc, &DocumentEnrichments::default());
-        let report = import_prepared(&mut db, &prepared).unwrap().report;
+        let prepared = prepare_view_only(&doc, &DocumentEnrichments::default());
+        let report = import_view_only(&mut db, &prepared).unwrap().report;
         assert_eq!(report.imported_accounts.len(), 1);
 
         let account_uuid = report.imported_accounts[0].account_uuid;
@@ -1191,9 +1578,9 @@ mod tests {
         let (dir, mut db) = test_wallet_db("no-accounts");
         let doc = document(vec![]);
 
-        let prepared = prepare_document(&doc, &DocumentEnrichments::default());
+        let prepared = prepare_view_only(&doc, &DocumentEnrichments::default());
         assert!(matches!(
-            import_prepared(&mut db, &prepared),
+            import_view_only(&mut db, &prepared),
             Err(ZewifCommandError::NoAccounts),
         ));
 
@@ -1209,9 +1596,9 @@ mod tests {
         account.set_name("taddrs-only");
         let doc = document(vec![account]);
 
-        let prepared = prepare_document(&doc, &DocumentEnrichments::default());
+        let prepared = prepare_view_only(&doc, &DocumentEnrichments::default());
         assert!(matches!(
-            import_prepared(&mut db, &prepared),
+            import_view_only(&mut db, &prepared),
             Err(ZewifCommandError::NothingImported {
                 document_account_count: 1,
             }),
@@ -1249,8 +1636,8 @@ mod tests {
         ));
         let doc = document(vec![account]);
 
-        let prepared = prepare_document(&doc, &DocumentEnrichments::default());
-        let report = import_prepared(&mut db, &prepared).unwrap().report;
+        let prepared = prepare_view_only(&doc, &DocumentEnrichments::default());
+        let report = import_view_only(&mut db, &prepared).unwrap().report;
         let account_uuid = report.imported_accounts[0].account_uuid;
 
         // The address is watched as a standalone receiver, not one of the
@@ -1268,7 +1655,10 @@ mod tests {
     }
 
     /// Adds to an account the address of [`standalone_taddr_of`], and returns that address.
-    fn add_standalone_taddr(account: &mut ::zewif::Account, key_byte: u8) -> TransparentReceiver {
+    pub(super) fn add_standalone_taddr(
+        account: &mut ::zewif::Account,
+        key_byte: u8,
+    ) -> TransparentReceiver {
         let (taddr, zaddr) = standalone_taddr_of(key_byte);
         account.add_address(::zewif::Address::new(
             ::zewif::ProtocolAddress::Transparent(zaddr),
@@ -1289,8 +1679,8 @@ mod tests {
             .collect::<Vec<_>>();
         let doc = document(vec![skipped, first, second]);
 
-        let prepared = prepare_document(&doc, &DocumentEnrichments::default());
-        let report = import_prepared(&mut db, &prepared).unwrap().report;
+        let prepared = prepare_view_only(&doc, &DocumentEnrichments::default());
+        let report = import_view_only(&mut db, &prepared).unwrap().report;
         let watched = report
             .imported_accounts
             .iter()
@@ -1314,8 +1704,8 @@ mod tests {
         let (dir, mut db) = test_wallet_db("watch-conflict");
         let mut import = |account| {
             let doc = document(vec![account]);
-            let prepared = prepare_document(&doc, &DocumentEnrichments::default());
-            import_prepared(&mut db, &prepared)
+            let prepared = prepare_view_only(&doc, &DocumentEnrichments::default());
+            import_view_only(&mut db, &prepared)
                 .map(|outcome| outcome.report.imported_accounts[0].account_uuid)
         };
 
@@ -1347,6 +1737,18 @@ mod tests {
         document: &::zewif::Zewif,
         options: &[&str],
     ) -> Result<(), anyhow::Error> {
+        let options = [&["--view-only"], options].concat();
+        run_command_with(directory, command, document, &options).await
+    }
+
+    /// Writes a document to a file and runs `wallet <command> <file>` with it. The wallet
+    /// directory is `directory/wallet`.
+    pub(super) async fn run_command_with(
+        directory: &Path,
+        command: &str,
+        document: &::zewif::Zewif,
+        options: &[&str],
+    ) -> Result<(), anyhow::Error> {
         use crate::commands::{Wallet, wallet::Command};
         use clap::Parser;
 
@@ -1360,7 +1762,6 @@ mod tests {
             wallet_dir.to_str().unwrap(),
             command,
             file.to_str().unwrap(),
-            "--view-only",
         ];
         match crate::MyOptions::try_parse_from(arguments.iter().chain(options))?.command {
             Some(crate::Command::Wallet(Wallet {
@@ -1490,8 +1891,8 @@ mod tests {
         ));
         let doc = document(vec![account]);
 
-        let prepared = prepare_document(&doc, &DocumentEnrichments::default());
-        let report = import_prepared(&mut db, &prepared).unwrap().report;
+        let prepared = prepare_view_only(&doc, &DocumentEnrichments::default());
+        let report = import_view_only(&mut db, &prepared).unwrap().report;
         let account_uuid = report.imported_accounts[0].account_uuid;
 
         let receivers = db
@@ -1511,8 +1912,8 @@ mod tests {
         std::fs::write(&path, doc.to_bytes().unwrap()).unwrap();
 
         let document = read_zewif_file(&path).unwrap();
-        let prepared = prepare_document(&document, &DocumentEnrichments::default());
-        let report = import_prepared(&mut db, &prepared).unwrap().report;
+        let prepared = prepare_view_only(&document, &DocumentEnrichments::default());
+        let report = import_view_only(&mut db, &prepared).unwrap().report;
         assert_eq!(report.imported_accounts.len(), 1);
         assert_eq!(
             db.get_wallet_birthday().unwrap(),

@@ -54,7 +54,7 @@ pub(crate) enum Command {
     /// terminal.
     InitSaplingExtsk(init_sapling_extsk::Command),
 
-    /// Initialise a new view-only light wallet from a ZeWIF interchange file
+    /// Initialise a new light wallet from a ZeWIF interchange file
     InitZewif(init_zewif::Command),
 
     /// Restore a wallet from an existing mnemonic phrase
@@ -65,9 +65,9 @@ pub(crate) enum Command {
 
     /// Reset an existing light wallet
     ///
-    /// The command restores the first account of the wallet's mnemonic, and every account of an
-    /// imported Sapling spending key. It does not restore imported UFVKs or other accounts of
-    /// the mnemonic.
+    /// The command restores every account for which the wallet holds a seed or an imported
+    /// Sapling spending key. It refuses to delete an account for which the wallet holds no key,
+    /// unless you pass `--drop-view-only`.
     Reset(reset::Command),
 
     /// Import a UFVK

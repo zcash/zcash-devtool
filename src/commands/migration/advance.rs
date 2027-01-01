@@ -350,7 +350,7 @@ impl Command {
     }
 
     async fn run_for<C: WalletCrossing>(self, wallet_dir: Option<String>) -> anyhow::Result<()> {
-        let mut config = WalletConfig::read(wallet_dir.as_ref())?;
+        let config = WalletConfig::read(wallet_dir.as_ref())?;
         let params = config.network();
         let _lock = MigrationLock::acquire(wallet_dir.as_ref())?;
         let mut conn = open_wallet_connection(wallet_dir.as_ref())?;
@@ -376,14 +376,14 @@ impl Command {
                 transactions,
             )?,
             AdvanceStep::Build { ids } => {
-                let usk = self.spending_key::<C>(&account, &mut config, ids)?;
+                let usk = self.spending_key::<C>(&account, &config, ids)?;
                 for id in ids {
                     let step = SigningStep::Build;
                     sign(params, &mut conn, &account, &usk, &mut state, *id, step)?;
                 }
             }
             AdvanceStep::Rebuild { id } => {
-                let usk = self.spending_key::<C>(&account, &mut config, &[*id])?;
+                let usk = self.spending_key::<C>(&account, &config, &[*id])?;
                 let step = SigningStep::Rebuild;
                 sign(params, &mut conn, &account, &usk, &mut state, *id, step)?;
             }
@@ -447,7 +447,7 @@ impl Command {
     fn spending_key<C: WalletCrossing>(
         &self,
         account: &MigrationAccount,
-        config: &mut WalletConfig,
+        config: &WalletConfig,
         ids: &[MigrationTransferId],
     ) -> anyhow::Result<UnifiedSpendingKey> {
         let identity = self.identity.as_deref().ok_or_else(|| {

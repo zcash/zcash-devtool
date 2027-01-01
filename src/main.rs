@@ -16,10 +16,14 @@ mod config;
 mod data;
 mod error;
 mod helpers;
+mod pq_keys;
 mod remote;
 mod sapling_key;
+mod seed;
 mod socks;
 mod spend_authority;
+#[cfg(test)]
+mod testing;
 mod ui;
 mod wallet_db;
 

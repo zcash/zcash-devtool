@@ -4,11 +4,10 @@
 use anyhow::anyhow;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use rusqlite::Connection;
-use secrecy::ExposeSecret;
 use uuid::Uuid;
 
 use zcash_client_backend::data_api::{Account as _, WalletRead};
-use zcash_client_sqlite::{AccountUuid, WalletDb, util::SystemClock};
+use zcash_client_sqlite::{AccountUuid, WalletDb, util::SystemClock, wallet::Account};
 use zcash_keys::keys::{UnifiedFullViewingKey, UnifiedSpendingKey};
 use zcash_pool_migration::{satisfiability::DuenessTargets, wallet::WalletMigration};
 use zcash_protocol::{
@@ -16,7 +15,7 @@ use zcash_protocol::{
     zip315::{self, TargetHeight},
 };
 
-use crate::{commands::select_account, config::WalletConfig};
+use crate::{commands::select_account, config::WalletConfig, spend_authority::KeyStore};
 
 use super::{crossing::MigrationWalletDb, store::InMemoryStore};
 
@@ -40,9 +39,8 @@ pub(crate) struct MigrationAccount {
     pub(crate) id: AccountUuid,
     /// The key that views the notes of the account.
     pub(crate) ufvk: UnifiedFullViewingKey,
-    /// The ZIP 32 index of the account, or `None` for an account that the wallet did not derive
-    /// from a seed, such as an account of a hardware signer.
-    account_index: Option<zip32::AccountId>,
+    /// The account, from which the wallet finds the spending key.
+    account: Account,
 }
 
 impl MigrationAccount {
@@ -70,7 +68,7 @@ impl MigrationAccount {
         Ok(Self {
             id: account.id(),
             ufvk,
-            account_index: account.source().key_derivation().map(|d| d.account_index()),
+            account,
         })
     }
 
@@ -78,26 +76,23 @@ impl MigrationAccount {
     ///
     /// - Preconditions: none.
     /// - Inputs: `config` is the configuration of the wallet, and `identity` is the path of the
-    ///   age identity file that decrypts its mnemonic phrase.
-    /// - Outputs: the key. An error if the wallet holds no seed, if `identity` does not decrypt
-    ///   it, or if the wallet did not derive the account from a seed.
+    ///   age identity file that decrypts the seed of the account.
+    /// - Outputs: the key. An error if the wallet does not hold the seed that the account records,
+    ///   if `identity` does not decrypt it, if the seed does not derive the viewing key of the
+    ///   account, or if the account spends with an imported Sapling key.
     /// - Side effects: reads the file `identity`. The age plugin of a hardware identity can ask
     ///   the user for input.
     pub(crate) fn decrypt_spending_key(
         &self,
-        config: &mut WalletConfig,
+        config: &WalletConfig,
         identity: &str,
     ) -> anyhow::Result<UnifiedSpendingKey> {
-        let account_index = self.account_index.ok_or_else(|| {
-            anyhow!("Cannot sign a migration in-process for an account with no key derivation")
-        })?;
         let params = config.network();
         let identities = age::IdentityFile::from_file(identity.to_owned())?.into_identities()?;
-        let seed = config
-            .decrypt_seed(identities.iter().map(|i| i.as_ref() as _))?
-            .ok_or_else(|| anyhow!("Seed must be present to sign a migration in-process"))?;
-        UnifiedSpendingKey::from_seed(&params, seed.expose_secret(), account_index)
-            .map_err(|e| anyhow!("{e:?}"))
+        let (usk, _) = KeyStore::for_accounts(config, &identities, [&self.account])?
+            .authority(&params, &self.account)?
+            .into_seed_keys()?;
+        Ok(usk)
     }
 }
 
@@ -144,5 +139,75 @@ impl ChainView {
             TargetHeight::from(self.scanned + 1),
             TargetHeight::from(self.tip + 1),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use zcash_client_backend::data_api::AccountPurpose;
+
+    use crate::{
+        config::NewKeys,
+        data::Network,
+        spend_authority::{SeedRequired, SpendAuthorityError},
+        testing::{DiskWallet, derived_from, seed, usk},
+        wallet_db::open_wallet_connection,
+    };
+
+    /// The spending key with which `migration` signs for an account.
+    fn spending_key(wallet: &DiskWallet, account: &Account) -> anyhow::Result<UnifiedSpendingKey> {
+        let mut conn = open_wallet_connection(Some(&wallet.dir())).unwrap();
+        MigrationAccount::select(Network::Main, &mut conn, Some(account.id().expose_uuid()))
+            .unwrap()
+            .decrypt_spending_key(&wallet.config(), &wallet.identity())
+    }
+
+    #[test]
+    fn a_migration_signs_with_the_seed_that_the_account_records() {
+        let wallet = DiskWallet::new(Network::Main, None);
+        wallet.store_seeds(&[&seed(1), &seed(2)]);
+        for byte in [1, 2] {
+            let account = wallet.import_account_of(&seed(byte), 5);
+            let key = spending_key(&wallet, &account).unwrap();
+            assert!(
+                key.to_unified_full_viewing_key()
+                    .is_equivalent_to(account.ufvk().unwrap())
+            );
+        }
+        let account = wallet.import_account_of(&seed(3), 0);
+        assert!(matches!(
+            spending_key(&wallet, &account).err().unwrap().downcast(),
+            Ok(SpendAuthorityError::SeedNotHeld)
+        ));
+        let account = wallet.import(
+            &usk(Network::Main, &seed(4), 0),
+            derived_from(&seed(1), 0, None),
+        );
+        assert!(matches!(
+            spending_key(&wallet, &account).err().unwrap().downcast(),
+            Ok(SpendAuthorityError::ViewingKeyMismatch)
+        ));
+    }
+
+    #[test]
+    fn a_migration_refuses_an_account_of_an_imported_sapling_key() {
+        let wallet = DiskWallet::new(Network::Main, None);
+        let key = usk(Network::Main, &seed(1), 0).sapling().unwrap().clone();
+        wallet.store(&NewKeys {
+            seeds: vec![],
+            sapling: vec![key.clone()],
+        });
+        let account = wallet.import(
+            &UnifiedSpendingKey::from_parts(None, Some(key), None).unwrap(),
+            AccountPurpose::Spending { derivation: None },
+        );
+        assert!(
+            spending_key(&wallet, &account)
+                .err()
+                .unwrap()
+                .is::<SeedRequired>()
+        );
     }
 }

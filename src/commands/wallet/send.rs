@@ -199,12 +199,12 @@ pub(crate) async fn pay<C: PaymentContext>(
     context: C,
     request: TransactionRequest,
 ) -> Result<(), anyhow::Error> {
-    let mut config = WalletConfig::read(wallet_dir.as_ref())?;
+    let config = WalletConfig::read(wallet_dir.as_ref())?;
     let params = config.network();
 
     let mut db_data = open_wallet_db(wallet_dir.as_ref(), params, SystemClock, UnwrapErr(SysRng))?;
     let account = select_account(&db_data, context.spending_account())?;
-    let authority = KeyStore::for_accounts(&mut config, &context.age_identities()?, [&account])?
+    let authority = KeyStore::for_accounts(&config, &context.age_identities()?, [&account])?
         .authority(&params, &account)?;
 
     let mut client = context

@@ -114,7 +114,38 @@ zcash-devtool wallet -w <wallet_dir> import-sapling-extsk --name <name> -i <iden
 `wallet send`, `wallet pay`, `wallet fan-out` and `wallet send-manual` then spend from the
 account. The `pczt` commands cannot sign with an imported key.
 
-`wallet reset` restores the account of every imported key, with its name and birthday.
+`wallet reset` restores every account for which the wallet holds a seed or an imported key, with its
+name and birthday. It refuses to delete an account for which the wallet holds no key, unless you pass
+`--drop-view-only`.
+
+### Import a zcashd wallet
+
+`zcashd-to-zewif` converts a zcashd `wallet.dat` file to a ZeWIF file, and encrypts the spending keys
+in it to an age identity. `init-zewif` makes a new wallet from that file:
+
+```
+zcash-devtool zcashd-to-zewif -i <identity_file> -s zecrocks <wallet.dat> <wallet.zewif>
+zcash-devtool wallet -w <wallet_dir> init-zewif -i <identity_file> -s zecrocks <wallet.zewif>
+zcash-devtool wallet -w <wallet_dir> sync -s zecrocks
+```
+
+`import-zewif` has the same options, and adds the accounts to an existing wallet. Its identity file
+must decrypt the keys of that wallet and the keys of the ZeWIF file. If these have different
+identities, put both identities in one file; the command encrypts the new keys to the identity of
+the wallet. The command refuses an account that the wallet
+already has. With `--view-only` in place of `-i`, both commands import the accounts without their
+spending keys.
+
+Without `--offline`, both commands send the transaction IDs of the wallet and the birthdays of its
+accounts to the server.
+
+The wallet stores the seeds and the Sapling spending keys of the ZeWIF file. It does not store the
+private keys of standalone transparent addresses, or Sprout keys. A transparent address is standalone
+if no seed derives it. zcashd before v4.7.0 generated all its transparent addresses in this way, and
+`importprivkey` adds such addresses. The commands print a warning with the number of keys that they
+left out. In that case, keep the ZeWIF file and its identity file: they may be the only copy of these
+keys. The wallet shows the funds of the standalone transparent addresses, but cannot spend them, and
+`wallet shield` leaves them out.
 
 ### Bonsai on NU8 Testnet and regtest
 
@@ -207,6 +238,8 @@ python3 tests/bonsai_regtest.py --devtool target/debug/zcash-devtool \
 `tests/send_manual_regtest.py` tests `wallet send-manual` with the same toolchain and the same arguments as `tests/bonsai_regtest.py`. The script shields two coinbase coins to one Ironwood note. After one confirmation, the script spends that note to a P2PKH receiver and a post-quantum receiver. The script then spends the post-quantum coin and the Ironwood change note in one version 7 transaction, which removes 1000 zatoshis from circulation under ZIP 233.
 
 `tests/sapling_extsk_regtest.py` tests a wallet without a seed, with the same toolchain and the same arguments as `tests/bonsai_regtest.py`. The script creates the wallet from one Sapling spending key and imports a second key. The script then spends from both accounts, resets the wallet, and deletes and imports an account again. The script activates NU8 at height 110, because [ZIP 219](https://zips.z.cash/zip-0219) permits no transaction that adds value to the Sapling pool from NU8 on.
+
+`tests/zewif_spending_regtest.py` tests the import of a zcashd wallet with its spending keys, with the same toolchain and the same arguments. It also needs `db_dump` from Berkeley DB in `PATH`. The script exports a zcashd wallet file, makes a wallet from it, spends from its accounts, and resets the wallet. It then imports the same accounts into a wallet that has another seed. There, one `send-manual` transaction spends post-quantum coins of both seeds.
 
 ### Post-quantum threshold wallets on NU8 Testnet and regtest
 

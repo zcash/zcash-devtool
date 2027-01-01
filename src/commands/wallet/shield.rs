@@ -4,15 +4,14 @@ use std::num::NonZeroUsize;
 use anyhow::anyhow;
 use clap::Args;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
-use secrecy::ExposeSecret;
 use transparent::address::TransparentAddress;
 use uuid::Uuid;
 
 use zcash_client_backend::{
     data_api::{
-        Account, CoinbaseFilter, WalletRead,
+        Account, CoinbaseFilter, TransparentBalances, TransparentKeyOrigin, WalletRead,
         wallet::{
-            ConfirmationsPolicy, SpendingKeys, create_proposed_transactions,
+            ConfirmationsPolicy, create_proposed_transactions,
             input_selection::GreedyInputSelector, propose_shielding,
         },
     },
@@ -21,7 +20,7 @@ use zcash_client_backend::{
     wallet::OvkPolicy,
 };
 use zcash_client_sqlite::util::SystemClock;
-use zcash_keys::{encoding::AddressCodec, keys::UnifiedSpendingKey};
+use zcash_keys::{address::TransparentReceiver, encoding::AddressCodec};
 use zcash_proofs::prover::LocalTxProver;
 use zcash_protocol::{
     ShieldedPool,
@@ -30,7 +29,11 @@ use zcash_protocol::{
 };
 
 use crate::{
-    commands::select_account, config::WalletConfig, error, remote::ConnectionArgs,
+    commands::select_account,
+    config::WalletConfig,
+    error,
+    remote::ConnectionArgs,
+    spend_authority::{KeyStore, SeedRequired, SpendAuthority, SpendAuthorityError},
     wallet_db::open_wallet_db,
 };
 
@@ -44,7 +47,7 @@ pub(crate) struct Command {
     #[arg(short, long, action = clap::ArgAction::Append)]
     address: Vec<String>,
 
-    /// age identity file to decrypt the mnemonic phrase with
+    /// age identity file to decrypt the seed of the account with
     #[arg(short, long)]
     identity: String,
 
@@ -64,15 +67,12 @@ pub(crate) struct Command {
 
 impl Command {
     pub(crate) async fn run(self, wallet_dir: Option<String>) -> Result<(), anyhow::Error> {
-        let mut config = WalletConfig::read(wallet_dir.as_ref())?;
+        let config = WalletConfig::read(wallet_dir.as_ref())?;
         let params = config.network();
 
         let mut db_data =
             open_wallet_db(wallet_dir.as_ref(), params, SystemClock, UnwrapErr(SysRng))?;
         let account = select_account(&db_data, self.account_id)?;
-        let derivation = account.source().key_derivation().ok_or(anyhow!(
-            "Cannot spend from view-only accounts; did you mean to use `pczt shield` instead?"
-        ))?;
 
         let addresses = self
             .address
@@ -80,18 +80,7 @@ impl Command {
             .map(|address| TransparentAddress::decode(&params, &address))
             .collect::<Result<HashSet<_>, _>>()?;
 
-        // Decrypt the mnemonic to access the seed.
-        let identities = age::IdentityFile::from_file(self.identity)?.into_identities()?;
-        let seed = config
-            .decrypt_seed(identities.iter().map(|i| i.as_ref() as _))?
-            .ok_or(anyhow!("Seed must be present to enable sending"))?;
-
-        let usk = UnifiedSpendingKey::from_seed(
-            &params,
-            seed.expose_secret(),
-            derivation.account_index(),
-        )
-        .map_err(error::Error::from)?;
+        let authority = shielding_authority(&config, self.identity, &account)?;
 
         let mut client = self.connection.connect(params, wallet_dir.as_ref()).await?;
 
@@ -132,14 +121,19 @@ impl Command {
         let confirmations_policy = ConfirmationsPolicy::MIN;
         let transparent_balances =
             db_data.get_transparent_balances(account.id(), target_height, confirmations_policy)?;
-        // Every receiver with a balance, post-quantum ones included; with `--address`,
-        // only the named legacy addresses.
-        let from_receivers = transparent_balances
-            .into_keys()
-            .filter(|receiver| {
-                addresses.is_empty() || receiver.legacy().is_some_and(|a| addresses.contains(a))
-            })
-            .collect::<Vec<_>>();
+        let Shieldable {
+            receivers: from_receivers,
+            without_key,
+        } = shieldable_receivers(transparent_balances, &addresses);
+        if !without_key.is_empty() {
+            eprintln!(
+                "WARNING: this command does not shield the funds of these addresses, because the \
+                 wallet does not hold their keys:"
+            );
+            for address in &without_key {
+                eprintln!("  {}", address.encode(&params));
+            }
+        }
 
         let proposal = propose_shielding(
             &mut db_data,
@@ -156,13 +150,7 @@ impl Command {
         )
         .map_err(error::Error::Shield)?;
 
-        // The signer for post-quantum inputs needs every recorded post-quantum key.
-        let spending_keys = crate::commands::wallet::send::with_pq_signer(
-            SpendingKeys::from_unified_spending_key(usk),
-            &db_data,
-            account.id(),
-            &seed,
-        )?;
+        let spending_keys = authority.into_spending_keys(&db_data, account.id())?;
 
         let txids = create_proposed_transactions(
             &mut db_data,
@@ -180,5 +168,177 @@ impl Command {
         .map_err(error::Error::Shield)?;
 
         crate::commands::wallet::send::send_transactions(&mut client, &db_data, &txids).await
+    }
+}
+
+/// The transparent receivers of an account that have funds.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Shieldable {
+    /// The receivers that the seed of the account derives.
+    receivers: Vec<TransparentReceiver>,
+    /// The addresses of standalone keys, which the wallet watches without their spending keys.
+    without_key: Vec<TransparentAddress>,
+}
+
+/// Chooses the receivers whose funds the wallet shields.
+///
+/// Preconditions: None.
+///
+/// Inputs: `balances` are the transparent balances of an account; `addresses` are the legacy
+/// addresses that the user names, or none for every receiver, post-quantum ones included.
+///
+/// Outputs: the chosen receivers, separated by whether the wallet can hold their keys.
+///
+/// Side effects: None.
+fn shieldable_receivers(
+    balances: TransparentBalances,
+    addresses: &HashSet<TransparentAddress>,
+) -> Shieldable {
+    balances
+        .into_iter()
+        .filter(|(receiver, _)| {
+            addresses.is_empty() || receiver.legacy().is_some_and(|a| addresses.contains(a))
+        })
+        .fold(
+            Shieldable::default(),
+            |mut result, (receiver, (origin, _))| {
+                match (receiver, origin) {
+                    (TransparentReceiver::Legacy(address), TransparentKeyOrigin::Imported) => {
+                        result.without_key.push(address)
+                    }
+                    (receiver, _) => result.receivers.push(receiver),
+                }
+                result
+            },
+        )
+}
+
+/// Finds the keys with which the wallet shields the transparent funds of an account.
+///
+/// Preconditions: None.
+///
+/// Inputs: `config` is the config of the wallet; `identity` is the path of the age identity file
+/// that decrypts the seed of the account; `account` is the account.
+///
+/// Outputs: the keys. An error if the wallet cannot spend from the account, or if the account
+/// spends with an imported Sapling key, which cannot spend transparent funds.
+///
+/// Side effects: reads the identity file.
+fn shielding_authority<A: Account>(
+    config: &WalletConfig,
+    identity: String,
+    account: &A,
+) -> anyhow::Result<SpendAuthority> {
+    let identities = age::IdentityFile::from_file(identity)?.into_identities()?;
+    let authority = KeyStore::for_accounts(config, &identities, [account])?
+        .authority(&config.network(), account)
+        .map_err(|error| match error {
+            SpendAuthorityError::ViewOnly => anyhow!(
+                "Cannot spend from view-only accounts; did you mean to use `pczt shield` instead?"
+            ),
+            error => error.into(),
+        })?;
+    match authority {
+        SpendAuthority::Seed { .. } => Ok(authority),
+        SpendAuthority::SaplingKey { .. } => Err(SeedRequired.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use zcash_client_backend::data_api::{AccountPurpose, Balance};
+    use zcash_keys::keys::{UnifiedSpendingKey, transparent::TransparentKeyScope};
+
+    use crate::{
+        config::NewKeys,
+        data::Network,
+        testing::{DiskWallet, derived_from, seed, usk},
+    };
+
+    #[test]
+    fn the_funds_of_a_standalone_key_are_left_out() {
+        let receiver = |byte| TransparentAddress::PublicKeyHash([byte; 20]);
+        let derived = || TransparentKeyOrigin::Derived {
+            scope: TransparentKeyScope::EXTERNAL,
+        };
+        let balances = || {
+            TransparentBalances::from([
+                (receiver(1).into(), (derived(), Balance::ZERO)),
+                (
+                    receiver(2).into(),
+                    (TransparentKeyOrigin::Imported, Balance::ZERO),
+                ),
+            ])
+        };
+        let both = Shieldable {
+            receivers: vec![receiver(1).into()],
+            without_key: vec![receiver(2)],
+        };
+        assert_eq!(shieldable_receivers(balances(), &HashSet::new()), both);
+        assert_eq!(
+            shieldable_receivers(balances(), &HashSet::from([receiver(1)])),
+            Shieldable {
+                without_key: vec![],
+                ..both
+            }
+        );
+    }
+
+    fn authority(
+        wallet: &DiskWallet,
+        account: &zcash_client_sqlite::wallet::Account,
+    ) -> anyhow::Result<SpendAuthority> {
+        shielding_authority(&wallet.config(), wallet.identity(), account)
+    }
+
+    #[test]
+    fn shield_takes_the_seed_that_the_account_records() {
+        let wallet = DiskWallet::new(Network::Main, None);
+        wallet.store_seeds(&[&seed(1), &seed(2)]);
+        for byte in [1, 2] {
+            let account = wallet.import_account_of(&seed(byte), 0x7FFF_FFFF);
+            let authority = authority(&wallet, &account).unwrap();
+            assert!(
+                authority
+                    .usk()
+                    .to_unified_full_viewing_key()
+                    .is_equivalent_to(account.ufvk().unwrap())
+            );
+        }
+        let account = wallet.import_account_of(&seed(3), 0);
+        assert!(matches!(
+            authority(&wallet, &account).err().unwrap().downcast(),
+            Ok(SpendAuthorityError::SeedNotHeld)
+        ));
+        let account = wallet.import(
+            &usk(Network::Main, &seed(4), 0),
+            derived_from(&seed(1), 0, None),
+        );
+        assert!(matches!(
+            authority(&wallet, &account).err().unwrap().downcast(),
+            Ok(SpendAuthorityError::ViewingKeyMismatch)
+        ));
+    }
+
+    #[test]
+    fn shield_refuses_an_account_of_an_imported_sapling_key() {
+        let wallet = DiskWallet::new(Network::Main, None);
+        let key = usk(Network::Main, &seed(1), 0).sapling().unwrap().clone();
+        wallet.store(&NewKeys {
+            seeds: vec![],
+            sapling: vec![key.clone()],
+        });
+        let account = wallet.import(
+            &UnifiedSpendingKey::from_parts(None, Some(key), None).unwrap(),
+            AccountPurpose::Spending { derivation: None },
+        );
+        assert!(
+            authority(&wallet, &account)
+                .err()
+                .unwrap()
+                .is::<SeedRequired>()
+        );
     }
 }
