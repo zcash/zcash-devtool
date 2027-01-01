@@ -19,6 +19,7 @@ use crate::data::ActivationHeights;
 use crate::{
     data::{DEFAULT_WALLET_DIR, Network},
     error,
+    helpers::identity::FileIdentity,
     sapling_key::{decode_sapling_key, encode_sapling_key},
     seed::{PhraseLanguage, Seed, SeedMaterial},
 };
@@ -66,6 +67,11 @@ struct StoredSaplingKey {
     viewing_key: DiversifiableFullViewingKey,
     ciphertext: String,
 }
+
+/// The identities do not decrypt every key that the wallet holds.
+#[derive(Debug, thiserror::Error)]
+#[error("cannot decrypt the keys that the wallet already holds with this identity file")]
+pub(crate) struct HeldKeysError;
 
 /// The config file decrypts to a Sapling spending key that its entry does not describe.
 #[derive(Debug, thiserror::Error)]
@@ -330,6 +336,60 @@ impl WalletConfig {
         .replace(&path)
     }
 
+    /// Chooses the age recipients for a key that the wallet adds to its config.
+    ///
+    /// age cannot encrypt to an X25519 and a post-quantum recipient together, but a user can have
+    /// both kinds of identity in one file.
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs: `identities` are the identities of the file that the user gives.
+    ///
+    /// Outputs: the recipients of the identities that decrypt the first key of the wallet, so that
+    /// the user does not need another identity for the new key. If no identity decrypts that key, or
+    /// if the wallet holds no key, the recipients of the first identity, and all others to which age
+    /// can encrypt together with them.
+    ///
+    /// Side effects: None.
+    pub(crate) fn recipients_for_new_keys<'a>(
+        &self,
+        identities: &'a [FileIdentity],
+    ) -> Vec<&'a dyn Recipient> {
+        let recipients_of = |entry: &'a FileIdentity| {
+            entry
+                .recipients
+                .iter()
+                .map(|recipient| recipient.as_ref() as &dyn Recipient)
+        };
+        let first_key = self
+            .seed_ciphertext
+            .iter()
+            .chain(self.seeds.iter().map(|seed| &seed.ciphertext))
+            .chain(self.sapling_keys.iter().map(|key| &key.ciphertext))
+            .next();
+        let holders: Vec<_> = identities
+            .iter()
+            .filter(|entry| {
+                let identities = || entry.identities.iter().map(|i| i.as_ref() as _);
+                first_key.is_some_and(|key| decrypt_armored(identities(), key).is_ok())
+            })
+            .flat_map(recipients_of)
+            .collect();
+        if !holders.is_empty() {
+            return holders;
+        }
+        let first: Vec<_> = identities.iter().take(1).flat_map(recipients_of).collect();
+        let others = identities
+            .iter()
+            .skip(1)
+            .map(recipients_of)
+            .filter(|other| {
+                let together = first.iter().copied().chain(other.clone());
+                age::Encryptor::with_recipients(together).is_ok()
+            });
+        first.iter().copied().chain(others.flatten()).collect()
+    }
+
     /// Adds the seeds and the Sapling spending keys that the wallet does not hold yet to the
     /// config of an existing wallet.
     ///
@@ -339,39 +399,35 @@ impl WalletConfig {
     /// `identities` are the age identities that decrypt the keys of the wallet; `recipients` are
     /// the age recipients to encrypt the new keys to; `keys` are the keys to add.
     ///
-    /// Outputs: the numbers of keys that the function added. An error if `identities` do not
-    /// decrypt a key that the wallet holds, if a seed of `keys` is not valid, or if the config
+    /// Outputs: the numbers of keys that the function added. [`HeldKeysError`] if `identities` do not
+    /// decrypt a key that the wallet holds. An error if a seed of `keys` is not valid, or if the config
     /// cannot be read, encrypted or replaced.
     ///
     /// Side effects: replaces the config file in one step, so that a failure leaves the earlier
     /// file. Does not write if the wallet holds every key of `keys`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the import of spending keys from ZeWIF will use it"
-        )
-    )]
     pub(crate) fn store_keys<P: AsRef<Path>>(
         wallet_dir: Option<P>,
         identities: &[Box<dyn Identity + Send + Sync>],
-        recipients: &[Box<dyn Recipient + Send>],
+        recipients: &[&dyn Recipient],
         keys: &NewKeys,
     ) -> Result<AddedKeys, anyhow::Error> {
         let path = keys_file_path(wallet_dir);
         let file = ConfigEncoding::read(&path)?;
         let config = Self::from_encoding(&file)?;
-        let recipients = || recipients.iter().map(|r| r.as_ref() as _);
+        let recipients = || recipients.iter().copied();
 
         // `wallet reset` needs one identity file that decrypts every key of the wallet.
         let mut held_seeds = config
-            .decrypt_seeds(identities)?
+            .decrypt_seeds(identities)
+            .map_err(|e| e.context(HeldKeysError))?
             .iter()
             .map(|(_, seed)| seed.fingerprint().to_bytes())
             .collect::<HashSet<_>>();
         let mut held_sapling = config.sapling_viewing_keys();
         for viewing_key in &held_sapling {
-            config.decrypt_sapling_key(identities.iter().map(|i| i.as_ref() as _), viewing_key)?;
+            config
+                .decrypt_sapling_key(identities.iter().map(|i| i.as_ref() as _), viewing_key)
+                .map_err(|e| e.context(HeldKeysError))?;
         }
 
         let mut seeds = vec![];
@@ -1282,7 +1338,7 @@ mod seed_tests {
             WalletConfig::store_keys(
                 Some(self.dir.path()),
                 &identities(id),
-                &[Box::new(id.to_public())],
+                &[&id.to_public()],
                 keys,
             )
         }

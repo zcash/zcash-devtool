@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use zcash_client_backend::{
     data_api::{
-        Account, CoinbaseFilter, WalletRead,
+        Account, CoinbaseFilter, TransparentBalances, TransparentKeyOrigin, WalletRead,
         wallet::{
             ConfirmationsPolicy, create_proposed_transactions,
             input_selection::GreedyInputSelector, propose_shielding,
@@ -20,7 +20,7 @@ use zcash_client_backend::{
     wallet::OvkPolicy,
 };
 use zcash_client_sqlite::util::SystemClock;
-use zcash_keys::encoding::AddressCodec;
+use zcash_keys::{address::TransparentReceiver, encoding::AddressCodec};
 use zcash_proofs::prover::LocalTxProver;
 use zcash_protocol::{
     ShieldedPool,
@@ -121,14 +121,19 @@ impl Command {
         let confirmations_policy = ConfirmationsPolicy::MIN;
         let transparent_balances =
             db_data.get_transparent_balances(account.id(), target_height, confirmations_policy)?;
-        // Every receiver with a balance, post-quantum ones included; with `--address`,
-        // only the named legacy addresses.
-        let from_receivers = transparent_balances
-            .into_keys()
-            .filter(|receiver| {
-                addresses.is_empty() || receiver.legacy().is_some_and(|a| addresses.contains(a))
-            })
-            .collect::<Vec<_>>();
+        let Shieldable {
+            receivers: from_receivers,
+            without_key,
+        } = shieldable_receivers(transparent_balances, &addresses);
+        if !without_key.is_empty() {
+            eprintln!(
+                "WARNING: this command does not shield the funds of these addresses, because the \
+                 wallet does not hold their keys:"
+            );
+            for address in &without_key {
+                eprintln!("  {}", address.encode(&params));
+            }
+        }
 
         let proposal = propose_shielding(
             &mut db_data,
@@ -166,6 +171,48 @@ impl Command {
     }
 }
 
+/// The transparent receivers of an account that have funds.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Shieldable {
+    /// The receivers that the seed of the account derives.
+    receivers: Vec<TransparentReceiver>,
+    /// The addresses of standalone keys, which the wallet watches without their spending keys.
+    without_key: Vec<TransparentAddress>,
+}
+
+/// Chooses the receivers whose funds the wallet shields.
+///
+/// Preconditions: None.
+///
+/// Inputs: `balances` are the transparent balances of an account; `addresses` are the legacy
+/// addresses that the user names, or none for every receiver, post-quantum ones included.
+///
+/// Outputs: the chosen receivers, separated by whether the wallet can hold their keys.
+///
+/// Side effects: None.
+fn shieldable_receivers(
+    balances: TransparentBalances,
+    addresses: &HashSet<TransparentAddress>,
+) -> Shieldable {
+    balances
+        .into_iter()
+        .filter(|(receiver, _)| {
+            addresses.is_empty() || receiver.legacy().is_some_and(|a| addresses.contains(a))
+        })
+        .fold(
+            Shieldable::default(),
+            |mut result, (receiver, (origin, _))| {
+                match (receiver, origin) {
+                    (TransparentReceiver::Legacy(address), TransparentKeyOrigin::Imported) => {
+                        result.without_key.push(address)
+                    }
+                    (receiver, _) => result.receivers.push(receiver),
+                }
+                result
+            },
+        )
+}
+
 /// Finds the keys with which the wallet shields the transparent funds of an account.
 ///
 /// Preconditions: None.
@@ -201,14 +248,43 @@ fn shielding_authority<A: Account>(
 mod tests {
     use super::*;
 
-    use zcash_client_backend::data_api::AccountPurpose;
-    use zcash_keys::keys::UnifiedSpendingKey;
+    use zcash_client_backend::data_api::{AccountPurpose, Balance};
+    use zcash_keys::keys::{UnifiedSpendingKey, transparent::TransparentKeyScope};
 
     use crate::{
         config::NewKeys,
         data::Network,
         testing::{DiskWallet, derived_from, seed, usk},
     };
+
+    #[test]
+    fn the_funds_of_a_standalone_key_are_left_out() {
+        let receiver = |byte| TransparentAddress::PublicKeyHash([byte; 20]);
+        let derived = || TransparentKeyOrigin::Derived {
+            scope: TransparentKeyScope::EXTERNAL,
+        };
+        let balances = || {
+            TransparentBalances::from([
+                (receiver(1).into(), (derived(), Balance::ZERO)),
+                (
+                    receiver(2).into(),
+                    (TransparentKeyOrigin::Imported, Balance::ZERO),
+                ),
+            ])
+        };
+        let both = Shieldable {
+            receivers: vec![receiver(1).into()],
+            without_key: vec![receiver(2)],
+        };
+        assert_eq!(shieldable_receivers(balances(), &HashSet::new()), both);
+        assert_eq!(
+            shieldable_receivers(balances(), &HashSet::from([receiver(1)])),
+            Shieldable {
+                without_key: vec![],
+                ..both
+            }
+        );
+    }
 
     fn authority(
         wallet: &DiskWallet,

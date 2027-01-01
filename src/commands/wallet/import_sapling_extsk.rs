@@ -19,7 +19,8 @@ use zcash_protocol::consensus::{self, BlockHeight, NetworkType, NetworkUpgrade, 
 
 use super::init;
 use crate::{
-    config::WalletConfig, data::Network, remote::ConnectionArgs, sapling_key::decode_sapling_key,
+    config::WalletConfig, data::Network, helpers::identity::file_identities,
+    remote::ConnectionArgs, sapling_key::decode_sapling_key,
     spend_authority::imported_sapling_viewing_key, wallet_db::open_wallet_db,
 };
 
@@ -58,9 +59,10 @@ pub(crate) enum ImportError {
     AlreadyImported(Uuid),
     /// The account of the key is derived from a seed.
     #[error(
-        "this is the Sapling key of account {0}, which is derived from a seed; if the seed is \
-         the wallet's mnemonic, the wallet can already spend from the account; if not, delete \
-         the account with `wallet delete-account {0}`, then import the key again"
+        "this is the Sapling key of account {0}, which is derived from a seed; if the wallet \
+         holds this seed, as its mnemonic phrase or from a ZeWIF file, the wallet can already \
+         spend from the account; if not, delete the account with `wallet delete-account {0}`, \
+         then import the key again"
     )]
     DerivedAccount(Uuid),
     /// The wallet views the funds of the key, and cannot make its account a spending account.
@@ -94,7 +96,8 @@ impl Command {
         let params = config.network();
         let mut db_data =
             open_wallet_db(wallet_dir.as_ref(), params, SystemClock, UnwrapErr(SysRng))?;
-        let recipients = age::IdentityFile::from_file(self.identity)?.to_recipients()?;
+        let identities = file_identities(&self.identity)?;
+        let recipients = config.recipients_for_new_keys(&identities);
 
         let (key_network, key) = decode_sapling_key(
             init::read_secret("Enter the Sapling extended spending key:")?.expose_secret(),
@@ -108,7 +111,7 @@ impl Command {
             &mut db_data,
             &params,
             wallet_dir.as_ref(),
-            recipients.iter().map(|r| r.as_ref() as _),
+            recipients.into_iter(),
             &self.name,
             (key_network, &key),
             &birthday,

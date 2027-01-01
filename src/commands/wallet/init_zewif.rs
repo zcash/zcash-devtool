@@ -13,8 +13,8 @@ use crate::{
 };
 
 use super::zewif::{
-    DocumentEnrichments, check_document, document_network, fetch_enrichments, import_prepared,
-    min_birthday_height, prepare_document, read_zewif_file,
+    DocumentEnrichments, KeyOptions, check_document, document_network, fetch_enrichments,
+    import_prepared, min_birthday_height, prepare_document, read_zewif_file,
 };
 
 // Options accepted for the `init-zewif` command
@@ -23,11 +23,8 @@ pub(crate) struct Command {
     /// Path to the ZeWIF interchange file to import
     path: PathBuf,
 
-    /// Import the wallet in view-only mode: no spending key material is
-    /// retained, and every account is imported from its viewing key. This
-    /// flag is currently required; spending imports are not yet supported.
-    #[arg(long, required = true)]
-    view_only: bool,
+    #[command(flatten)]
+    keys: KeyOptions,
 
     /// Do not contact a lightwalletd server; import strictly from the
     /// document. Accounts without recorded tree states will be scanned from
@@ -129,10 +126,6 @@ fn move_wallet(from: &Path, to: &Path) -> Result<(), CreateWalletError> {
 
 impl Command {
     pub(crate) async fn run(self, wallet_dir: Option<String>) -> Result<(), anyhow::Error> {
-        // `--view-only` is required while spending imports are unsupported,
-        // so this always holds; the flag reserves the CLI shape.
-        assert!(self.view_only);
-
         let (wallet_path, _) = get_db_paths(wallet_dir.as_ref());
         check_absent(&wallet_path, KEYS_FILE.as_ref())?;
 
@@ -172,6 +165,7 @@ impl Command {
         };
 
         check_document(&params, &document)?;
+        let plan = self.keys.plan(&params, &document)?;
 
         let enrichments = if self.offline {
             DocumentEnrichments::default()
@@ -179,7 +173,7 @@ impl Command {
             let mut client = self.connection.connect(params, wallet_dir.as_ref()).await?;
             fetch_enrichments(&mut client, &params, &document).await?
         };
-        let prepared = prepare_document(&document, &enrichments);
+        let prepared = prepare_document(&document, &plan, &enrichments);
 
         // Create the wallet in a temporary directory, which is deleted if the import fails. The
         // same command can then run again with the same wallet directory.
@@ -195,12 +189,13 @@ impl Command {
 
         let birthday = min_birthday_height(&params, &prepared);
         WalletConfig::init_without_mnemonic(Some(&staging_dir), birthday, params)?;
+        let added = self.keys.store(Some(&staging_dir), &plan)?;
         let mut db_data = data::init_dbs(params, Some(&staging_dir))?;
-        let outcome = import_prepared(&mut db_data, &prepared)?;
+        let outcome = import_prepared(&mut db_data, &prepared, &plan)?;
         // Close the database before its file moves.
         drop(db_data);
         move_wallet(staging.path(), &wallet_path)?;
-        outcome.print();
+        outcome.print(&added);
 
         Ok(())
     }

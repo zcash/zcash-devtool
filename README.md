@@ -118,6 +118,35 @@ account. The `pczt` commands cannot sign with an imported key.
 name and birthday. It refuses to delete an account for which the wallet holds no key, unless you pass
 `--drop-view-only`.
 
+### Import a zcashd wallet
+
+`zcashd-to-zewif` converts a zcashd `wallet.dat` file to a ZeWIF file, and encrypts the spending keys
+in it to an age identity. `init-zewif` makes a new wallet from that file:
+
+```
+zcash-devtool zcashd-to-zewif -i <identity_file> -s zecrocks <wallet.dat> <wallet.zewif>
+zcash-devtool wallet -w <wallet_dir> init-zewif -i <identity_file> -s zecrocks <wallet.zewif>
+zcash-devtool wallet -w <wallet_dir> sync -s zecrocks
+```
+
+`import-zewif` has the same options, and adds the accounts to an existing wallet. Its identity file
+must decrypt the keys of that wallet and the keys of the ZeWIF file. If these have different
+identities, put both identities in one file; the command encrypts the new keys to the identity of
+the wallet. The command refuses an account that the wallet
+already has. With `--view-only` in place of `-i`, both commands import the accounts without their
+spending keys.
+
+Without `--offline`, both commands send the transaction IDs of the wallet and the birthdays of its
+accounts to the server.
+
+The wallet stores the seeds and the Sapling spending keys of the ZeWIF file. It does not store the
+private keys of standalone transparent addresses, or Sprout keys. A transparent address is standalone
+if no seed derives it. zcashd before v4.7.0 generated all its transparent addresses in this way, and
+`importprivkey` adds such addresses. The commands print a warning with the number of keys that they
+left out. In that case, keep the ZeWIF file and its identity file: they may be the only copy of these
+keys. The wallet shows the funds of the standalone transparent addresses, but cannot spend them, and
+`wallet shield` leaves them out.
+
 ### Bonsai on NU8 Testnet and regtest
 
 Use `wallet bonsai` with a seed-derived wallet and the age identity used when creating or restoring it. NU8 activates at block 4,726,000 on public Testnet. For a new regtest wallet, set `nu8` in the file passed to `wallet init --activation-heights`. For an existing wallet, update `nu8` in the `[activation_heights]` table of its `keys.toml`. The node and wallet must use the same activation height. Network upgrades activate in order, so every upgrade before `nu8` also needs a height, and that height is no greater than the height of `nu8`. The wallet refuses a file or a table that gives an upgrade a height while an earlier upgrade is absent or is `"never"`.

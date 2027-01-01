@@ -3,26 +3,27 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use age::Identity;
-use sapling::zip32::{DiversifiableFullViewingKey, ExtendedSpendingKey};
+use sapling::zip32::{DiversifiableFullViewingKey, ExtendedFullViewingKey, ExtendedSpendingKey};
 use secp256k1::PublicKey;
 use secrecy::{ExposeSecret as _, SecretString, SecretVec};
 use transparent::address::TransparentAddress;
 use zcash_keys::{
+    address::TransparentReceiver,
     constants::{hrp_sapling_extended_full_viewing_key, hrp_sapling_extended_spending_key},
     encoding::{AddressCodec as _, decode_extended_full_viewing_key, decode_extended_spending_key},
     keys::{
         DerivationError, UnifiedFullViewingKey, UnifiedSpendingKey,
-        transparent::{Key, NonHardenedChildIndex, TransparentKeyScope},
+        transparent::{IncomingViewingKey as _, Key, NonHardenedChildIndex, TransparentKeyScope},
         zcashd::LegacyAddressIndex,
     },
 };
 use zcash_protocol::consensus::{NetworkConstants as _, Parameters};
-use zip32::{AccountId, ChildIndex, fingerprint::SeedFingerprint};
+use zip32::{AccountId, ChildIndex, DiversifierIndex, fingerprint::SeedFingerprint};
 
 use crate::{
     config::NewKeys,
     seed::{PhraseLanguage, Seed, SeedError, SeedMaterial},
-    spend_authority::is_sapling_only,
+    spend_authority::{derives, is_sapling_only},
 };
 
 /// A reason why the keys of a document cannot be imported. The messages never repeat a part of a
@@ -73,9 +74,96 @@ pub(crate) enum SecretsError {
     /// An account records an account index or an address index that ZIP 32 does not permit.
     #[error("the ZeWIF file contains an account with an invalid ZIP 32 derivation")]
     DerivationPath,
+    /// A seed of the document does not derive the viewing key of an account that records this seed.
+    #[error(
+        "the seed that the ZeWIF file records for account '{account}' does not derive the viewing \
+         key of the account"
+    )]
+    DerivedKeyMismatch { account: String },
+    /// Two accounts have a part of their viewing keys in common.
+    #[error(
+        "accounts '{first}' and '{second}' of the ZeWIF file have a part of their viewing keys in \
+         common"
+    )]
+    OverlappingAccounts { first: String, second: String },
     /// The keys of an account cannot be derived from its seed.
     #[error("cannot derive the keys of an account of the ZeWIF file from its seed: {0:?}")]
     Derivation(DerivationError),
+}
+
+/// A part of a viewing key by which the wallet database finds the account of the key.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum KeyItem {
+    Orchard(Vec<u8>),
+    Sapling(Vec<u8>),
+    P2pkh(Vec<u8>),
+    P2sh(Vec<u8>),
+    /// The first post-quantum address.
+    PostQuantum(TransparentReceiver),
+}
+
+/// Returns the parts of a viewing key by which the wallet database finds its account.
+///
+/// Preconditions: None.
+///
+/// Inputs: `ufvk` is the viewing key.
+///
+/// Outputs: the parts, which are those of its incoming viewing key.
+/// [`SecretsError::ViewingKeyEncoding`] if the wallet library does not support the viewing key.
+///
+/// Side effects: None.
+fn key_items(ufvk: &UnifiedFullViewingKey) -> Result<Vec<KeyItem>, SecretsError> {
+    let uivk = ufvk
+        .to_unified_incoming_viewing_key()
+        .map_err(|_| SecretsError::ViewingKeyEncoding)?;
+    let orchard = uivk.orchard().as_ref().map(|key| key.to_bytes().to_vec());
+    let sapling = uivk.sapling().as_ref().map(|key| key.to_bytes().to_vec());
+    let receiver = uivk.zip273_receiver_at(DiversifierIndex::new());
+    Ok([
+        orchard.map(KeyItem::Orchard),
+        sapling.map(KeyItem::Sapling),
+        uivk.p2pkh().map(|key| KeyItem::P2pkh(key.serialize())),
+        uivk.p2sh().map(|key| KeyItem::P2sh(key.to_bytes())),
+        receiver.map(|receiver| KeyItem::PostQuantum(receiver.into())),
+    ]
+    .into_iter()
+    .flatten()
+    .collect())
+}
+
+/// Returns an error if two accounts that the importer adds have a part of their viewing keys in
+/// common.
+///
+/// The importer would refuse the second account, or add its keys to the first account.
+///
+/// Preconditions: None.
+///
+/// Inputs: `document` is the document; `methods` are the methods for its accounts.
+///
+/// Outputs: [`SecretsError::OverlappingAccounts`] with the first two such accounts.
+///
+/// Side effects: None.
+fn refuse_overlapping_accounts(
+    document: &::zewif::Zewif,
+    methods: &BTreeMap<Position, ImportMethod>,
+) -> Result<(), SecretsError> {
+    accounts(document)
+        .filter_map(|(position, account)| Some((account.name(), methods.get(&position)?.ufvk()?)))
+        .try_fold(
+            BTreeMap::<KeyItem, &str>::new(),
+            |mut owners, (name, ufvk)| {
+                let items = key_items(&ufvk)?;
+                if let Some(first) = items.iter().find_map(|item| owners.get(item)) {
+                    return Err(SecretsError::OverlappingAccounts {
+                        first: (*first).to_owned(),
+                        second: name.to_owned(),
+                    });
+                }
+                owners.extend(items.into_iter().map(|item| (item, name)));
+                Ok(owners)
+            },
+        )
+        .map(|_| ())
 }
 
 /// How the importer of the wallet library adds an account of a document to the wallet.
@@ -85,6 +173,8 @@ pub(crate) enum ImportMethod {
     /// The importer adds an account that has only a Sapling viewing key.
     SaplingOnly {
         viewing_key: Box<DiversifiableFullViewingKey>,
+        /// The same key, as the importer stores it.
+        ufvk: Box<UnifiedFullViewingKey>,
         /// The prepared document must not record the derivation of the account. Otherwise, the
         /// importer would derive another account from the seed.
         omit_derivation: bool,
@@ -93,6 +183,20 @@ pub(crate) enum ImportMethod {
     ViewingKey(Box<UnifiedFullViewingKey>),
     /// The importer leaves out the account.
     Skipped,
+}
+
+impl ImportMethod {
+    /// Returns the viewing key of the account in the wallet, or `None` if the importer leaves out
+    /// the account.
+    pub(crate) fn ufvk(&self) -> Option<UnifiedFullViewingKey> {
+        match self {
+            ImportMethod::Derived(usk) => Some(usk.to_unified_full_viewing_key()),
+            ImportMethod::SaplingOnly { ufvk, .. } | ImportMethod::ViewingKey(ufvk) => {
+                Some(ufvk.as_ref().clone())
+            }
+            ImportMethod::Skipped => None,
+        }
+    }
 }
 
 /// The numbers of spending keys of a document that an import leaves out, and that the devtool
@@ -112,26 +216,38 @@ impl OmittedKeys {
     }
 }
 
-/// What an import takes from a document.
-pub(crate) struct ImportPlan {
-    /// The seeds of the document.
-    pub(crate) seeds: Vec<Seed>,
-    /// The keys to store in the wallet config.
-    pub(crate) keys: NewKeys,
-    /// The method for each account, by the index of its wallet in the document and its index in
-    /// that wallet.
-    pub(crate) methods: BTreeMap<(usize, usize), ImportMethod>,
-    pub(crate) omitted: OmittedKeys,
+/// The position of an account in a document: the index of its wallet in the document, and its index
+/// in that wallet.
+pub(crate) type Position = (usize, usize);
+
+/// Returns the accounts of a document with their positions, in the order of the document.
+pub(crate) fn accounts(
+    document: &::zewif::Zewif,
+) -> impl Iterator<Item = (Position, &::zewif::Account)> {
+    document
+        .wallets()
+        .iter()
+        .enumerate()
+        .flat_map(|(w, wallet)| {
+            let accounts = wallet.accounts().iter().enumerate();
+            accounts.map(move |(a, account)| ((w, a), account))
+        })
 }
 
-impl ImportPlan {
-    /// Whether the import stores the Sapling spending key of a viewing key.
-    pub(crate) fn holds_sapling_key(&self, viewing_key: &DiversifiableFullViewingKey) -> bool {
-        self.keys
-            .sapling
-            .iter()
-            .any(|key| &key.to_diversifiable_full_viewing_key() == viewing_key)
-    }
+/// What an import takes from a document.
+pub(crate) struct ImportPlan {
+    /// The seeds of the document, for the importer. `None` for an import without keys.
+    pub(crate) secrets: Option<::zewif::SecretStore>,
+    /// The keys to store in the wallet config.
+    pub(crate) keys: NewKeys,
+    /// The method for each account of the document.
+    pub(crate) methods: BTreeMap<Position, ImportMethod>,
+    /// The accounts from which the wallet can spend after the import.
+    pub(crate) spendable: BTreeSet<Position>,
+    /// The names of the accounts that the document marks as spending, and from which the wallet
+    /// cannot spend after the import.
+    pub(crate) unspendable: Vec<String>,
+    pub(crate) omitted: OmittedKeys,
 }
 
 /// Decrypts the secret store of a document.
@@ -245,8 +361,8 @@ fn sapling_key_of<P: Parameters>(
     )
     .map_err(|_| SecretsError::SaplingKeyEncoding)?;
     let viewing_key =
-        sapling_viewing_key_of(params, entry.fvk()).ok_or(SecretsError::SaplingKeyEncoding)?;
-    if key.to_diversifiable_full_viewing_key() == viewing_key {
+        sapling_extfvk_of(params, entry.fvk()).ok_or(SecretsError::SaplingKeyEncoding)?;
+    if key.to_diversifiable_full_viewing_key() == viewing_key.to_diversifiable_full_viewing_key() {
         Ok(key)
     } else {
         Err(SecretsError::SaplingKeyMismatch)
@@ -254,16 +370,15 @@ fn sapling_key_of<P: Parameters>(
 }
 
 /// Decodes a Sapling viewing key of a document. Returns `None` if it is not a key of the network.
-fn sapling_viewing_key_of<P: Parameters>(
+fn sapling_extfvk_of<P: Parameters>(
     params: &P,
     viewing_key: &::zewif::sapling::SaplingExtendedFullViewingKey,
-) -> Option<DiversifiableFullViewingKey> {
+) -> Option<ExtendedFullViewingKey> {
     decode_extended_full_viewing_key(
         hrp_sapling_extended_full_viewing_key(params.network_type()),
         viewing_key.encoding(),
     )
     .ok()
-    .map(|key| key.to_diversifiable_full_viewing_key())
 }
 
 /// Returns the derivation of an account with its seed, if the document has that seed.
@@ -317,20 +432,33 @@ fn import_method<P: Parameters>(
                 Some(viewing_key) if held.is_none() || has_legacy_index => {
                     Ok(ImportMethod::SaplingOnly {
                         viewing_key: Box::new(viewing_key.clone()),
+                        ufvk: Box::new(ufvk.clone()),
                         omit_derivation: has_legacy_index,
                     })
                 }
-                _ => Ok(derived()?.unwrap_or(ImportMethod::ViewingKey(Box::new(ufvk)))),
+                _ => match derived()? {
+                    Some(ImportMethod::Derived(usk)) if !derives(&usk, &ufvk) => {
+                        Err(SecretsError::DerivedKeyMismatch {
+                            account: account.name().to_owned(),
+                        })
+                    }
+                    Some(method) => Ok(method),
+                    None => Ok(ImportMethod::ViewingKey(Box::new(ufvk))),
+                },
             }
         }
         ::zewif::AccountViewingKey::SaplingExtFvk(viewing_key) => {
             check_derivation(account)?;
-            sapling_viewing_key_of(params, viewing_key)
-                .map(|viewing_key| ImportMethod::SaplingOnly {
-                    viewing_key: Box::new(viewing_key),
-                    omit_derivation: false,
-                })
-                .ok_or(SecretsError::ViewingKeyEncoding)
+            let viewing_key =
+                sapling_extfvk_of(params, viewing_key).ok_or(SecretsError::ViewingKeyEncoding)?;
+            Ok(ImportMethod::SaplingOnly {
+                viewing_key: Box::new(viewing_key.to_diversifiable_full_viewing_key()),
+                ufvk: Box::new(
+                    UnifiedFullViewingKey::from_sapling_extended_full_viewing_key(viewing_key)
+                        .map_err(SecretsError::Derivation)?,
+                ),
+                omit_derivation: false,
+            })
         }
         ::zewif::AccountViewingKey::TransparentAddressSet => {
             Ok(derived()?.unwrap_or(ImportMethod::Skipped))
@@ -427,7 +555,8 @@ fn transparent_pubkey_of<P: Parameters>(
 /// Outputs: the plan. It stores every seed, and the Sapling spending key of each account that has
 /// only a Sapling viewing key and that the importer does not derive. The function derives such a key
 /// if the store lacks it and has the seed of the account. An error if a key of the store is not
-/// valid, or if it does not match what the document records for it.
+/// valid, or if it does not match what the document records for it. An error if two accounts have a
+/// part of their viewing keys in common.
 ///
 /// Side effects: None.
 pub(crate) fn plan_import<P: Parameters>(
@@ -449,43 +578,47 @@ pub(crate) fn plan_import<P: Parameters>(
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut methods = BTreeMap::new();
+    let mut spendable = BTreeSet::new();
     let mut sapling = Vec::<ExtendedSpendingKey>::new();
     // The viewing keys of the Sapling keys that the devtool has or can derive.
     let mut available = Vec::<DiversifiableFullViewingKey>::new();
     let mut available_pubkeys = BTreeSet::new();
-    for (w, wallet) in document.wallets().iter().enumerate() {
-        for (a, account) in wallet.accounts().iter().enumerate() {
-            let method = import_method(params, account, &seeds)?;
-            let key = match &method {
-                ImportMethod::Derived(usk) => {
-                    available_pubkeys.extend(derived_pubkeys(params, account, usk));
-                    usk.sapling().cloned()
+    for (position, account) in accounts(document) {
+        let method = import_method(params, account, &seeds)?;
+        let key = match &method {
+            ImportMethod::Derived(usk) => {
+                spendable.insert(position);
+                available_pubkeys.extend(derived_pubkeys(params, account, usk));
+                usk.sapling().cloned()
+            }
+            ImportMethod::SaplingOnly { viewing_key, .. } => {
+                let matches = |key: &ExtendedSpendingKey| {
+                    &key.to_diversifiable_full_viewing_key() == viewing_key.as_ref()
+                };
+                let key = match recorded.iter().find(|key| matches(key)) {
+                    Some(key) => Some(key.clone()),
+                    None => held_derivation(account, &seeds)
+                        .map(|(seed, source)| derive_sapling_key(params, seed, source))
+                        .transpose()?
+                        .filter(matches),
+                };
+                if key.is_some() && account.purpose() != Some(::zewif::AccountPurpose::ViewOnly) {
+                    spendable.insert(position);
                 }
-                ImportMethod::SaplingOnly { viewing_key, .. } => {
-                    let matches = |key: &ExtendedSpendingKey| {
-                        &key.to_diversifiable_full_viewing_key() == viewing_key.as_ref()
-                    };
-                    let key = match recorded.iter().find(|key| matches(key)) {
-                        Some(key) => Some(key.clone()),
-                        None => held_derivation(account, &seeds)
-                            .map(|(seed, source)| derive_sapling_key(params, seed, source))
-                            .transpose()?
-                            .filter(matches),
-                    };
-                    sapling.extend(key.clone().filter(|_| !sapling.iter().any(matches)));
-                    key
-                }
-                ImportMethod::ViewingKey(_) | ImportMethod::Skipped => None,
-            };
-            available.extend(key.into_iter().flat_map(|key| {
-                [Some(key.clone()), key.derive_internal()]
-                    .into_iter()
-                    .flatten()
-                    .map(|key| key.to_diversifiable_full_viewing_key())
-            }));
-            methods.insert((w, a), method);
-        }
+                sapling.extend(key.clone().filter(|_| !sapling.iter().any(matches)));
+                key
+            }
+            ImportMethod::ViewingKey(_) | ImportMethod::Skipped => None,
+        };
+        available.extend(key.into_iter().flat_map(|key| {
+            [Some(key.clone()), key.derive_internal()]
+                .into_iter()
+                .flatten()
+                .map(|key| key.to_diversifiable_full_viewing_key())
+        }));
+        methods.insert(position, method);
     }
+    refuse_overlapping_accounts(document, &methods)?;
 
     let omitted = secrets.map_or(OmittedKeys::default(), |store| OmittedKeys {
         transparent: store
@@ -504,12 +637,26 @@ pub(crate) fn plan_import<P: Parameters>(
         unified: store.unified_keys().len(),
     });
     Ok(ImportPlan {
-        seeds,
+        secrets: secrets.map(|store| {
+            let mut seeds = ::zewif::SecretStore::new();
+            for entry in store.seeds() {
+                seeds.add_seed(entry.clone());
+            }
+            seeds
+        }),
         keys: NewKeys {
             seeds: materials,
             sapling,
         },
         methods,
+        unspendable: accounts(document)
+            .filter(|(position, account)| {
+                account.purpose() == Some(::zewif::AccountPurpose::Spending)
+                    && !spendable.contains(position)
+            })
+            .map(|(_, account)| account.name().to_owned())
+            .collect(),
+        spendable,
         omitted,
     })
 }
@@ -519,22 +666,17 @@ mod tests {
     use super::*;
 
     use age::pq;
-    use zcash_keys::encoding::{encode_extended_full_viewing_key, encode_extended_spending_key};
+    use zcash_keys::encoding::encode_extended_spending_key;
 
     use crate::{
-        commands::wallet::zewif::tests::document,
+        commands::wallet::zewif::{fixtures::*, tests::document},
         data::Network,
         testing::{seed, usk},
     };
 
-    const NETWORK: Network = Network::Test;
     /// The first words of the phrases in the tests.
     const ENGLISH: &str = "abandon abandon abandon abandon abandon abandon abandon abandon \
                            abandon abandon abandon about";
-
-    fn fingerprint(seed: &Seed) -> ::zewif::SeedFingerprint {
-        ::zewif::SeedFingerprint::new(seed.fingerprint().to_string())
-    }
 
     /// Encodes a fingerprint with a padding that is not zero.
     fn nonzero_padding(fingerprint: &::zewif::SeedFingerprint) -> String {
@@ -553,14 +695,6 @@ mod tests {
             .collect()
     }
 
-    fn raw_seed(byte: u8) -> ::zewif::SeedEntry {
-        let bytes = ::zewif::LegacySeed::from_slice(seed(byte).bytes().expose_secret()).unwrap();
-        ::zewif::SeedEntry::new(
-            fingerprint(&seed(byte)),
-            ::zewif::SeedMaterial::LegacySeed(bytes),
-        )
-    }
-
     fn phrase(text: &str, language: Option<::zewif::MnemonicLanguage>) -> ::zewif::SeedMaterial {
         ::zewif::SeedMaterial::Bip39Mnemonic(::zewif::Bip39Mnemonic::new(text, language))
     }
@@ -568,85 +702,6 @@ mod tests {
     fn phrase_seed(text: &str, language: PhraseLanguage) -> Seed {
         let phrase = SecretString::new(text.to_owned());
         SeedMaterial::Bip39 { phrase, language }.seed().unwrap()
-    }
-
-    fn sapling_key(byte: u8) -> ExtendedSpendingKey {
-        ExtendedSpendingKey::master(&[byte; 32]).unwrap()
-    }
-
-    fn encoded_fvk(key: &ExtendedSpendingKey) -> ::zewif::sapling::SaplingExtendedFullViewingKey {
-        #[allow(deprecated)]
-        let key = key.to_extended_full_viewing_key();
-        let hrp = hrp_sapling_extended_full_viewing_key(NETWORK.network_type());
-        ::zewif::sapling::SaplingExtendedFullViewingKey::new(encode_extended_full_viewing_key(
-            hrp, &key,
-        ))
-    }
-
-    fn encoded_key(key: &ExtendedSpendingKey) -> ::zewif::sapling::SaplingExtendedSpendingKey {
-        let hrp = hrp_sapling_extended_spending_key(NETWORK.network_type());
-        ::zewif::sapling::SaplingExtendedSpendingKey::new(encode_extended_spending_key(hrp, key))
-    }
-
-    fn sapling_entry(key: &ExtendedSpendingKey) -> ::zewif::SaplingKeyEntry {
-        ::zewif::SaplingKeyEntry::new(encoded_fvk(key), encoded_key(key))
-    }
-
-    fn source(byte: u8, index: u32, legacy_index: Option<u32>) -> ::zewif::KeySource {
-        ::zewif::KeySource::Derived(::zewif::DerivedKeySource::new(
-            fingerprint(&seed(byte)),
-            index,
-            legacy_index,
-        ))
-    }
-
-    fn account(
-        viewing_key: ::zewif::AccountViewingKey,
-        source: Option<::zewif::KeySource>,
-    ) -> ::zewif::Account {
-        let mut account = ::zewif::Account::new(viewing_key);
-        source
-            .into_iter()
-            .for_each(|source| account.set_key_source(source));
-        account
-    }
-
-    fn sapling_account(
-        key: &ExtendedSpendingKey,
-        source: Option<::zewif::KeySource>,
-    ) -> ::zewif::Account {
-        account(
-            ::zewif::AccountViewingKey::SaplingExtFvk(encoded_fvk(key)),
-            source,
-        )
-    }
-
-    fn ufvk_of(usk: &UnifiedSpendingKey) -> ::zewif::AccountViewingKey {
-        let ufvk = usk.to_unified_full_viewing_key().encode(&NETWORK).unwrap();
-        ::zewif::AccountViewingKey::Ufvk(::zewif::UnifiedFullViewingKey::new(ufvk))
-    }
-
-    fn sapling_ufvk(key: &ExtendedSpendingKey) -> ::zewif::AccountViewingKey {
-        ufvk_of(&UnifiedSpendingKey::from_parts(None, Some(key.clone()), None).unwrap())
-    }
-
-    /// The key at a zcashd legacy address index of a seed.
-    fn legacy_key(byte: u8, address_index: u32) -> ExtendedSpendingKey {
-        let path = [32, 1, 0x7FFF_FFFF, address_index].map(ChildIndex::hardened);
-        let master = ExtendedSpendingKey::master(seed(byte).bytes().expose_secret()).unwrap();
-        ExtendedSpendingKey::from_path(&master, &path).unwrap()
-    }
-
-    fn store(
-        seeds: Vec<::zewif::SeedEntry>,
-        sapling: &[&ExtendedSpendingKey],
-    ) -> ::zewif::SecretStore {
-        let mut store = ::zewif::SecretStore::new();
-        seeds.into_iter().for_each(|entry| store.add_seed(entry));
-        sapling
-            .iter()
-            .for_each(|key| store.add_sapling_key(sapling_entry(key)));
-        store
     }
 
     fn plan(
@@ -691,16 +746,15 @@ mod tests {
                 ),
             ),
         ];
-        let plan = plan(vec![], &store(entries, &[])).unwrap();
+        let plan = plan(vec![], &store(entries.clone(), &[])).unwrap();
         let expected = [&seed(1), &english, &spanish].map(|seed| *seed.fingerprint());
-        let used: Vec<_> = plan.seeds.iter().map(|seed| *seed.fingerprint()).collect();
+        assert_eq!(plan.secrets.unwrap(), store(entries, &[]));
         let stored: Vec<_> = plan
             .keys
             .seeds
             .iter()
             .map(|material| *material.seed().unwrap().fingerprint())
             .collect();
-        assert_eq!(used, expected);
         assert_eq!(stored, expected);
         assert!(!plan.omitted.any());
     }
@@ -776,13 +830,35 @@ mod tests {
         ];
         let plan = plan(accounts, &store(vec![], &[&keys[2], &keys[1], &keys[0]])).unwrap();
         assert!(stored(&plan) == viewing_keys(&[&keys[0], &keys[1]]));
-        assert!(plan.holds_sapling_key(&keys[0].to_diversifiable_full_viewing_key()));
-        assert!(!plan.holds_sapling_key(&keys[2].to_diversifiable_full_viewing_key()));
+        assert_eq!(plan.spendable, BTreeSet::from([(0, 0), (0, 1)]));
         let omitted = OmittedKeys {
             sapling: 1,
             ..Default::default()
         };
         assert_eq!(plan.omitted, omitted);
+    }
+
+    #[test]
+    fn a_plan_lists_the_spending_accounts_from_which_the_wallet_cannot_spend() {
+        use ::zewif::AccountPurpose::{Spending, ViewOnly};
+
+        let (held, other) = (sapling_key(1), sapling_key(2));
+        let (watched, viewed) = (sapling_key(3), sapling_key(4));
+        let accounts = [
+            (&held, "held", Spending),
+            (&watched, "watched", ViewOnly),
+            (&other, "other", Spending),
+            (&viewed, "viewed", ViewOnly),
+        ]
+        .map(|(key, name, purpose)| {
+            let mut account = sapling_account(key, None);
+            account.set_name(name);
+            account.set_purpose(purpose);
+            account
+        });
+        let plan = plan(accounts.to_vec(), &store(vec![], &[&held, &watched])).unwrap();
+        assert_eq!(plan.spendable, BTreeSet::from([(0, 0)]));
+        assert_eq!(plan.unspendable, ["other"]);
     }
 
     #[test]
@@ -843,45 +919,87 @@ mod tests {
     fn the_importer_derives_an_account_only_from_a_seed_of_the_document() {
         let keys = usk(NETWORK, &seed(1), 2);
         let sapling = keys.sapling().unwrap();
-        let addresses = ::zewif::AccountViewingKey::TransparentAddressSet;
-        let accounts = || {
-            vec![
-                account(ufvk_of(&keys), Some(source(1, 2, None))),
-                account(sapling_ufvk(sapling), Some(source(1, 2, None))),
-                account(addresses.clone(), Some(source(1, 2, None))),
-            ]
+        let method = |viewing_key, secrets: Option<&::zewif::SecretStore>| {
+            let document = document(vec![account(viewing_key, Some(source(1, 2, None)))]);
+            let plan = plan_import(&NETWORK, &document, secrets).unwrap();
+            assert!(plan.keys.sapling.is_empty());
+            plan.methods.into_values().next().unwrap()
         };
-        let methods = |plan: ImportPlan| plan.methods.into_values().collect::<Vec<_>>();
+        let addresses = ::zewif::AccountViewingKey::TransparentAddressSet;
 
-        let with_seed = plan(accounts(), &store(vec![raw_seed(1)], &[])).unwrap();
-        assert!(with_seed.keys.sapling.is_empty());
-        for method in methods(with_seed) {
-            let ImportMethod::Derived(derived) = method else {
+        let held = store(vec![raw_seed(1)], &[]);
+        for viewing_key in [ufvk_of(&keys), sapling_ufvk(sapling), addresses.clone()] {
+            let ImportMethod::Derived(derived) = method(viewing_key, Some(&held)) else {
                 panic!("the document has the seed");
             };
             assert!(derived.sapling().unwrap().to_bytes() == sapling.to_bytes());
         }
 
-        let other_seed = plan(accounts(), &store(vec![raw_seed(2)], &[])).unwrap();
-        let without_keys = plan_import(&NETWORK, &document(accounts()), None).unwrap();
-        for plan in [other_seed, without_keys] {
-            assert!(plan.keys.sapling.is_empty());
-            let methods = methods(plan);
-            let [
-                ImportMethod::ViewingKey(ufvk),
-                ImportMethod::SaplingOnly {
-                    viewing_key,
-                    omit_derivation: false,
-                },
-                ImportMethod::Skipped,
-            ] = &methods[..]
-            else {
-                panic!("the importer does not have the seed of the accounts");
+        let other = store(vec![raw_seed(2)], &[]);
+        for secrets in [Some(&other), None] {
+            let ImportMethod::ViewingKey(ufvk) = method(ufvk_of(&keys), secrets) else {
+                panic!("the importer does not have the seed");
             };
             let expected = keys.to_unified_full_viewing_key();
             assert_eq!(ufvk.encode(&NETWORK), expected.encode(&NETWORK));
-            assert!(**viewing_key == sapling.to_diversifiable_full_viewing_key());
+            let ImportMethod::SaplingOnly {
+                viewing_key,
+                omit_derivation: false,
+                ..
+            } = method(sapling_ufvk(sapling), secrets)
+            else {
+                panic!("the account has only a Sapling viewing key");
+            };
+            assert!(*viewing_key == sapling.to_diversifiable_full_viewing_key());
+            let skipped = method(addresses.clone(), secrets);
+            assert!(matches!(skipped, ImportMethod::Skipped));
         }
+    }
+
+    #[test]
+    fn a_seed_that_does_not_derive_the_viewing_key_of_its_account_is_refused() {
+        let other = ufvk_of(&usk(NETWORK, &seed(1), 3));
+        let mut account = account(other, Some(source(1, 2, None)));
+        account.set_name("savings");
+        let error = plan(vec![account], &store(vec![raw_seed(1)], &[])).err();
+        assert!(matches!(
+            error,
+            Some(SecretsError::DerivedKeyMismatch { account }) if account == "savings"
+        ));
+    }
+
+    #[test]
+    fn accounts_with_a_common_part_of_their_viewing_keys_are_refused() {
+        let keys = usk(NETWORK, &seed(1), 2);
+        let sapling = || {
+            let mut account = sapling_account(keys.sapling().unwrap(), None);
+            account.set_name("sapling");
+            account
+        };
+        let derived = |viewing_key| {
+            let mut account = account(viewing_key, Some(source(1, 2, None)));
+            account.set_name("derived");
+            account
+        };
+        let addresses = || derived(::zewif::AccountViewingKey::TransparentAddressSet);
+        let held = store(vec![raw_seed(1)], &[]);
+        for (accounts, expected) in [
+            (
+                vec![sapling(), derived(ufvk_of(&keys))],
+                ("sapling", "derived"),
+            ),
+            (vec![addresses(), sapling()], ("derived", "sapling")),
+        ] {
+            let error = plan(accounts, &held).err();
+            assert!(matches!(
+                error,
+                Some(SecretsError::OverlappingAccounts { first, second })
+                    if (first.as_str(), second.as_str()) == expected
+            ));
+        }
+        // Without the seed, the importer leaves out the second account.
+        let accounts = document(vec![sapling(), addresses()]);
+        assert!(plan_import(&NETWORK, &accounts, None).is_ok());
     }
 
     #[test]

@@ -54,7 +54,7 @@ pub(crate) enum Command {
     /// terminal.
     InitSaplingExtsk(init_sapling_extsk::Command),
 
-    /// Initialise a new view-only light wallet from a ZeWIF interchange file
+    /// Initialise a new light wallet from a ZeWIF interchange file
     InitZewif(init_zewif::Command),
 
     /// Restore a wallet from an existing mnemonic phrase

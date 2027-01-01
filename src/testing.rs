@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use age::{Identity, Recipient, pq};
+use age::{Identity, pq};
 use bip0039::{English, Mnemonic};
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use secrecy::{ExposeSecret as _, SecretVec};
@@ -98,8 +98,8 @@ impl DiskWallet {
     /// Stores keys in the config.
     pub(crate) fn store(&self, keys: &NewKeys) {
         let identities: [Box<dyn Identity + Send + Sync>; 1] = [Box::new(self.identity.clone())];
-        let recipients: [Box<dyn Recipient + Send>; 1] = [Box::new(self.identity.to_public())];
-        WalletConfig::store_keys(Some(self.path()), &identities, &recipients, keys).unwrap();
+        let recipient = self.identity.to_public();
+        WalletConfig::store_keys(Some(self.path()), &identities, &[&recipient], keys).unwrap();
     }
 
     /// Stores raw seeds in the config.

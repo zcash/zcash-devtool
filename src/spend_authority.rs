@@ -109,7 +109,7 @@ pub(crate) fn seed_derivation<A: Account>(account: &A) -> Option<&Zip32Derivatio
 /// Returns whether a spending key is the key of a viewing key. The comparison covers the P2PKH,
 /// Sapling and Orchard items of `ufvk`, which are the items that a unified spending key can have,
 /// and requires at least one of them.
-fn derives(usk: &UnifiedSpendingKey, ufvk: &UnifiedFullViewingKey) -> bool {
+pub(crate) fn derives(usk: &UnifiedSpendingKey, ufvk: &UnifiedFullViewingKey) -> bool {
     /// Whether the account's item equals the derived one. `None` if the account has no item.
     fn matches<T: PartialEq>(recorded: Option<&T>, derived: Option<&T>) -> Option<bool> {
         recorded.map(|recorded| derived == Some(recorded))
@@ -625,7 +625,7 @@ mod tests {
         WalletConfig::store_keys(
             Some(dir.path()),
             &identities(&[&for_mnemonic]),
-            &[Box::new(for_seed.to_public())],
+            &[&for_seed.to_public()],
             &NewKeys {
                 seeds: vec![SeedMaterial::Raw(SecretVec::new(vec![1; 32]))],
                 sapling: vec![],
@@ -635,7 +635,7 @@ mod tests {
         WalletConfig::store_keys(
             Some(dir.path()),
             &identities(&[&for_mnemonic, &for_seed]),
-            &[Box::new(for_key.to_public())],
+            &[&for_key.to_public()],
             &NewKeys {
                 seeds: vec![],
                 sapling: vec![sapling_key(9)],
