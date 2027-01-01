@@ -1,7 +1,7 @@
 //! Tests of the `wallet send-manual` core against the `zcash_client_backend` test wallet,
 //! with mock provers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use sapling::{
     prover::mock::{MockOutputProver, MockSpendProver},
@@ -497,6 +497,43 @@ fn a_legacy_transparent_coin_builds_and_signs() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn a_coin_at_a_standalone_address_needs_the_key_of_the_address() {
+    let mut st = wallet_on(TestBuilder::<(), ()>::DEFAULT_NETWORK);
+    let account = st.test_account().unwrap().id();
+    let secret = secp256k1::SecretKey::from_secret_bytes([7; 32]).unwrap();
+    let pubkey = secret.public_key();
+    let address = TransparentAddress::from_pubkey(&pubkey);
+    st.wallet_mut()
+        .db_mut()
+        .import_standalone_transparent_pubkey(account, pubkey)
+        .unwrap();
+    let (h, _, txid) = st.generate_next_block_transparent(&[], &[(address, z(100_000))]);
+    st.scan_cached_blocks(h, 1);
+    let input = InputRef {
+        pool: InputPool::Transparent,
+        txid,
+        index: 0,
+    };
+    let mut req = request(vec![input.clone()], vec![transparent_output(&st, 10_000)]);
+    req.change_pool = Some(OutputPool::Orchard);
+    let params = *st.network();
+    let prepared = prepare(st.wallet_mut().db_mut(), &params, &[], &req).unwrap();
+    assert_eq!(prepared.legacy_addresses(), HashSet::from([address]));
+
+    let sign = |keys: &KeyStore| {
+        prepared.sign(st.wallet().db(), keys, &MockSpendProver, &MockOutputProver)
+    };
+    assert!(matches!(
+        sign(&keys(&st, vec![])),
+        Err(SendManualError::TransparentKeyNotHeld(missing)) if missing == input
+    ));
+    let with_key = keys(&st, vec![]).with_transparent_keys(HashMap::from([(address, secret)]));
+    let tx = sign(&with_key).unwrap();
+    assert_eq!(tx.transparent_bundle().unwrap().vin().len(), 1);
+    assert_eq!(orchard_value_balance(&tx), -75_000);
 }
 
 #[test]

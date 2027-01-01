@@ -38,6 +38,7 @@ use crate::{
 pub(crate) struct SpendData {
     pub(crate) ufvks: HashMap<AccountUuid, UnifiedFullViewingKey>,
     pub(crate) legacy_pubkeys: HashMap<InputRef, secp256k1::PublicKey>,
+    /// The derivation of the key of each legacy coin. A coin at a standalone address has none.
     pub(crate) legacy_paths: HashMap<InputRef, (TransparentKeyScope, NonHardenedChildIndex)>,
     pub(crate) pq_inputs: HashMap<InputRef, PqInputInfo<Zatoshis>>,
 }
@@ -52,8 +53,8 @@ pub(crate) struct SpendData {
 /// Outputs: the spend data. Errors: [`SendManualError::AccountWithoutKey`] when an input's
 /// account has no full viewing key, or when neither a seed nor one of `sapling_viewing_keys` can
 /// spend the input;
-/// [`SendManualError::UnsupportedTransparentInput`] for a legacy coin at an address that the
-/// wallet did not derive as P2PKH; [`SendManualError::PqKeyNotRegistered`] for a PQ coin whose
+/// [`SendManualError::UnsupportedTransparentInput`] for a legacy coin at an address that is not a
+/// P2PKH address whose public key the wallet has; [`SendManualError::PqKeyNotRegistered`] for a PQ coin whose
 /// receiver has no registered public key; a wallet error.
 ///
 /// Side effects: None.
@@ -98,21 +99,22 @@ where
                         &TransparentReceiver::Legacy(*address),
                     )?
                     .ok_or_else(unsupported)?;
-                let TransparentAddressSource::Derived {
-                    scope,
-                    address_index,
-                } = metadata.source()
-                else {
-                    return Err(unsupported());
+                let pubkey = match metadata.source() {
+                    TransparentAddressSource::Derived {
+                        scope,
+                        address_index,
+                    } => {
+                        data.legacy_paths
+                            .insert(input.input.clone(), (*scope, *address_index));
+                        ufvk.p2pkh()
+                            .ok_or_else(unsupported)?
+                            .derive_address_pubkey(*scope, *address_index)
+                            .map_err(|_| unsupported())?
+                    }
+                    TransparentAddressSource::StandalonePubkey(pubkey) => *pubkey,
+                    _ => return Err(unsupported()),
                 };
-                let pubkey = ufvk
-                    .p2pkh()
-                    .ok_or_else(unsupported)?
-                    .derive_address_pubkey(*scope, *address_index)
-                    .map_err(|_| unsupported())?;
                 data.legacy_pubkeys.insert(input.input.clone(), pubkey);
-                data.legacy_paths
-                    .insert(input.input.clone(), (*scope, *address_index));
             }
             InputSpend::Pq { coin, receiver } => {
                 let not_registered = || SendManualError::PqKeyNotRegistered(input.input.clone());
@@ -161,6 +163,8 @@ pub(crate) struct SigningKeys {
 /// [`SendManualError::ChangeAccountWithoutKey`] when `store` has no key for an account;
 /// [`SendManualError::SeedNotHeld`] or [`SendManualError::ChangeAccountSeedNotHeld`] when an
 /// account is derived from a seed that `store` does not hold;
+/// [`SendManualError::TransparentKeyNotHeld`] when `store` has no key for the standalone address
+/// of a coin;
 /// [`SendManualError::ViewingKeyMismatch`] when the seed of an account does not derive the
 /// viewing key of the account; [`SendManualError::InvalidSeed`] when a seed cannot derive
 /// post-quantum keys; [`SendManualError::SpendingKeyDerivation`] and [`SendManualError::KeyDerivation`] when a
@@ -243,14 +247,20 @@ where
                 .push(orchard::keys::SpendAuthorizingKey::from(sk));
         }
         for input in inputs.iter().filter(|i| i.account == account_id) {
-            if let Some((scope, index)) = spend_data.legacy_paths.get(&input.input) {
-                let secret = usk
+            let InputSpend::Legacy { address, .. } = &input.spend else {
+                continue;
+            };
+            let secret = match spend_data.legacy_paths.get(&input.input) {
+                Some((scope, index)) => usk
                     .transparent()
                     .ok_or_else(|| derivation_error(OutputPool::Transparent))?
                     .derive_secret_key(*scope, *index)
-                    .map_err(|_| derivation_error(OutputPool::Transparent))?;
-                keys.transparent.add_key(secret);
-            }
+                    .map_err(|_| derivation_error(OutputPool::Transparent))?,
+                None => *store
+                    .transparent_key(address)
+                    .ok_or_else(|| SendManualError::TransparentKeyNotHeld(input.input.clone()))?,
+            };
+            keys.transparent.add_key(secret);
         }
         if inputs
             .iter()

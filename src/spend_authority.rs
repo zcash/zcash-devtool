@@ -1,13 +1,22 @@
 //! The authority of the wallet to spend from an account.
 //!
 //! A wallet spends from an account either with a seed, from which the account is derived, or with
-//! a Sapling extended spending key that the user imported.
+//! a Sapling extended spending key that the user imported. An account can also have standalone
+//! transparent addresses, which no seed derives. The wallet spends a coin at such an address with
+//! an imported key of that address.
+
+use std::collections::{HashMap, HashSet};
 
 use age::Identity;
 use sapling::zip32::{DiversifiableFullViewingKey, ExtendedSpendingKey};
+use secp256k1::SecretKey;
 use secrecy::ExposeSecret as _;
-use zcash_client_backend::data_api::{
-    Account, AccountPurpose, AccountSource, WalletRead, Zip32Derivation, wallet::SpendingKeys,
+use transparent::address::TransparentAddress;
+use zcash_client_backend::{
+    data_api::{
+        Account, AccountPurpose, AccountSource, WalletRead, Zip32Derivation, wallet::SpendingKeys,
+    },
+    proposal::Proposal,
 };
 use zcash_keys::keys::{DerivationError, UnifiedFullViewingKey, UnifiedSpendingKey};
 use zcash_protocol::consensus::Parameters;
@@ -131,6 +140,32 @@ pub(crate) fn derives(usk: &UnifiedSpendingKey, ufvk: &UnifiedFullViewingKey) ->
 pub(crate) struct KeyStore {
     seeds: Vec<Seed>,
     sapling: Vec<ExtendedSpendingKey>,
+    transparent: HashMap<TransparentAddress, SecretKey>,
+}
+
+/// Decrypts the keys of the standalone addresses whose coins a proposal spends.
+///
+/// Preconditions: None.
+///
+/// Inputs: `config` is the wallet's config; `identities` are the age identities to decrypt with;
+/// `proposal` is the proposal.
+///
+/// Outputs: the key of each address that a transparent input of `proposal` spends from, and for
+/// which the wallet holds an imported key. An error if such a key cannot be decrypted.
+///
+/// Side effects: None.
+pub(crate) fn standalone_keys<FeeRuleT, NoteRef>(
+    config: &WalletConfig,
+    identities: &[Box<dyn Identity + Send + Sync>],
+    proposal: &Proposal<FeeRuleT, NoteRef>,
+) -> anyhow::Result<HashMap<TransparentAddress, SecretKey>> {
+    let addresses: HashSet<_> = proposal
+        .steps()
+        .iter()
+        .flat_map(|step| step.transparent_inputs())
+        .filter_map(|input| input.recipient().legacy().copied())
+        .collect();
+    config.decrypt_transparent_keys(identities, &addresses)
 }
 
 /// The keys that spend from one account.
@@ -147,7 +182,27 @@ pub(crate) enum SpendAuthority {
 impl KeyStore {
     /// Constructs a key store from seeds and imported Sapling keys.
     pub(crate) fn from_parts(seeds: Vec<Seed>, sapling: Vec<ExtendedSpendingKey>) -> Self {
-        Self { seeds, sapling }
+        Self {
+            seeds,
+            sapling,
+            transparent: HashMap::new(),
+        }
+    }
+
+    /// Returns the store with the given keys of standalone addresses, in place of its own.
+    pub(crate) fn with_transparent_keys(
+        self,
+        transparent: HashMap<TransparentAddress, SecretKey>,
+    ) -> Self {
+        Self {
+            transparent,
+            ..self
+        }
+    }
+
+    /// The key of a standalone address, if the store holds it.
+    pub(crate) fn transparent_key(&self, address: &TransparentAddress) -> Option<&SecretKey> {
+        self.transparent.get(address)
     }
 
     /// Decrypts the keys that spend from `accounts`.
@@ -284,7 +339,9 @@ impl SpendAuthority {
     ///
     /// Preconditions: `self` is the authority of `account`.
     ///
-    /// Inputs: `wallet` is the wallet database; `account` is the account.
+    /// Inputs: `wallet` is the wallet database; `account` is the account; `standalone` are the keys
+    /// of the standalone addresses whose coins the transaction spends, as [`standalone_keys`]
+    /// returns them.
     ///
     /// Outputs: the spending keys. If the account is derived from the seed, they include a
     /// signer for the account's post-quantum coins. Errors: those of [`with_pq_signer`].
@@ -294,18 +351,23 @@ impl SpendAuthority {
         self,
         wallet: &W,
         account: W::AccountId,
+        standalone: HashMap<TransparentAddress, SecretKey>,
     ) -> anyhow::Result<SpendingKeys>
     where
         W::Error: std::fmt::Debug,
     {
+        let standalone = standalone
+            .into_iter()
+            .map(|(address, key)| (address, vec![key]))
+            .collect();
         match self {
             SpendAuthority::Seed { usk, seed } => with_pq_signer(
-                SpendingKeys::from_unified_spending_key(*usk),
+                SpendingKeys::new(*usk, standalone),
                 wallet,
                 account,
                 seed.bytes(),
             ),
-            SpendAuthority::SaplingKey { usk } => Ok(SpendingKeys::from_unified_spending_key(*usk)),
+            SpendAuthority::SaplingKey { usk } => Ok(SpendingKeys::new(*usk, standalone)),
         }
     }
 }
@@ -440,7 +502,7 @@ mod tests {
         let keys = KeyStore::from_parts(vec![], vec![sapling_key(8), sapling_key(9)])
             .authority(&params, &account)
             .unwrap()
-            .into_spending_keys(st.wallet().db(), account.id())
+            .into_spending_keys(st.wallet().db(), account.id(), HashMap::new())
             .unwrap();
         let txids = create_proposed_transactions::<
             _,
@@ -629,6 +691,7 @@ mod tests {
             &NewKeys {
                 seeds: vec![SeedMaterial::Raw(SecretVec::new(vec![1; 32]))],
                 sapling: vec![],
+                transparent: vec![],
             },
         )
         .unwrap();
@@ -639,6 +702,7 @@ mod tests {
             &NewKeys {
                 seeds: vec![],
                 sapling: vec![sapling_key(9)],
+                transparent: vec![],
             },
         )
         .unwrap();

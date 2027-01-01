@@ -563,6 +563,7 @@ fn the_report_warns_about_every_kind_of_omitted_key() {
     let added = AddedKeys {
         seeds: 2,
         sapling: 1,
+        transparent: 0,
     };
     let id = AccountUuid::from_uuid(uuid::Uuid::from_u128(7));
     let report = KeyReport {

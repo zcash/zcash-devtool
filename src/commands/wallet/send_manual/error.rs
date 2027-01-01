@@ -63,9 +63,15 @@ pub(crate) enum SendManualError {
     ChangeAccountSeedNotHeld { account: Uuid },
     #[error(
         "input {0} is a coin at an address that send-manual cannot sign for. send-manual \
-         spends only P2PKH coins at wallet-derived addresses, and PQ coins at PQ receivers"
+         spends only P2PKH coins at addresses whose public keys the wallet has, and PQ coins at \
+         PQ receivers"
     )]
     UnsupportedTransparentInput(InputRef),
+    #[error(
+        "input {0} is a coin at a standalone transparent address, whose spending key this wallet \
+         does not hold"
+    )]
+    TransparentKeyNotHeld(InputRef),
     #[error("input {0} is a coin at a PQ receiver whose public key the wallet has not registered")]
     PqKeyNotRegistered(InputRef),
     #[error(

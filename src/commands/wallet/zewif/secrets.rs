@@ -647,6 +647,7 @@ pub(crate) fn plan_import<P: Parameters>(
         keys: NewKeys {
             seeds: materials,
             sapling,
+            transparent: vec![],
         },
         methods,
         unspendable: accounts(document)

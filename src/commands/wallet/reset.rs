@@ -599,6 +599,7 @@ mod tests {
         wallet.store(&NewKeys {
             seeds: vec![],
             sapling: keys.to_vec(),
+            transparent: vec![],
         });
     }
 

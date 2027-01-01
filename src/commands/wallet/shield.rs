@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
 
+use age::Identity;
 use anyhow::anyhow;
 use clap::Args;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
@@ -33,7 +34,9 @@ use crate::{
     config::WalletConfig,
     error,
     remote::ConnectionArgs,
-    spend_authority::{KeyStore, SeedRequired, SpendAuthority, SpendAuthorityError},
+    spend_authority::{
+        KeyStore, SeedRequired, SpendAuthority, SpendAuthorityError, standalone_keys,
+    },
     wallet_db::open_wallet_db,
 };
 
@@ -47,7 +50,7 @@ pub(crate) struct Command {
     #[arg(short, long, action = clap::ArgAction::Append)]
     address: Vec<String>,
 
-    /// age identity file to decrypt the seed of the account with
+    /// age identity file to decrypt the keys of the account with
     #[arg(short, long)]
     identity: String,
 
@@ -80,7 +83,8 @@ impl Command {
             .map(|address| TransparentAddress::decode(&params, &address))
             .collect::<Result<HashSet<_>, _>>()?;
 
-        let authority = shielding_authority(&config, self.identity, &account)?;
+        let identities = age::IdentityFile::from_file(self.identity)?.into_identities()?;
+        let authority = shielding_authority(&config, &identities, &account)?;
 
         let mut client = self.connection.connect(params, wallet_dir.as_ref()).await?;
 
@@ -124,7 +128,11 @@ impl Command {
         let Shieldable {
             receivers: from_receivers,
             without_key,
-        } = shieldable_receivers(transparent_balances, &addresses);
+        } = shieldable_receivers(
+            transparent_balances,
+            &addresses,
+            &config.transparent_key_addresses(),
+        );
         if !without_key.is_empty() {
             eprintln!(
                 "WARNING: this command does not shield the funds of these addresses, because the \
@@ -150,7 +158,8 @@ impl Command {
         )
         .map_err(error::Error::Shield)?;
 
-        let spending_keys = authority.into_spending_keys(&db_data, account.id())?;
+        let standalone = standalone_keys(&config, &identities, &proposal)?;
+        let spending_keys = authority.into_spending_keys(&db_data, account.id(), standalone)?;
 
         let txids = create_proposed_transactions(
             &mut db_data,
@@ -174,9 +183,10 @@ impl Command {
 /// The transparent receivers of an account that have funds.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Shieldable {
-    /// The receivers that the seed of the account derives.
+    /// The receivers that the seed of the account derives, and the standalone addresses whose
+    /// keys the wallet holds.
     receivers: Vec<TransparentReceiver>,
-    /// The addresses of standalone keys, which the wallet watches without their spending keys.
+    /// The standalone addresses whose keys the wallet does not hold.
     without_key: Vec<TransparentAddress>,
 }
 
@@ -185,14 +195,16 @@ struct Shieldable {
 /// Preconditions: None.
 ///
 /// Inputs: `balances` are the transparent balances of an account; `addresses` are the legacy
-/// addresses that the user names, or none for every receiver, post-quantum ones included.
+/// addresses that the user names, or none for every receiver, post-quantum ones included;
+/// `held` are the standalone addresses whose keys the wallet holds.
 ///
-/// Outputs: the chosen receivers, separated by whether the wallet can hold their keys.
+/// Outputs: the chosen receivers, separated by whether the wallet can spend from them.
 ///
 /// Side effects: None.
 fn shieldable_receivers(
     balances: TransparentBalances,
     addresses: &HashSet<TransparentAddress>,
+    held: &HashSet<TransparentAddress>,
 ) -> Shieldable {
     balances
         .into_iter()
@@ -203,7 +215,9 @@ fn shieldable_receivers(
             Shieldable::default(),
             |mut result, (receiver, (origin, _))| {
                 match (receiver, origin) {
-                    (TransparentReceiver::Legacy(address), TransparentKeyOrigin::Imported) => {
+                    (TransparentReceiver::Legacy(address), TransparentKeyOrigin::Imported)
+                        if !held.contains(&address) =>
+                    {
                         result.without_key.push(address)
                     }
                     (receiver, _) => result.receivers.push(receiver),
@@ -217,20 +231,19 @@ fn shieldable_receivers(
 ///
 /// Preconditions: None.
 ///
-/// Inputs: `config` is the config of the wallet; `identity` is the path of the age identity file
-/// that decrypts the seed of the account; `account` is the account.
+/// Inputs: `config` is the config of the wallet; `identities` are the age identities to decrypt
+/// with; `account` is the account.
 ///
 /// Outputs: the keys. An error if the wallet cannot spend from the account, or if the account
 /// spends with an imported Sapling key, which cannot spend transparent funds.
 ///
-/// Side effects: reads the identity file.
+/// Side effects: None.
 fn shielding_authority<A: Account>(
     config: &WalletConfig,
-    identity: String,
+    identities: &[Box<dyn Identity + Send + Sync>],
     account: &A,
 ) -> anyhow::Result<SpendAuthority> {
-    let identities = age::IdentityFile::from_file(identity)?.into_identities()?;
-    let authority = KeyStore::for_accounts(config, &identities, [account])?
+    let authority = KeyStore::for_accounts(config, identities, [account])?
         .authority(&config.network(), account)
         .map_err(|error| match error {
             SpendAuthorityError::ViewOnly => anyhow!(
@@ -258,7 +271,7 @@ mod tests {
     };
 
     #[test]
-    fn the_funds_of_a_standalone_key_are_left_out() {
+    fn the_funds_of_a_standalone_address_are_left_out_without_its_key() {
         let receiver = |byte| TransparentAddress::PublicKeyHash([byte; 20]);
         let derived = || TransparentKeyOrigin::Derived {
             scope: TransparentKeyScope::EXTERNAL,
@@ -276,9 +289,16 @@ mod tests {
             receivers: vec![receiver(1).into()],
             without_key: vec![receiver(2)],
         };
-        assert_eq!(shieldable_receivers(balances(), &HashSet::new()), both);
+        let none = HashSet::new();
+        assert_eq!(shieldable_receivers(balances(), &none, &none), both);
+        let with_key = shieldable_receivers(balances(), &none, &HashSet::from([receiver(2)]));
+        assert!(with_key.without_key.is_empty());
         assert_eq!(
-            shieldable_receivers(balances(), &HashSet::from([receiver(1)])),
+            with_key.receivers.into_iter().collect::<HashSet<_>>(),
+            HashSet::from([receiver(1).into(), receiver(2).into()])
+        );
+        assert_eq!(
+            shieldable_receivers(balances(), &HashSet::from([receiver(1)]), &none),
             Shieldable {
                 without_key: vec![],
                 ..both
@@ -290,7 +310,8 @@ mod tests {
         wallet: &DiskWallet,
         account: &zcash_client_sqlite::wallet::Account,
     ) -> anyhow::Result<SpendAuthority> {
-        shielding_authority(&wallet.config(), wallet.identity(), account)
+        let identities = age::IdentityFile::from_file(wallet.identity())?.into_identities()?;
+        shielding_authority(&wallet.config(), &identities, account)
     }
 
     #[test]
@@ -329,6 +350,7 @@ mod tests {
         wallet.store(&NewKeys {
             seeds: vec![],
             sapling: vec![key.clone()],
+            transparent: vec![],
         });
         let account = wallet.import(
             &UnifiedSpendingKey::from_parts(None, Some(key), None).unwrap(),
