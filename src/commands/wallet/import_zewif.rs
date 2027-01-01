@@ -12,7 +12,7 @@ use crate::{
 
 use super::zewif::{
     DocumentEnrichments, KeyOptions, ZewifCommandError, check_document, fetch_enrichments,
-    import_prepared, prepare_document, read_zewif_file, refuse_known_accounts,
+    import_prepared, prepare_document, read_zewif_file, refuse_partly_known_accounts,
 };
 
 // Options accepted for the `import-zewif` command
@@ -37,17 +37,17 @@ pub(crate) struct Command {
 /// An import failed after it began to change the wallet.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum IncompleteImport {
-    /// The wallet config has the keys of the document, and the database has none of its accounts.
+    /// The wallet config has the keys of the document, and the database has none of its new
+    /// accounts.
     #[error(
-        "the wallet now holds the keys of the ZeWIF file, but has none of its accounts. When the \
+        "the wallet now holds the keys of the ZeWIF file, but no account was added. When the \
          cause is gone, run the same command again"
     )]
     KeysOnly(#[source] ZewifCommandError),
     /// The database has the accounts, and does not watch their standalone transparent addresses.
     #[error(
         "the wallet now has the accounts of the ZeWIF file, but does not watch their standalone \
-         transparent addresses. Delete the new accounts with `wallet delete-account`, then run \
-         the same command again"
+         transparent addresses. When the cause is gone, run the same command again"
     )]
     AccountsOnly(#[source] ZewifCommandError),
 }
@@ -64,7 +64,7 @@ pub(crate) enum IncompleteImport {
 /// Side effects: None.
 fn incomplete_import(error: ZewifCommandError, added: &AddedKeys) -> anyhow::Error {
     match error {
-        ZewifCommandError::RegisterKeys(_) | ZewifCommandError::UnexpectedReport => {
+        ZewifCommandError::RegisterKeys(_) | ZewifCommandError::MissingAccount(_) => {
             IncompleteImport::AccountsOnly(error).into()
         }
         _ if *added != AddedKeys::default() => IncompleteImport::KeysOnly(error).into(),
@@ -81,7 +81,7 @@ impl Command {
         check_document(&params, &document)?;
         self.keys.require_identity_file()?;
         let plan = self.keys.plan(&params, &document)?;
-        refuse_known_accounts(&db_data, &document, &plan)?;
+        refuse_partly_known_accounts(&db_data, &document, &plan)?;
 
         let enrichments = if self.offline {
             DocumentEnrichments::default()

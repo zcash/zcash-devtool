@@ -1,5 +1,8 @@
 //! The steps that the `init-zewif` and `import-zewif` commands have in common.
 //!
+//! An import can be repeated. It adds the accounts, the keys and the watched addresses that the
+//! wallet lacks, and keeps the rest of the wallet as it is.
+//!
 //! An import with `--view-only` leaves the secret store of the document unread, and every account
 //! becomes view-only. An import with `--identity` first stores keys in the wallet config, and then
 //! adds the accounts. The wallet database therefore marks an account as spending only if the
@@ -11,7 +14,7 @@ mod fixtures;
 mod key_tests;
 mod secrets;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 
@@ -21,8 +24,9 @@ use tonic::transport::Channel;
 
 use transparent::address::TransparentAddress;
 use zcash_client_backend::{
-    data_api::{Account as _, WalletRead, WalletWrite, chain::ChainState},
+    data_api::{Account as _, AccountPurpose, WalletRead, WalletWrite, chain::ChainState},
     proto::service::{self, compact_tx_streamer_client::CompactTxStreamerClient},
+    wallet::TransparentAddressSource,
 };
 use zcash_client_sqlite::{
     AccountUuid, WalletDb,
@@ -43,6 +47,7 @@ use crate::{
 };
 use secrets::{
     ImportMethod, ImportPlan, OmittedKeys, Position, accounts, decrypt_secrets, plan_import,
+    standalone_pubkeys,
 };
 
 /// The options that select the keys to import.
@@ -54,8 +59,9 @@ pub(crate) struct KeyOptions {
     #[arg(long)]
     view_only: bool,
 
-    /// Import the seeds and the Sapling spending keys of the ZeWIF file. This age identity file
-    /// decrypts the keys in the ZeWIF file, and the wallet encrypts them to it
+    /// Import the seeds, the Sapling spending keys and the spending keys of standalone transparent
+    /// addresses of the ZeWIF file. This age identity file decrypts the keys in the ZeWIF file, and
+    /// the wallet encrypts them to it
     #[arg(short, long)]
     identity: Option<String>,
 }
@@ -196,7 +202,7 @@ impl SecretSink for StoredKeys<'_> {
     }
 }
 
-/// An account of a document that has a viewing key in common with an account of the wallet.
+/// An account of a document, and the account of the wallet that has its viewing key or a part of it.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct KnownAccount {
     /// The name in the document.
@@ -204,6 +210,16 @@ pub(crate) struct KnownAccount {
     /// The name in the wallet.
     wallet: String,
     id: AccountUuid,
+}
+
+impl KnownAccount {
+    fn new(document: &::zewif::Account, wallet: &Account) -> Self {
+        Self {
+            document: document.name().to_owned(),
+            wallet: wallet.name().unwrap_or_default().to_owned(),
+            id: wallet.id(),
+        }
+    }
 }
 
 impl fmt::Display for KnownAccount {
@@ -251,14 +267,15 @@ pub(crate) enum ZewifCommandError {
     Import(ZewifImportError<KeyNotStored>),
     /// The wallet database cannot be read.
     ReadWallet(SqliteClientError),
-    /// The wallet already has accounts of the document.
-    KnownAccounts(Vec<KnownAccount>),
+    /// The wallet has accounts with a part of the viewing keys of these accounts of the document,
+    /// and lacks the other part.
+    PartlyKnownAccounts(Vec<KnownAccount>),
     /// The accounts were imported, but the wallet database did not accept their standalone
     /// transparent keys.
     RegisterKeys(SqliteClientError),
-    /// The accounts in the report of the importer are not the accounts that it can import
-    /// from the document.
-    UnexpectedReport,
+    /// The importer did not add the account with this name to the wallet, and did not report it as
+    /// skipped.
+    MissingAccount(String),
     /// The importer imported none of the document's accounts.
     NothingImported { document_account_count: usize },
 }
@@ -287,11 +304,11 @@ impl fmt::Display for ZewifCommandError {
             }
             ZewifCommandError::Import(e) => write!(f, "ZeWIF import failed: {e}"),
             ZewifCommandError::ReadWallet(e) => write!(f, "Cannot read the wallet: {e}"),
-            ZewifCommandError::KnownAccounts(known) => {
+            ZewifCommandError::PartlyKnownAccounts(known) => {
                 write!(
                     f,
-                    "The wallet already has these accounts of the ZeWIF file, or accounts that \
-                     have a part of their viewing keys:"
+                    "The wallet already has a part, but not all, of the viewing keys of these \
+                     accounts of the ZeWIF file:"
                 )?;
                 known
                     .iter()
@@ -302,10 +319,10 @@ impl fmt::Display for ZewifCommandError {
                 "The accounts were imported, but their standalone transparent keys were not \
                  registered: {e}"
             ),
-            ZewifCommandError::UnexpectedReport => write!(
+            ZewifCommandError::MissingAccount(name) => write!(
                 f,
                 "The accounts were imported, but their standalone transparent keys were not \
-                 registered: the importer reported other accounts than the document contains"
+                 registered: the wallet lacks the account '{name}'"
             ),
             ZewifCommandError::NothingImported {
                 document_account_count,
@@ -332,8 +349,8 @@ impl std::error::Error for ZewifCommandError {
             | ZewifCommandError::NoAccounts
             | ZewifCommandError::NetworkMismatch { .. }
             | ZewifCommandError::SaplingActivationUnknown
-            | ZewifCommandError::KnownAccounts(_)
-            | ZewifCommandError::UnexpectedReport
+            | ZewifCommandError::PartlyKnownAccounts(_)
+            | ZewifCommandError::MissingAccount(_)
             | ZewifCommandError::NothingImported { .. } => None,
         }
     }
@@ -416,22 +433,22 @@ pub(crate) fn check_document<P: Parameters>(
         })
 }
 
-/// Returns an error if a wallet already has an account of a document.
+/// Returns an error if a wallet has an account with only a part of the viewing key of an account of
+/// a document.
 ///
-/// Call this function before the keys of the document are stored. The importer refuses most such
-/// accounts later. It adds keys to an existing account if the account of the document has more of
-/// them, and then leaves the account view-only.
+/// Call this function before the keys of the document are stored. The importer would add the other
+/// part to the account of the wallet, but would not scan earlier blocks again. The wallet would
+/// then not show the funds that only the added part can find.
 ///
 /// Preconditions: [`KeyOptions::plan`] returned `plan` for `document`.
 ///
 /// Inputs: `db` is the wallet database; `document` is the document; `plan` is the plan.
 ///
-/// Outputs: [`ZewifCommandError::KnownAccounts`] with each account of the document that has an item
-/// of its viewing key in common with an account of the wallet. [`ZewifCommandError::ReadWallet`] if
-/// the database cannot be read.
+/// Outputs: [`ZewifCommandError::PartlyKnownAccounts`] with each such account.
+/// [`ZewifCommandError::ReadWallet`] if the database cannot be read.
 ///
 /// Side effects: None.
-pub(crate) fn refuse_known_accounts<DbT>(
+pub(crate) fn refuse_partly_known_accounts<DbT>(
     db: &DbT,
     document: &::zewif::Zewif,
     plan: &ImportPlan,
@@ -439,25 +456,23 @@ pub(crate) fn refuse_known_accounts<DbT>(
 where
     DbT: WalletRead<AccountId = AccountUuid, Account = Account, Error = SqliteClientError>,
 {
-    let known = accounts(document)
+    let partly_known = accounts(document)
         .filter_map(|(position, account)| Some((account, plan.methods.get(&position)?.ufvk()?)))
         .filter_map(|(account, ufvk)| {
             db.get_account_for_ufvk(&ufvk)
                 .map(|known| {
-                    known.map(|known| KnownAccount {
-                        document: account.name().to_owned(),
-                        wallet: known.name().unwrap_or_default().to_owned(),
-                        id: known.id(),
-                    })
+                    known
+                        .filter(|known| !known.ufvk().is_some_and(|held| held.subsumes_ufvk(&ufvk)))
+                        .map(|known| KnownAccount::new(account, &known))
                 })
                 .transpose()
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(ZewifCommandError::ReadWallet)?;
-    if known.is_empty() {
+    if partly_known.is_empty() {
         Ok(())
     } else {
-        Err(ZewifCommandError::KnownAccounts(known))
+        Err(ZewifCommandError::PartlyKnownAccounts(partly_known))
     }
 }
 
@@ -848,45 +863,38 @@ fn print_report(report: &ZewifImportReport) {
     }
 }
 
-/// An account of a document with its position and its identifier in the wallet.
-type PairedAccount<'a> = (Position, &'a ::zewif::Account, AccountUuid);
+/// An account of a document with its position, and the same account in the wallet.
+type PairedAccount<'a> = (Position, &'a ::zewif::Account, Account);
 
-/// Pairs each imported account of a document with its identifier in the wallet.
+/// Finds the accounts of a document in the wallet after an import.
 ///
 /// The names of accounts cannot identify them, because a ZeWIF document can contain accounts
-/// with empty and with equal names.
+/// with empty and with equal names. The function therefore uses their viewing keys.
 ///
-/// - Preconditions: `report` describes the import of `document`, which [`prepare_document`] made
-///   according to `plan`.
-/// - Inputs: the document, the plan, and the report of the import. The report lists the imported
-///   accounts in the order of the document.
-/// - Outputs: the imported accounts, in the order of the document. Returns
-///   [`ZewifCommandError::UnexpectedReport`] if the number or the names of the accounts in
-///   the report differ from those that the plan imports.
+/// - Preconditions: the importer imported `document`, which [`prepare_document`] made according to
+///   `plan`.
+/// - Inputs: the wallet database, the document, and the plan.
+/// - Outputs: the accounts that the importer did not skip, in the order of the document. Returns
+///   [`ZewifCommandError::MissingAccount`] if the wallet lacks one of them, and
+///   [`ZewifCommandError::RegisterKeys`] if the database cannot be read.
 /// - Side effects: none.
-fn imported_accounts<'a>(
+fn imported_accounts<'a, DbT>(
+    db: &DbT,
     document: &'a ::zewif::Zewif,
     plan: &ImportPlan,
-    report: &ZewifImportReport,
-) -> Result<Vec<PairedAccount<'a>>, ZewifCommandError> {
-    let importable = accounts(document)
-        .filter(|(position, _)| {
-            !matches!(
-                plan.methods.get(position),
-                None | Some(ImportMethod::Skipped)
-            )
+) -> Result<Vec<PairedAccount<'a>>, ZewifCommandError>
+where
+    DbT: WalletRead<AccountId = AccountUuid, Account = Account, Error = SqliteClientError>,
+{
+    accounts(document)
+        .filter_map(|(position, account)| {
+            Some((position, account, plan.methods.get(&position)?.ufvk()?))
         })
-        .collect::<Vec<_>>();
-    if importable.len() != report.imported_accounts.len() {
-        return Err(ZewifCommandError::UnexpectedReport);
-    }
-    importable
-        .into_iter()
-        .zip(&report.imported_accounts)
-        .map(|((position, account), imported)| {
-            (account.name() == imported.name)
-                .then_some((position, account, imported.account_uuid))
-                .ok_or(ZewifCommandError::UnexpectedReport)
+        .map(|(position, account, ufvk)| {
+            db.get_account_for_ufvk(&ufvk)
+                .map_err(ZewifCommandError::RegisterKeys)?
+                .map(|imported| (position, account, imported))
+                .ok_or_else(|| ZewifCommandError::MissingAccount(account.name().to_owned()))
         })
         .collect()
 }
@@ -894,7 +902,7 @@ fn imported_accounts<'a>(
 /// What [`register_watch_pubkeys`] did with the standalone transparent keys of a document.
 #[derive(Debug, Default)]
 struct WatchRegistration {
-    /// The number of addresses that the wallet now watches.
+    /// The number of addresses that the wallet did not watch before, and now watches.
     registered: usize,
     /// The number of addresses that another account of the wallet already had. They stay with
     /// that account.
@@ -905,8 +913,8 @@ struct WatchRegistration {
     uncompressed: usize,
 }
 
-/// Registers the standalone transparent public keys of imported accounts, so that the wallet
-/// watches their addresses.
+/// Registers the standalone transparent public keys of the accounts of a document, so that the
+/// wallet watches their addresses.
 ///
 /// The wallet looks for the outputs of an address only if the address has a row in the wallet
 /// database. Such a row exists for each address that the wallet derives from the viewing keys
@@ -918,7 +926,7 @@ struct WatchRegistration {
 ///
 /// - Preconditions: `wdb` is the handle of an open transaction, so that the caller can discard
 ///   the changes after an error.
-/// - Inputs: `accounts` are the accounts of the document with their identifiers in the wallet.
+/// - Inputs: `accounts` are the accounts of the document with the same accounts in the wallet.
 ///   `exposure_height` is the height from which the registered addresses count as exposed.
 /// - Outputs: the numbers of registered and of omitted addresses, or the error of the wallet
 ///   database.
@@ -941,42 +949,42 @@ where
     }
 
     let mut result = WatchRegistration::default();
-    for (_, account, account_uuid) in accounts {
-        let derived = wdb.get_transparent_receivers(*account_uuid, true, false)?;
+    for (_, account, imported) in accounts {
+        let account_uuid = imported.id();
+        // The addresses whose public keys the wallet already has.
+        let held = wdb
+            .get_transparent_receivers(account_uuid, true, true)?
+            .into_iter()
+            .filter(|(_, metadata)| {
+                matches!(
+                    metadata.source(),
+                    TransparentAddressSource::Derived { .. }
+                        | TransparentAddressSource::StandalonePubkey(_)
+                )
+            })
+            .map(|(address, _)| address)
+            .collect::<HashSet<_>>();
 
         let mut pubkeys = Vec::new();
         let mut to_expose = Vec::new();
-        for address in account.addresses() {
-            let ::zewif::ProtocolAddress::Transparent(taddr) = address.address() else {
+        for pubkey in standalone_pubkeys(account) {
+            let Some(pubkey) = pubkey else {
+                result.uncompressed += 1;
                 continue;
             };
-            if matches!(
-                taddr.spend_authority(),
-                Some(::zewif::transparent::TransparentSpendAuthority::Derived(_))
-            ) {
+            let address = TransparentReceiver::from(TransparentAddress::from_pubkey(&pubkey));
+            if held.contains(&address) {
                 continue;
             }
-            let Some(pubkey) = taddr.pubkey() else {
+            if *owners.entry(address).or_insert(account_uuid) != account_uuid {
+                result.of_other_accounts += 1;
                 continue;
-            };
-            match secp256k1::PublicKey::from_slice(pubkey.as_slice()) {
-                Ok(pk) if pubkey.as_slice().len() == 33 => {
-                    let address = TransparentReceiver::from(TransparentAddress::from_pubkey(&pk));
-                    if derived.contains_key(&address) {
-                        continue;
-                    }
-                    if *owners.entry(address).or_insert(*account_uuid) != *account_uuid {
-                        result.of_other_accounts += 1;
-                        continue;
-                    }
-                    pubkeys.push(pk);
-                    to_expose.push((address, exposure_height));
-                }
-                _ => result.uncompressed += 1,
             }
+            pubkeys.push(pubkey);
+            to_expose.push((address, exposure_height));
         }
         if !pubkeys.is_empty() {
-            wdb.import_standalone_transparent_pubkeys(*account_uuid, &pubkeys)?;
+            wdb.import_standalone_transparent_pubkeys(account_uuid, &pubkeys)?;
             wdb.mark_transparent_addresses_exposed(&to_expose)?;
             result.registered += pubkeys.len();
         }
@@ -1044,8 +1052,9 @@ fn key_report_lines(report: &KeyReport, added: &AddedKeys) -> Vec<String> {
         unified,
     } = report.omitted;
     let stored = format!(
-        "Stored {} new seed(s) and {} new Sapling spending key(s)",
-        added.seeds, added.sapling
+        "Stored {} new seed(s), {} new Sapling spending key(s) and {} new standalone transparent \
+         spending key(s)",
+        added.seeds, added.sapling, added.transparent
     );
     let spendable = report.spendable.iter().map(|(name, id)| {
         let id = id.expose_uuid();
@@ -1058,7 +1067,11 @@ fn key_report_lines(report: &KeyReport, added: &AddedKeys) -> Vec<String> {
         )
     });
     let omitted = [
-        (transparent, "standalone transparent spending key(s)"),
+        (
+            transparent,
+            "standalone transparent spending key(s). Such a key belongs to no imported account, \
+             has an uncompressed public key, or is not valid",
+        ),
         (
             sapling,
             "Sapling spending key(s) that belong to no imported account",
@@ -1089,6 +1102,8 @@ fn key_report_lines(report: &KeyReport, added: &AddedKeys) -> Vec<String> {
 /// What [`import_prepared`] added to the wallet, and what it left out.
 pub(crate) struct ImportOutcome {
     report: ZewifImportReport,
+    /// The accounts that the wallet already had.
+    known: Vec<KnownAccount>,
     registration: WatchRegistration,
     /// `None` for an import without keys.
     keys: Option<KeyReport>,
@@ -1107,6 +1122,13 @@ impl ImportOutcome {
     /// - Side effects: prints to standard output.
     pub(crate) fn print(&self, added: &AddedKeys) {
         print_report(&self.report);
+        if !self.known.is_empty() {
+            println!(
+                "The wallet already had {} account(s) of the ZeWIF file:",
+                self.known.len()
+            );
+            self.known.iter().for_each(|known| println!("  - {known}"));
+        }
         print_watch_registration(&self.registration);
         if let Some(keys) = &self.keys {
             key_report_lines(keys, added)
@@ -1119,13 +1141,14 @@ impl ImportOutcome {
 /// Imports a prepared ZeWIF document into the wallet database.
 ///
 /// - Preconditions: [`prepare_document`] made `document` according to `plan`. The wallet config
-///   holds the keys of `plan`.
+///   holds the keys of `plan`. [`refuse_partly_known_accounts`] returned no error.
 /// - Inputs: the wallet database, the document, and the plan.
 /// - Outputs: what the import added and what it left out. An account that the importer skips
 ///   is not an error. Errors: [`ZewifCommandError::NoAccounts`] if the document contains no
-///   accounts; [`ZewifCommandError::NothingImported`] if the importer skipped all of them;
+///   accounts; [`ZewifCommandError::NothingImported`] if the importer skipped all of them, and
+///   the wallet had none of them before;
 ///   [`ZewifCommandError::Import`] if the importer rejects the document;
-///   [`ZewifCommandError::UnexpectedReport`] and [`ZewifCommandError::RegisterKeys`] if the
+///   [`ZewifCommandError::MissingAccount`] and [`ZewifCommandError::RegisterKeys`] if the
 ///   accounts were imported, but not their standalone transparent keys.
 /// - Side effects: writes to the wallet database in two transactions, the first for the
 ///   accounts and the second for their standalone transparent keys. Prints the report of the
@@ -1148,7 +1171,7 @@ pub(crate) fn import_prepared<P: Parameters + zip315::Parameters>(
     let report =
         zcash_client_sqlite::zewif::import_wallet(db_data, document, &mut StoredKeys(plan))
             .map_err(ZewifCommandError::Import)?;
-    if report.imported_accounts.is_empty() {
+    if report.imported_accounts.is_empty() && report.known_accounts.is_empty() {
         print_report(&report);
         return Err(ZewifCommandError::NothingImported {
             document_account_count,
@@ -1156,21 +1179,38 @@ pub(crate) fn import_prepared<P: Parameters + zip315::Parameters>(
     }
 
     // `import_wallet` commits a transaction of its own, so the registration needs a second one.
-    let imported = imported_accounts(document, plan, &report)?;
+    let imported = imported_accounts(db_data, document, plan)?;
     let registration = db_data
         .transactionally(|wdb| register_watch_pubkeys(wdb, &imported, exposure_height))
         .map_err(ZewifCommandError::RegisterKeys)?;
+    let spending: BTreeMap<_, _> = imported
+        .iter()
+        .filter(|(_, _, imported)| matches!(imported.purpose(), AccountPurpose::Spending { .. }))
+        .map(|(position, account, imported)| {
+            (*position, (account.name().to_owned(), imported.id()))
+        })
+        .collect();
     let keys = plan.secrets.is_some().then(|| KeyReport {
-        spendable: imported
+        unspendable: plan
+            .unspendable
             .iter()
-            .filter(|(position, _, _)| plan.spendable.contains(position))
-            .map(|(_, account, id)| (account.name().to_owned(), *id))
+            .filter(|(position, _)| !spending.contains_key(position))
+            .map(|(_, name)| name.clone())
             .collect(),
-        unspendable: plan.unspendable.clone(),
+        spendable: spending.into_values().collect(),
         omitted: plan.omitted,
     });
+    let known = imported
+        .iter()
+        .filter(|(_, _, imported)| {
+            let mut known = report.known_accounts.iter();
+            known.any(|known| known.account_uuid == imported.id())
+        })
+        .map(|(_, account, imported)| KnownAccount::new(account, imported))
+        .collect();
     Ok(ImportOutcome {
         report,
+        known,
         registration,
         keys,
     })

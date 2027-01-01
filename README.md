@@ -132,20 +132,37 @@ zcash-devtool wallet -w <wallet_dir> sync -s zecrocks
 `import-zewif` has the same options, and adds the accounts to an existing wallet. Its identity file
 must decrypt the keys of that wallet and the keys of the ZeWIF file. If these have different
 identities, put both identities in one file; the command encrypts the new keys to the identity of
-the wallet. The command refuses an account that the wallet
-already has. With `--view-only` in place of `-i`, both commands import the accounts without their
+the wallet. With `--view-only` in place of `-i`, both commands import the accounts without their
 spending keys.
+
+You can run `import-zewif` again with the same file, or with a newer export of the same zcashd
+wallet. The command adds the accounts, the spending keys and the transparent addresses that the
+wallet lacks, and keeps the rest. For example, it adds the keys that an older version of this tool
+left out. If you imported an account with `--view-only` before, an import with `-i` makes the wallet
+able to spend from it. The command refuses an account if the wallet has only a part of its viewing
+keys.
 
 Without `--offline`, both commands send the transaction IDs of the wallet and the birthdays of its
 accounts to the server.
 
-The wallet stores the seeds and the Sapling spending keys of the ZeWIF file. It does not store the
-private keys of standalone transparent addresses, or Sprout keys. A transparent address is standalone
-if no seed derives it. zcashd before v4.7.0 generated all its transparent addresses in this way, and
-`importprivkey` adds such addresses. The commands print a warning with the number of keys that they
-left out. In that case, keep the ZeWIF file and its identity file: they may be the only copy of these
-keys. The wallet shows the funds of the standalone transparent addresses, but cannot spend them, and
+The wallet stores the seeds, the Sapling spending keys and the spending keys of the standalone
+transparent addresses of the ZeWIF file. A transparent address is standalone if no seed derives it.
+zcashd before v4.7.0 generated all its transparent addresses in this way, and `importprivkey` adds
+such addresses. `wallet shield` moves the funds of these addresses to the shielded pool of the
+account:
+
+```
+zcash-devtool wallet -w <wallet_dir> shield <account_id> -i <identity_file> -s zecrocks
+```
+
+The wallet does not store Sprout keys, or the keys of transparent addresses with an uncompressed
+public key. The commands print a warning with the number of keys that they left out. In that case,
+keep the ZeWIF file and its identity file: they may be the only copy of these keys. `wallet balance`
+shows the transparent funds whose keys the wallet does not hold on a line of their own, and
 `wallet shield` leaves them out.
+
+The mnemonic phrase of a wallet does not restore the keys of standalone addresses. Keep a copy of
+`keys.toml` and of its identity file.
 
 ### Bonsai on NU8 Testnet and regtest
 

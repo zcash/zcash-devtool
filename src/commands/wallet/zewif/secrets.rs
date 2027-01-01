@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use age::Identity;
 use sapling::zip32::{DiversifiableFullViewingKey, ExtendedFullViewingKey, ExtendedSpendingKey};
-use secp256k1::PublicKey;
+use secp256k1::{PublicKey, SecretKey};
 use secrecy::{ExposeSecret as _, SecretString, SecretVec};
 use transparent::address::TransparentAddress;
 use zcash_keys::{
@@ -244,9 +244,8 @@ pub(crate) struct ImportPlan {
     pub(crate) methods: BTreeMap<Position, ImportMethod>,
     /// The accounts from which the wallet can spend after the import.
     pub(crate) spendable: BTreeSet<Position>,
-    /// The names of the accounts that the document marks as spending, and from which the wallet
-    /// cannot spend after the import.
-    pub(crate) unspendable: Vec<String>,
+    /// The names of the accounts that the document marks as spending, and whose keys it lacks.
+    pub(crate) unspendable: BTreeMap<Position, String>,
     pub(crate) omitted: OmittedKeys,
 }
 
@@ -532,17 +531,91 @@ fn derived_pubkeys<P: Parameters>(
     account.addresses().iter().filter_map(derive).collect()
 }
 
-/// Decodes the public key of a transparent spending key of a document. Returns `None` if the
-/// spending key is not valid, or if it is for an address with an uncompressed public key.
-fn transparent_pubkey_of<P: Parameters>(
+/// Returns the public keys of the standalone transparent addresses of an account, which are those
+/// that the document does not mark as derived.
+///
+/// Preconditions: None.
+///
+/// Inputs: `account` is the account.
+///
+/// Outputs: the public keys that the document records, in the order of the addresses. `None` for a
+/// public key that is not valid, or that is not in compressed form. The wallet derives addresses
+/// only from compressed public keys.
+///
+/// Side effects: None.
+pub(crate) fn standalone_pubkeys(
+    account: &::zewif::Account,
+) -> impl Iterator<Item = Option<PublicKey>> {
+    account
+        .addresses()
+        .iter()
+        .filter_map(|address| match address.address() {
+            ::zewif::ProtocolAddress::Transparent(address) => Some(address),
+            _ => None,
+        })
+        .filter(|address| {
+            !matches!(
+                address.spend_authority(),
+                Some(::zewif::transparent::TransparentSpendAuthority::Derived(_))
+            )
+        })
+        .filter_map(|address| address.pubkey())
+        .map(compressed_pubkey)
+}
+
+/// Decodes a public key of a document. Returns `None` if the public key is not valid, or if it is
+/// not in compressed form.
+fn compressed_pubkey(pubkey: &::zewif::transparent::TransparentPubKey) -> Option<PublicKey> {
+    Some(pubkey.as_slice())
+        .filter(|bytes| bytes.len() == 33)
+        .and_then(|bytes| PublicKey::from_slice(bytes).ok())
+}
+
+/// Decodes a transparent spending key of a document. Returns `None` if the spending key is not
+/// valid, if it does not match its recorded public key, or if it is for an address with an
+/// uncompressed public key.
+fn transparent_key_of<P: Parameters>(
     params: &P,
     entry: &::zewif::TransparentKeyEntry,
-) -> Option<PublicKey> {
+) -> Option<SecretKey> {
     let encoded = SecretString::new(entry.spending_key().encoding().to_owned());
     Key::decode_base58(params.network_type(), &encoded)
         .ok()
-        .filter(|key| key.compressed())
-        .map(|key| key.pubkey())
+        .filter(|key| key.compressed() && compressed_pubkey(entry.pubkey()) == Some(key.pubkey()))
+        .map(|key| *key.secret())
+}
+
+/// Chooses the transparent spending keys that an import stores.
+///
+/// Preconditions: None.
+///
+/// Inputs: `params` is the network of the wallet; `entries` are the transparent spending keys of
+/// the document; `derived` are the public keys that the seeds derive; `watched` are the standalone
+/// public keys of the accounts that the wallet has after the import.
+///
+/// Outputs: each key whose public key is in `watched` and not in `derived`, once. Also the number
+/// of other keys that the seeds do not derive, which includes the keys that are not valid.
+///
+/// Side effects: None.
+fn standalone_keys<P: Parameters>(
+    params: &P,
+    entries: &[::zewif::TransparentKeyEntry],
+    derived: &BTreeSet<PublicKey>,
+    watched: &BTreeSet<PublicKey>,
+) -> (Vec<SecretKey>, usize) {
+    let (stored, omitted): (Vec<_>, Vec<_>) = entries
+        .iter()
+        .map(|entry| transparent_key_of(params, entry).map(|key| (key.public_key(), key)))
+        .filter(|key| {
+            key.as_ref()
+                .is_none_or(|(pubkey, _)| !derived.contains(pubkey))
+        })
+        .partition(|key| {
+            key.as_ref()
+                .is_some_and(|(pubkey, _)| watched.contains(pubkey))
+        });
+    let stored: BTreeMap<_, _> = stored.into_iter().flatten().collect();
+    (stored.into_values().collect(), omitted.len())
 }
 
 /// Chooses what an import takes from a document.
@@ -552,11 +625,19 @@ fn transparent_pubkey_of<P: Parameters>(
 /// Inputs: `params` is the network of the wallet; `document` is the document; `secrets` is its
 /// decrypted secret store, or `None` for an import without keys.
 ///
-/// Outputs: the plan. It stores every seed, and the Sapling spending key of each account that has
-/// only a Sapling viewing key and that the importer does not derive. The function derives such a key
-/// if the store lacks it and has the seed of the account. An error if a key of the store is not
-/// valid, or if it does not match what the document records for it. An error if two accounts have a
-/// part of their viewing keys in common.
+/// Outputs: the plan. It stores these keys:
+///
+/// - Every seed.
+/// - The Sapling spending key of each account that has only a Sapling viewing key and that the
+///   importer does not derive. The function derives such a key if the store lacks it and has the
+///   seed of the account.
+/// - The spending key of each standalone transparent address of an account that the importer does
+///   not leave out.
+///
+/// An error if a key of the store is not
+/// valid, or if it does not match what the document records for it. The plan counts such a
+/// transparent key as omitted instead. An error if two accounts have a part of their viewing keys in
+/// common.
 ///
 /// Side effects: None.
 pub(crate) fn plan_import<P: Parameters>(
@@ -583,6 +664,7 @@ pub(crate) fn plan_import<P: Parameters>(
     // The viewing keys of the Sapling keys that the devtool has or can derive.
     let mut available = Vec::<DiversifiableFullViewingKey>::new();
     let mut available_pubkeys = BTreeSet::new();
+    let mut watched_pubkeys = BTreeSet::new();
     for (position, account) in accounts(document) {
         let method = import_method(params, account, &seeds)?;
         let key = match &method {
@@ -610,6 +692,9 @@ pub(crate) fn plan_import<P: Parameters>(
             }
             ImportMethod::ViewingKey(_) | ImportMethod::Skipped => None,
         };
+        if !matches!(method, ImportMethod::Skipped) {
+            watched_pubkeys.extend(standalone_pubkeys(account).flatten());
+        }
         available.extend(key.into_iter().flat_map(|key| {
             [Some(key.clone()), key.derive_internal()]
                 .into_iter()
@@ -620,15 +705,14 @@ pub(crate) fn plan_import<P: Parameters>(
     }
     refuse_overlapping_accounts(document, &methods)?;
 
+    let (transparent, omitted_transparent) = standalone_keys(
+        params,
+        secrets.map_or(&[][..], |store| store.transparent_keys()),
+        &available_pubkeys,
+        &watched_pubkeys,
+    );
     let omitted = secrets.map_or(OmittedKeys::default(), |store| OmittedKeys {
-        transparent: store
-            .transparent_keys()
-            .iter()
-            .filter(|entry| {
-                transparent_pubkey_of(params, entry)
-                    .is_none_or(|pubkey| !available_pubkeys.contains(&pubkey))
-            })
-            .count(),
+        transparent: omitted_transparent,
         sapling: recorded
             .iter()
             .filter(|key| !available.contains(&key.to_diversifiable_full_viewing_key()))
@@ -647,7 +731,7 @@ pub(crate) fn plan_import<P: Parameters>(
         keys: NewKeys {
             seeds: materials,
             sapling,
-            transparent: vec![],
+            transparent,
         },
         methods,
         unspendable: accounts(document)
@@ -655,7 +739,7 @@ pub(crate) fn plan_import<P: Parameters>(
                 account.purpose() == Some(::zewif::AccountPurpose::Spending)
                     && !spendable.contains(position)
             })
-            .map(|(_, account)| account.name().to_owned())
+            .map(|(position, account)| (position, account.name().to_owned()))
             .collect(),
         spendable,
         omitted,
@@ -670,7 +754,10 @@ mod tests {
     use zcash_keys::encoding::encode_extended_spending_key;
 
     use crate::{
-        commands::wallet::zewif::{fixtures::*, tests::document},
+        commands::wallet::zewif::{
+            fixtures::*,
+            tests::{add_standalone_taddr, document},
+        },
         data::Network,
         testing::{seed, usk},
     };
@@ -859,7 +946,10 @@ mod tests {
         });
         let plan = plan(accounts.to_vec(), &store(vec![], &[&held, &watched])).unwrap();
         assert_eq!(plan.spendable, BTreeSet::from([(0, 0)]));
-        assert_eq!(plan.unspendable, ["other"]);
+        assert_eq!(
+            plan.unspendable,
+            BTreeMap::from([((0, 2), "other".to_owned())])
+        );
     }
 
     #[test]
@@ -1045,11 +1135,7 @@ mod tests {
             (standalone.public_key(), standalone),
             (pubkey, standalone),
         ] {
-            let encoded = Key::new(secret, true).encode_base58(NETWORK.network_type());
-            store.add_transparent_key(::zewif::TransparentKeyEntry::new(
-                ::zewif::transparent::TransparentPubKey::from_bytes(pubkey.serialize()).unwrap(),
-                ::zewif::transparent::TransparentSpendingKey::new(encoded.expose_secret()),
-            ));
+            store.add_transparent_key(transparent_entry(&pubkey, secret));
         }
         store.add_sprout_key(::zewif::SproutKeyEntry::new(
             "zc",
@@ -1077,6 +1163,38 @@ mod tests {
             };
             assert_eq!(plan(vec![account], &store).unwrap().omitted, omitted);
         }
+    }
+
+    #[test]
+    fn an_import_stores_the_keys_of_the_standalone_addresses_of_its_accounts() {
+        let [first, second, of_skipped, unknown] = [1, 2, 3, 4].map(standalone_key);
+        let mut imported = account(ufvk_of(&usk(NETWORK, &seed(1), 0)), None);
+        for byte in [1, 2, 5] {
+            add_standalone_taddr(&mut imported, byte);
+        }
+        // The importer has no seed for this account, and leaves it out.
+        let addresses = ::zewif::AccountViewingKey::TransparentAddressSet;
+        let mut skipped = account(addresses, Some(source(2, 0, None)));
+        add_standalone_taddr(&mut skipped, 3);
+
+        let mut store = store(vec![], &[]);
+        for (pubkey, key) in [
+            (first, first),
+            (second, second),
+            (first, first),
+            (of_skipped, of_skipped),
+            (unknown, unknown),
+            // This entry records the public key of another spending key.
+            (standalone_key(5), unknown),
+        ] {
+            store.add_transparent_key(transparent_entry(&pubkey.public_key(), key));
+        }
+        let plan = plan(vec![imported, skipped], &store).unwrap();
+        let keys =
+            |keys: &[SecretKey]| keys.iter().map(|k| k.public_key()).collect::<BTreeSet<_>>();
+        assert_eq!(plan.keys.transparent.len(), 2);
+        assert_eq!(keys(&plan.keys.transparent), keys(&[first, second]));
+        assert_eq!(plan.omitted.transparent, 3);
     }
 
     #[test]

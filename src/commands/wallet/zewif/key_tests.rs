@@ -353,10 +353,144 @@ fn wallet_files(wallet: &Path) -> [Vec<u8>; 2] {
     ["keys.toml", "data.sqlite"].map(|name| std::fs::read(wallet.join(name)).unwrap())
 }
 
+/// A secret store with a seed, and with the spending keys of `add_standalone_taddr`.
+fn store_with_standalone(seed: u8, standalone: &[u8]) -> ::zewif::SecretStore {
+    let mut store = store(vec![raw_seed(seed)], &[]);
+    for key in standalone.iter().map(|byte| standalone_key(*byte)) {
+        store.add_transparent_key(transparent_entry(&key.public_key(), key));
+    }
+    store
+}
+
 #[tokio::test]
-async fn an_import_of_a_known_account_changes_nothing() {
+async fn a_repeated_import_changes_nothing() {
+    for view_only in [true, false] {
+        let imports = Imports::new();
+        let identity = imports.identity();
+        let options = if view_only {
+            vec!["--view-only"]
+        } else {
+            vec!["--identity", &identity]
+        };
+        let mut first = unified("first", 1, 0);
+        add_standalone_taddr(&mut first, 0x11);
+        let accounts = vec![first, address_set("second", 1, LEGACY_ACCOUNT)];
+        let document = with_secrets(accounts, store_with_standalone(1, &[0x11]));
+        let state = || {
+            let accounts = imports.accounts();
+            let db = imports.db();
+            let receivers = accounts
+                .values()
+                .map(|(id, _)| db.get_transparent_receivers(*id, true, true).unwrap())
+                .collect::<Vec<_>>();
+            (imports.config_text(), accounts, receivers)
+        };
+        imports
+            .run("init-zewif", &document, &options)
+            .await
+            .unwrap();
+        let before = state();
+        imports
+            .run("import-zewif", &document, &options)
+            .await
+            .unwrap();
+        assert!(state() == before);
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_import_adds_what_the_wallet_lacks() {
     let imports = Imports::new();
-    let existing = document(vec![unified("existing", 1, 0)]);
+    let existing = || {
+        let mut account = unified("existing", 1, 0);
+        let address = add_standalone_taddr(&mut account, 0x11);
+        (account, address)
+    };
+    let (account, watched) = existing();
+    let document = with_secrets(vec![account], store_with_standalone(1, &[]));
+    imports
+        .run_with_keys("init-zewif", &document)
+        .await
+        .unwrap();
+    let id = imports.accounts()["existing"].0;
+    let held = || {
+        WalletConfig::read(Some(imports.path("wallet")))
+            .unwrap()
+            .transparent_key_addresses()
+    };
+    assert!(held().is_empty());
+
+    // The same account with another address, and another account.
+    let (mut account, _) = existing();
+    let added = add_standalone_taddr(&mut account, 0x22);
+    let accounts = vec![account, unified("new", 1, 1)];
+    let document = with_secrets(accounts, store_with_standalone(1, &[0x11, 0x22]));
+    imports
+        .run_with_keys("import-zewif", &document)
+        .await
+        .unwrap();
+
+    let expected_keys = [watched, added].map(|address| *address.legacy().unwrap());
+    assert_eq!(held(), expected_keys.into());
+    assert_eq!(imports.config_text().matches("[[seed]]").count(), 1);
+    assert_eq!(
+        imports.spendable(),
+        expected(&[("existing", true), ("new", true)])
+    );
+    assert_eq!(imports.accounts()["existing"].0, id);
+    let addresses = imports.db().get_transparent_receivers(id, true, true);
+    let addresses = addresses.unwrap();
+    for address in [watched, added] {
+        let source = addresses[&address].source();
+        assert!(matches!(
+            source,
+            TransparentAddressSource::StandalonePubkey(_)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn an_import_with_its_key_makes_a_view_only_account_spending() {
+    let imports = Imports::new();
+    let key = sapling_key(5);
+    let watched = vec![
+        unified("unified", 1, 0),
+        named("sapling", sapling_account(&key, None)),
+    ];
+    imports
+        .run("init-zewif", &document(watched.clone()), &["--view-only"])
+        .await
+        .unwrap();
+    let before = imports.accounts();
+    assert!(before.values().all(|(_, spendable)| !spendable));
+    imports.add_identity("identity.txt");
+
+    let accounts = [watched, vec![unified("new", 1, 1)]].concat();
+    let document = with_secrets(accounts, store(vec![raw_seed(1)], &[&key]));
+    imports
+        .run_with_keys("import-zewif", &document)
+        .await
+        .unwrap();
+    let after = imports.accounts();
+    assert_eq!(after.len(), 3);
+    assert!(after.values().all(|(_, spendable)| *spendable));
+    for (name, (id, _)) in before {
+        assert_eq!(after[&name].0, id);
+    }
+
+    // An import without keys does not make the accounts view-only again.
+    imports
+        .run("import-zewif", &document, &["--view-only"])
+        .await
+        .unwrap();
+    assert_eq!(imports.accounts(), after);
+}
+
+#[tokio::test]
+async fn an_account_that_the_wallet_has_in_part_is_refused() {
+    let imports = Imports::new();
+    let sapling = usk(NETWORK, &seed(1), 0).sapling().unwrap().clone();
+    let existing = document(vec![named("existing", sapling_account(&sapling, None))]);
     imports
         .run("init-zewif", &existing, &["--view-only"])
         .await
@@ -365,24 +499,23 @@ async fn an_import_of_a_known_account_changes_nothing() {
     let before = wallet_files(&imports.path("wallet"));
     let id = imports.accounts()["existing"].0;
 
-    // Only the transparent items of the two viewing keys are in the document.
-    let accounts = vec![unified("new", 1, 1), address_set("same", 1, 0)];
+    let accounts = vec![unified("new", 1, 1), unified("whole", 1, 0)];
     let document = with_secrets(accounts, store(vec![raw_seed(1)], &[]));
     let error = imports
         .run_with_keys("import-zewif", &document)
         .await
         .unwrap_err();
     let text = error.to_string();
-    let Some(ZewifCommandError::KnownAccounts(known)) = error.downcast_ref() else {
+    let Some(ZewifCommandError::PartlyKnownAccounts(known)) = error.downcast_ref() else {
         panic!("{text}");
     };
     let expected = KnownAccount {
-        document: "same".to_owned(),
+        document: "whole".to_owned(),
         wallet: "existing".to_owned(),
         id,
     };
     assert_eq!(known, &[expected]);
-    assert!(text.contains("'same'") && text.contains("'existing'"));
+    assert!(text.contains("'whole'") && text.contains("'existing'"));
     assert!(wallet_files(&imports.path("wallet")) == before);
 }
 
@@ -563,7 +696,7 @@ fn the_report_warns_about_every_kind_of_omitted_key() {
     let added = AddedKeys {
         seeds: 2,
         sapling: 1,
-        transparent: 0,
+        transparent: 3,
     };
     let id = AccountUuid::from_uuid(uuid::Uuid::from_u128(7));
     let report = KeyReport {
@@ -579,12 +712,14 @@ fn the_report_warns_about_every_kind_of_omitted_key() {
     assert_eq!(
         key_report_lines(&report, &added),
         [
-            "Stored 2 new seed(s) and 1 new Sapling spending key(s)",
+            "Stored 2 new seed(s), 1 new Sapling spending key(s) and 3 new standalone transparent \
+             spending key(s)",
             "This wallet can spend from 1 imported account(s):",
             "  - 'savings' (00000000-0000-0000-0000-000000000007)",
             "WARNING: the ZeWIF file marks account 'sprout' as spending, but this wallet cannot \
              spend from it",
-            "WARNING: this wallet did not store 3 standalone transparent spending key(s)",
+            "WARNING: this wallet did not store 3 standalone transparent spending key(s). Such a \
+             key belongs to no imported account, has an uncompressed public key, or is not valid",
             "WARNING: this wallet did not store 4 Sapling spending key(s) that belong to no \
              imported account",
             "WARNING: this wallet did not store 5 Sprout spending key(s)",
@@ -760,7 +895,38 @@ proptest! {
                     .filter(|(_, (_, spendable))| *spendable)
                     .map(|(name, (id, _))| (name, id))
                     .collect();
-                prop_assert_eq!(listed, spendable);
+                prop_assert_eq!(&listed, &spendable);
+
+                // The same import again adds nothing, and reports the same accounts.
+                let before = wallet_accounts(&db);
+                refuse_partly_known_accounts(&db, &document, &plan).unwrap();
+                let repeated = import_prepared(&mut db, &prepared, &plan).unwrap();
+                prop_assert!(repeated.report.imported_accounts.is_empty());
+                let keys = repeated.keys.unwrap();
+                prop_assert_eq!(keys.spendable.into_iter().collect::<BTreeMap<_, _>>(), spendable);
+                let ids = |accounts: &[Account]| {
+                    accounts.iter().map(|account| account.id()).collect::<Vec<_>>()
+                };
+                prop_assert_eq!(ids(&wallet_accounts(&db)), ids(&before));
+
+                // An import without keys before this one does not change what the wallet can spend.
+                let directory = tempfile::tempdir().unwrap();
+                let mut db = new_database(directory.path());
+                let without_keys = plan_import(&NETWORK, &document, None).unwrap();
+                let watched =
+                    prepare_document(&document, &without_keys, &DocumentEnrichments::default());
+                match import_prepared(&mut db, &watched, &without_keys) {
+                    Ok(_) | Err(ZewifCommandError::NothingImported { .. }) => {}
+                    Err(error) => return Err(TestCaseError::fail(error.to_string())),
+                }
+                if refuse_partly_known_accounts(&db, &document, &plan).is_ok() {
+                    import_prepared(&mut db, &prepared, &plan).unwrap();
+                    let marks: BTreeMap<_, _> = checked_accounts(&wallet_accounts(&db), &stored)
+                        .into_iter()
+                        .map(|(name, (_, spendable))| (name, spendable))
+                        .collect();
+                    prop_assert_eq!(&marks, &expected);
+                }
             }
             Err(ZewifCommandError::NothingImported { .. }) => prop_assert!(expected.is_empty()),
             Err(error) => return Err(TestCaseError::fail(error.to_string())),

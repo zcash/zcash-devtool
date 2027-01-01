@@ -1,11 +1,12 @@
 //! Parts of ZeWIF documents for tests. Every key is for the test network.
 
 use sapling::zip32::ExtendedSpendingKey;
+use secp256k1::{PublicKey, SecretKey};
 use secrecy::ExposeSecret as _;
 use zcash_keys::{
     constants::{hrp_sapling_extended_full_viewing_key, hrp_sapling_extended_spending_key},
     encoding::{encode_extended_full_viewing_key, encode_extended_spending_key},
-    keys::UnifiedSpendingKey,
+    keys::{UnifiedSpendingKey, transparent::Key},
 };
 use zcash_protocol::consensus::Parameters as _;
 use zip32::ChildIndex;
@@ -50,6 +51,23 @@ pub(super) fn encoded_key(
 
 pub(super) fn sapling_entry(key: &ExtendedSpendingKey) -> ::zewif::SaplingKeyEntry {
     ::zewif::SaplingKeyEntry::new(encoded_fvk(key), encoded_key(key))
+}
+
+/// The spending key of the address of `add_standalone_taddr`, whose bytes are all `byte`.
+pub(super) fn standalone_key(byte: u8) -> SecretKey {
+    SecretKey::from_secret_bytes([byte; 32]).unwrap()
+}
+
+/// An entry of a secret store that records `pubkey` for the spending key `key`.
+pub(super) fn transparent_entry(
+    pubkey: &PublicKey,
+    key: SecretKey,
+) -> ::zewif::TransparentKeyEntry {
+    let encoded = Key::new(key, true).encode_base58(NETWORK.network_type());
+    ::zewif::TransparentKeyEntry::new(
+        ::zewif::transparent::TransparentPubKey::from_bytes(pubkey.serialize()).unwrap(),
+        ::zewif::transparent::TransparentSpendingKey::new(encoded.expose_secret()),
+    )
 }
 
 pub(super) fn source(byte: u8, index: u32, legacy_index: Option<u32>) -> ::zewif::KeySource {
