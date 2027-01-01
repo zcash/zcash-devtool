@@ -44,6 +44,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # Only `main` saves a cache. Other branches and pull requests restore that cache, so they do
+      # not use the cache quota that the wallet sync benchmarks also need.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The migration tests create many zero-knowledge proofs, which are slow unless the compiler
       # optimizes the dependencies. The setting keeps debug assertions and overflow checks.
       - name: Test with regtest_support
