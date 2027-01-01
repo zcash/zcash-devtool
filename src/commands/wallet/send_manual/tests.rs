@@ -829,15 +829,39 @@ fn an_input_of_an_account_without_a_seed_is_refused_before_signing() {
     ));
 }
 
-/// Imports the viewing key of `usk` as an account named "imported".
+#[test]
+fn a_view_only_account_is_refused_although_the_wallet_holds_its_key() {
+    let mut st = wallet_on(TestBuilder::<(), ()>::DEFAULT_NETWORK);
+    let params = *st.network();
+    let key = ExtendedSpendingKey::master(&[9; 32]).unwrap();
+    let usk = UnifiedSpendingKey::from_parts(None, Some(key.clone()), None).unwrap();
+    let view_only = import_as(&mut st, &usk, AccountPurpose::ViewOnly);
+    fund_sapling(&mut st, &key, 100_000);
+    let req = request(
+        shielded_inputs(&st, view_only, ShieldedPool::Sapling),
+        vec![transparent_output(&st, 10_000)],
+    );
+    let viewing_keys = [key.to_diversifiable_full_viewing_key()];
+    assert!(matches!(
+        prepare(st.wallet_mut().db_mut(), &params, &viewing_keys, &req),
+        Err(SendManualError::AccountWithoutKey { account, .. }) if account == view_only.expose_uuid()
+    ));
+}
+
+/// Imports the viewing key of `usk` as the account of an imported spending key.
 fn import(st: &mut State, usk: &UnifiedSpendingKey) -> AccountUuid {
+    import_as(st, usk, AccountPurpose::Spending { derivation: None })
+}
+
+/// Imports the viewing key of `usk` as an account named "imported".
+fn import_as(st: &mut State, usk: &UnifiedSpendingKey, purpose: AccountPurpose) -> AccountUuid {
     let birthday = st.test_account().unwrap().birthday().clone();
     st.wallet_mut()
         .import_account_ufvk(
             "imported",
             &usk.to_unified_full_viewing_key(),
             &birthday,
-            AccountPurpose::Spending { derivation: None },
+            purpose,
             None,
         )
         .unwrap()

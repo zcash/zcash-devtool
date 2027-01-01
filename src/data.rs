@@ -417,15 +417,16 @@ pub(crate) fn get_tor_dir<P: AsRef<Path>>(wallet_dir: Option<P>) -> PathBuf {
 ///
 /// Outputs: None. An error if a file cannot be moved or erased.
 ///
-/// Side effects: moves the databases out of `replacement`. The wallet database is replaced
-/// first, in one step, so `wallet_dir` always holds either the earlier database or the new one.
+/// Side effects: erases the downloaded blocks, and moves the databases out of `replacement`. The
+/// wallet database is replaced last, in one step. After an error, `wallet_dir` holds the earlier
+/// wallet database, and `wallet sync` downloads the erased blocks again when it needs them.
 pub(crate) fn replace_wallet_state<P: AsRef<Path>>(
     wallet_dir: Option<P>,
     replacement: &Path,
 ) -> std::io::Result<()> {
     let (fsblockdb_root, db_data) = get_db_paths(wallet_dir);
     let (_, new_db_data) = get_db_paths(Some(replacement));
-    std::fs::rename(new_db_data, db_data)?;
+    // The list of blocks goes first, so that it never names an erased block.
     std::fs::rename(
         replacement.join(BLOCK_META_DB),
         fsblockdb_root.join(BLOCK_META_DB),
@@ -434,7 +435,8 @@ pub(crate) fn replace_wallet_state<P: AsRef<Path>>(
     if blocks.try_exists()? {
         std::fs::remove_dir_all(&blocks)?;
     }
-    std::fs::rename(replacement.join(BLOCKS_FOLDER), blocks)
+    std::fs::rename(replacement.join(BLOCKS_FOLDER), blocks)?;
+    std::fs::rename(new_db_data, db_data)
 }
 
 pub(crate) fn init_dbs<P: Parameters + zip315::Parameters + 'static>(

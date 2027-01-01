@@ -1,8 +1,6 @@
-use age::secrecy::ExposeSecret;
 use bip0039::{Count, English, Mnemonic};
 use clap::Args;
-use secrecy::{ExposeSecret as _, SecretString, SecretVec, Zeroize};
-use tokio::io::AsyncWriteExt;
+use secrecy::{ExposeSecret, SecretString, SecretVec, Zeroize};
 use tonic::transport::Channel;
 
 use zcash_client_backend::{
@@ -18,6 +16,7 @@ use crate::{
     config::WalletConfig,
     data::{Network, init_dbs},
     error,
+    helpers::identity::recipients_for_identity_file,
     remote::ConnectionArgs,
 };
 
@@ -93,7 +92,7 @@ impl Command {
             .try_into()
             .expect("block heights must fit into u32");
 
-        let recipients = recipients_or_generate(&opts.identity).await?;
+        let recipients = recipients_for_identity_file(opts.identity, "the mnemonic phrase")?;
 
         // Parse or create the wallet's mnemonic phrase.
         let phrase = read_secret("Enter mnemonic (or just press Enter to generate a new one):")?;
@@ -213,47 +212,6 @@ impl Command {
 
         Ok(())
     }
-}
-
-/// Returns the age recipients of an identity file, which this function creates if it does not
-/// exist.
-///
-/// Preconditions: None.
-///
-/// Inputs: `path` is the path of the identity file.
-///
-/// Outputs: the recipients of the identities in the file. An error if the file exists and is
-/// not an identity file, or if it cannot be written.
-///
-/// Side effects: if no file exists at `path`, writes a new identity there, and prints a line
-/// that says so.
-pub(crate) async fn recipients_or_generate(
-    path: &str,
-) -> anyhow::Result<Vec<Box<dyn age::Recipient + Send>>> {
-    if tokio::fs::try_exists(path).await? {
-        return Ok(age::IdentityFile::from_file(path.to_owned())?.to_recipients()?);
-    }
-    eprintln!("Generating a new age identity to encrypt the wallet's keys");
-    let identity = age::x25519::Identity::generate();
-    let recipient = identity.to_public();
-
-    // Write it to the provided path so we have it for next time.
-    let mut f = tokio::fs::File::create_new(path).await?;
-    f.write_all(
-        format!(
-            "# created: {}\n",
-            chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-        )
-        .as_bytes(),
-    )
-    .await?;
-    f.write_all(format!("# public key: {recipient}\n").as_bytes())
-        .await?;
-    f.write_all(format!("{}\n", identity.to_string().expose_secret()).as_bytes())
-        .await?;
-    f.flush().await?;
-
-    Ok(vec![Box::new(recipient)])
 }
 
 /// Reads a secret from the user.

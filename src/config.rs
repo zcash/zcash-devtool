@@ -83,6 +83,11 @@ impl WalletConfig {
             .transpose()
     }
 
+    /// Returns whether a wallet directory, or the default directory, holds a wallet config.
+    pub(crate) fn exists<P: AsRef<Path>>(wallet_dir: Option<P>) -> std::io::Result<bool> {
+        keys_file_path(wallet_dir).try_exists()
+    }
+
     /// Returns the Sapling viewing key of each imported spending key, in the order of import.
     pub(crate) fn sapling_viewing_keys(&self) -> Vec<DiversifiableFullViewingKey> {
         self.sapling_keys

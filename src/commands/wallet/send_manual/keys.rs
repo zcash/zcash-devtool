@@ -29,7 +29,9 @@ use super::{
     resolve::{InputSpend, ResolvedInput},
     spelling::{InputRef, OutputPool},
 };
-use crate::spend_authority::{KeyStore, SpendAuthority, SpendAuthorityError};
+use crate::spend_authority::{
+    KeyStore, SpendAuthority, SpendAuthorityError, imported_sapling_viewing_key,
+};
 
 /// What the builder needs to add each input, apart from secret keys.
 pub(crate) struct SpendData {
@@ -76,8 +78,7 @@ where
         let account = db.get_account(input.account)?.ok_or_else(without_key)?;
         let account_ufvk = account.ufvk().ok_or_else(without_key)?;
         let has_imported_key = matches!(input.spend, InputSpend::Sapling { .. })
-            && account_ufvk
-                .sapling()
+            && imported_sapling_viewing_key(&account)
                 .is_some_and(|key| sapling_viewing_keys.contains(key));
         if account.source().key_derivation().is_none() && !has_imported_key {
             return Err(without_key());
