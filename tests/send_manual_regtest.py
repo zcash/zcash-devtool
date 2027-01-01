@@ -96,7 +96,7 @@ def run_round_trip(args, directory, services):
 
         def synced():
             wallet("sync", "-s", server, name=name, timeout=120)
-            return balance(name)["chain_tip_height"] == tip_height
+            return totals(name)["chain_tip_height"] == tip_height
 
         wait_until_ready(zinder, synced)
 
@@ -112,9 +112,13 @@ def run_round_trip(args, directory, services):
     def unspent():
         return parse_unspent(wallet("list-unspent").stdout)
 
+    def totals(name):
+        return json.loads(wallet("balance", "--json", name=name).stdout)
+
     def balance(name="alice"):
+        account, = totals(name)["accounts"]
         return json.loads(
-            wallet("balance", "--json", "--min-confirmations", "1", name=name).stdout
+            wallet("balance", account, "--json", "--min-confirmations", "1", name=name).stdout
         )
 
     def send_manual(*options):

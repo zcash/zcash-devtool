@@ -1,6 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    iter,
+};
 
-use anyhow::anyhow;
+use anyhow::{anyhow, bail};
 use clap::Args;
 use iso_currency::Currency;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
@@ -17,7 +20,7 @@ use zcash_client_backend::{
 };
 use zcash_client_sqlite::{AccountUuid, error::SqliteClientError};
 use zcash_keys::keys::zip273::zip48::WalletPolicy;
-use zcash_protocol::consensus::{NetworkType, Parameters};
+use zcash_protocol::consensus::{BlockHeight, NetworkType, Parameters};
 use zcash_protocol::value::{BalanceError, COIN, Zatoshis};
 
 use crate::{
@@ -32,9 +35,8 @@ use crate::{
 // Options accepted for the `balance` command
 #[derive(Debug, Args)]
 pub(crate) struct Command {
-    /// The UUID of the account for which to get a balance. Without it, the command shows
-    /// the account of this wallet, and the value of each threshold wallet whose policy
-    /// this wallet accepted
+    /// The UUID of the account for which to show the balance in detail. Without it, the
+    /// command shows only the total balance of each account of the wallet
     account_id: Option<Uuid>,
 
     /// Convert ZEC values into the given currency
@@ -60,13 +62,10 @@ impl Command {
         let params = config.network();
 
         let db_data = open_wallet_db(wallet_dir.as_ref(), params, (), ())?;
-        let account = select_account(&db_data, self.account_id)?;
-        let threshold_wallets = threshold_wallets(&db_data, account.id(), self.account_id)?;
-
-        let address = db_data.get_last_generated_address_matching(
-            account.id(),
-            default_address_request(&db_data, &params, account.id())?,
-        )?;
+        let account = self
+            .account_id
+            .map(|uuid| select_account(&db_data, Some(uuid)))
+            .transpose()?;
 
         // In JSON mode we emit raw zatoshis, so skip the exchange-rate fetch
         // (which would otherwise spin up a Tor client) entirely.
@@ -83,6 +82,30 @@ impl Command {
             .map_or_else(ConfirmationsPolicy::default, |n| {
                 ConfirmationsPolicy::new_symmetrical(n, true)
             });
+
+        let Some(account) = account else {
+            let wallet_summary = db_data
+                .get_wallet_summary(confirmations_policy)?
+                .ok_or_else(|| anyhow!("Insufficient information to build a wallet summary."))?;
+            let totals = account_totals(&db_data, wallet_summary.account_balances())?;
+            if totals.is_empty() {
+                bail!("Wallet contains no accounts.");
+            }
+            if self.json {
+                let json = totals_json(&totals, wallet_summary.chain_tip_height());
+                println!("{}", serde_json::to_string(&json)?);
+            } else {
+                for account in &totals {
+                    println!("{}", account.line(&printer, params.network_type()));
+                }
+            }
+            return Ok(());
+        };
+        let policy = db_data.get_account_threshold_policy(account.id())?;
+        let address = db_data.get_last_generated_address_matching(
+            account.id(),
+            default_address_request(&db_data, &params, account.id())?,
+        )?;
 
         let without_key = match db_data.chain_height()? {
             Some(tip) => {
@@ -121,18 +144,18 @@ impl Command {
                 "transparent_spendable": balance.unshielded_balance().spendable_value().into_u64(),
                 "transparent_without_key": without_key.into_u64(),
                 "pq_spendable": balance.pq_balance().spendable_value().into_u64(),
-                "threshold_wallets": threshold_wallets
+                "threshold_wallets": policy
                     .iter()
-                    .map(|wallet| {
-                        Ok(serde_json::json!({
-                            "account": wallet.account.expose_uuid().to_string(),
-                            "name": wallet.name,
-                            "required": wallet.policy.required(),
-                            "cosigners": wallet.policy.cosigners().len(),
-                            "value": wallet.value(wallet_summary.account_balances())?.into_u64(),
-                        }))
+                    .map(|policy| {
+                        serde_json::json!({
+                            "account": account.id().expose_uuid().to_string(),
+                            "name": account.name(),
+                            "required": policy.required(),
+                            "cosigners": policy.cosigners().len(),
+                            "value": balance.total().into_u64(),
+                        })
                     })
-                    .collect::<Result<Vec<_>, ThresholdBalanceError>>()?,
+                    .collect::<Vec<_>>(),
                 "chain_tip_height": u32::from(wallet_summary.chain_tip_height()),
             });
             println!("{}", serde_json::to_string(&json)?);
@@ -193,14 +216,14 @@ impl Command {
                 "Post-quantum Spendable: {}",
                 printer.format(balance.pq_balance().spendable_value(), net),
             );
-            for wallet in &threshold_wallets {
+            if let Some(policy) = &policy {
                 println!(
                     "Threshold wallet {} (account {}): {} (needs {} of {} signatures)",
-                    wallet.name.as_deref().unwrap_or("without a name"),
-                    wallet.account.expose_uuid(),
-                    printer.format(wallet.value(wallet_summary.account_balances())?, net),
-                    wallet.policy.required(),
-                    wallet.policy.cosigners().len(),
+                    account.name().unwrap_or("without a name"),
+                    account.id().expose_uuid(),
+                    printer.format(balance.total(), net),
+                    policy.required(),
+                    policy.cosigners().len(),
                 );
             }
         } else {
@@ -211,13 +234,16 @@ impl Command {
     }
 }
 
-/// A failure to show the value of a threshold wallet.
+/// A failure to get the total balances of the accounts of a wallet.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
-enum ThresholdBalanceError {
-    /// The summary of the wallet has no balance for the account of a threshold wallet.
+enum AccountTotalsError {
+    /// The summary of the wallet has no balance for an account of the wallet.
     #[error("the wallet summary has no balance for account {}", .0.expose_uuid())]
     NoBalance(AccountUuid),
+    /// The wallet database cannot be read.
+    #[error("cannot read the wallet database: {0}")]
+    Wallet(#[from] SqliteClientError),
 }
 
 /// Returns the spendable transparent funds of an account at the standalone addresses whose keys a
@@ -249,68 +275,113 @@ fn spendable_without_key(
         .ok_or(BalanceError::Overflow)
 }
 
-/// The account of a threshold wallet, as `balance` shows it.
-///
-/// The account stores the policy of the threshold wallet and watches its addresses. Its
-/// value is the total balance of the account ([`AccountBalance::total`]), the value that
-/// `wallet balance <UUID>` shows on its "Balance" line. The wallet database files each coin
-/// of the account under one category of the balance, such as value pending spendability or
-/// locked value. The total covers each category except uneconomic value: coins worth no
-/// more than the ZIP 317 marginal fee.
-struct ThresholdWallet {
+/// An account of the wallet, as `balance` shows it if the user names no account.
+struct AccountTotal {
     account: AccountUuid,
     name: Option<String>,
-    policy: WalletPolicy,
+    /// The policy of the account, if it is the account of a threshold wallet. This wallet alone
+    /// cannot spend the funds of such an account.
+    policy: Option<WalletPolicy>,
+    /// The value that `wallet balance <UUID>` shows on its "Balance" line
+    /// ([`AccountBalance::total`]). It covers each category of the balance except uneconomic
+    /// value: coins worth no more than the ZIP 317 marginal fee.
+    total: Zatoshis,
 }
 
-impl ThresholdWallet {
-    /// Returns the total value of the coins of the threshold wallet in `balances`, the
-    /// balances of the accounts of a wallet summary.
-    fn value(
-        &self,
-        balances: &HashMap<AccountUuid, AccountBalance>,
-    ) -> Result<Zatoshis, ThresholdBalanceError> {
-        balances
-            .get(&self.account)
-            .map(|balance| balance.total())
-            .ok_or(ThresholdBalanceError::NoBalance(self.account))
+impl AccountTotal {
+    /// Returns the line of the text output for this account.
+    fn line(&self, printer: &ValuePrinter, network: NetworkType) -> String {
+        let name = self.name.iter().filter(|name| !name.is_empty()).cloned();
+        let policy = self.policy.iter().map(|policy| {
+            format!(
+                "(threshold wallet, needs {} of {} signatures)",
+                policy.required(),
+                policy.cosigners().len(),
+            )
+        });
+        let value = format!(
+            "{}: {}",
+            self.account.expose_uuid(),
+            printer.format(self.total, network)
+        );
+        iter::once(value)
+            .chain(name)
+            .chain(policy)
+            .collect::<Vec<_>>()
+            .join("  ")
     }
 }
 
-/// Returns the threshold wallets that `balance` shows.
+/// Returns the total balance of each account of a wallet.
 ///
-/// - If the account `selected` is the account of a threshold wallet, the result is that
-///   threshold wallet.
-/// - If not, and the user named no account (`requested` is `None`), the result is every
-///   threshold wallet of the wallet database.
-/// - If not, the result is empty: the user asked for one other account.
-fn threshold_wallets<W>(
+/// Preconditions: None.
+///
+/// Inputs: `wallet` is the wallet database; `balances` are the balances of its accounts, from a
+/// wallet summary.
+///
+/// Outputs: the accounts in the order of [`WalletRead::get_account_ids`].
+/// [`AccountTotalsError::NoBalance`] if `balances` lacks an account of the wallet.
+/// [`AccountTotalsError::Wallet`] if the database cannot be read.
+///
+/// Side effects: None.
+fn account_totals<W>(
     wallet: &W,
-    selected: AccountUuid,
-    requested: Option<Uuid>,
-) -> Result<Vec<ThresholdWallet>, SqliteClientError>
+    balances: &HashMap<AccountUuid, AccountBalance>,
+) -> Result<Vec<AccountTotal>, AccountTotalsError>
 where
     W: WalletRead<AccountId = AccountUuid, Error = SqliteClientError>,
 {
-    let mut all = Vec::new();
-    for account in wallet.get_account_ids()? {
-        if let Some(policy) = wallet.get_account_threshold_policy(account)? {
-            let name = wallet
-                .get_account(account)?
-                .and_then(|account| account.name().map(str::to_owned));
-            all.push(ThresholdWallet {
+    wallet
+        .get_account_ids()?
+        .into_iter()
+        .map(|account| {
+            Ok(AccountTotal {
                 account,
-                name,
-                policy,
+                name: wallet
+                    .get_account(account)?
+                    .and_then(|account| account.name().map(str::to_owned)),
+                policy: wallet.get_account_threshold_policy(account)?,
+                total: balances
+                    .get(&account)
+                    .map(AccountBalance::total)
+                    .ok_or(AccountTotalsError::NoBalance(account))?,
+            })
+        })
+        .collect()
+}
+
+/// Returns the JSON output for the total balances of the accounts of a wallet.
+///
+/// Preconditions: None.
+///
+/// Inputs: `totals` are the accounts; `chain_tip_height` is the height of the chain tip that the
+/// wallet knows.
+///
+/// Outputs: an object with the `chain_tip_height`, and with an entry in `accounts` for the UUID of
+/// each account. `threshold_wallet` is `null` unless the account is that of a threshold wallet.
+///
+/// Side effects: None.
+fn totals_json(totals: &[AccountTotal], chain_tip_height: BlockHeight) -> serde_json::Value {
+    let accounts = totals
+        .iter()
+        .map(|account| {
+            let entry = serde_json::json!({
+                "name": account.name,
+                "total": account.total.into_u64(),
+                "threshold_wallet": account.policy.as_ref().map(|policy| {
+                    serde_json::json!({
+                        "required": policy.required(),
+                        "cosigners": policy.cosigners().len(),
+                    })
+                }),
             });
-        }
-    }
-    if all.iter().any(|wallet| wallet.account == selected) {
-        all.retain(|wallet| wallet.account == selected);
-    } else if requested.is_some() {
-        all.clear();
-    }
-    Ok(all)
+            (account.account.expose_uuid().to_string(), entry)
+        })
+        .collect::<serde_json::Map<_, _>>();
+    serde_json::json!({
+        "accounts": accounts,
+        "chain_tip_height": u32::from(chain_tip_height),
+    })
 }
 
 enum ValuePrinter {
@@ -368,9 +439,9 @@ mod tests {
         zip273::{PqKeyIndex, receiver_output},
     };
     use zcash_primitives::transaction::TxId;
-    use zcash_protocol::{PoolType, value::Zatoshis};
+    use zcash_protocol::{PoolType, consensus::NetworkType, value::Zatoshis};
 
-    use super::{ThresholdWallet, WalletPolicy, spendable_without_key};
+    use super::{ValuePrinter, WalletPolicy, account_totals, spendable_without_key, totals_json};
     use crate::commands::wallet::bonsai::multisig::testing::{
         Registration, birthday_height, register, vector_policy, wallet_with_one_account,
     };
@@ -403,7 +474,7 @@ mod tests {
     }
 
     #[test]
-    fn a_threshold_wallet_shows_the_balance_of_its_account() {
+    fn each_account_shows_its_total_balance() {
         let (mut wallet, _, birthday) = wallet_with_one_account();
         let policy = vector_policy();
         let Registration::Imported(account) = register(&mut wallet, &policy, &birthday).unwrap()
@@ -455,13 +526,35 @@ mod tests {
         );
 
         // The value is that of the "Balance" line of the account: both coins.
-        let threshold_wallet = ThresholdWallet {
-            account,
-            name: None,
-            policy: wallet_policy,
+        let totals = account_totals(&wallet, summary.account_balances()).unwrap();
+        let [own, threshold] = &totals[..] else {
+            panic!("the wallet has two accounts");
         };
-        let value = threshold_wallet.value(summary.account_balances()).unwrap();
-        assert_eq!(value, Zatoshis::const_from_u64(90_000_000));
-        assert_eq!(value, balance.total());
+        assert_eq!((own.total, own.policy.is_none()), (Zatoshis::ZERO, true));
+        assert_eq!(threshold.account, account);
+        assert_eq!(threshold.total, Zatoshis::const_from_u64(90_000_000));
+        assert_eq!(threshold.total, balance.total());
+
+        let id = account.expose_uuid();
+        let name = threshold.name.as_deref().unwrap();
+        let (required, cosigners) = (wallet_policy.required(), wallet_policy.cosigners().len());
+        assert_eq!(
+            threshold.line(&ValuePrinter::ZecOnly, NetworkType::Test),
+            format!(
+                "{id}:   0.90000000 TAZ  {name}  (threshold wallet, needs {required} of {cosigners} signatures)"
+            )
+        );
+        let json = totals_json(&totals, summary.chain_tip_height());
+        assert_eq!(json["accounts"].as_object().unwrap().len(), 2);
+        assert_eq!(
+            json["accounts"][id.to_string()],
+            serde_json::json!({
+                "name": name,
+                "total": 90_000_000,
+                "threshold_wallet": { "required": required, "cosigners": cosigners },
+            })
+        );
+        let own = &json["accounts"][own.account.expose_uuid().to_string()];
+        assert!(own["threshold_wallet"].is_null());
     }
 }

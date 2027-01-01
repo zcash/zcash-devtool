@@ -196,6 +196,12 @@ Having scanned the chain, we can now check the balance
 λ cargo run --release --all-features -- wallet -w ../dev-wallet balance
 ```
 
+This shows the total balance of each account. To see one account in detail, add its UUID:
+
+```bash
+λ cargo run --release --all-features -- wallet -w ../dev-wallet balance YOUR_ACCOUNT_UUID
+```
+
 You can explore more of the wallet commands available using:
 
 ```bash
