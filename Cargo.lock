@@ -4593,6 +4593,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "549e471b99ccaf2f89101bec68f4d244457d5a95a9c3d0672e9564124397741d"
 
 [[package]]
+name = "nonempty"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9737e026353e5cd0736f98eddae28665118eb6f6600902a7f50db585621fecb6"
+
+[[package]]
 name = "noop_proc_macro"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4894,7 +4900,7 @@ dependencies = [
  "incrementalmerkletree",
  "lazy_static",
  "memuse",
- "nonempty",
+ "nonempty 0.11.0",
  "pasta_curves",
  "proptest",
  "rand 0.10.5",
@@ -5140,7 +5146,7 @@ dependencies = [
  "ff 0.14.0",
  "getset",
  "jubjub",
- "nonempty",
+ "nonempty 0.11.0",
  "orchard",
  "pasta_curves",
  "postcard",
@@ -9972,7 +9978,7 @@ dependencies = [
  "lazy_static",
  "minicbor",
  "nokhwa",
- "nonempty",
+ "nonempty 0.12.0",
  "orchard",
  "pczt",
  "phf 0.11.3",
@@ -10072,7 +10078,7 @@ dependencies = [
  "incrementalmerkletree",
  "jubjub",
  "memuse",
- "nonempty",
+ "nonempty 0.11.0",
  "orchard",
  "pasta_curves",
  "pczt",
@@ -10136,7 +10142,7 @@ dependencies = [
  "incrementalmerkletree",
  "jubjub",
  "maybe-rayon",
- "nonempty",
+ "nonempty 0.11.0",
  "orchard",
  "pastey 0.2.4",
  "pczt",
@@ -10180,7 +10186,7 @@ source = "git+https://github.com/zcash/librustzcash?rev=0e9b034b9101d54e2d14eaa7
 dependencies = [
  "corez",
  "hex",
- "nonempty",
+ "nonempty 0.11.0",
 ]
 
 [[package]]
@@ -10199,7 +10205,7 @@ dependencies = [
  "document-features",
  "group 0.14.0",
  "memuse",
- "nonempty",
+ "nonempty 0.11.0",
  "orchard",
  "proptest",
  "rand_core 0.10.1",
@@ -10268,7 +10274,7 @@ dependencies = [
  "incrementalmerkletree",
  "jubjub",
  "memuse",
- "nonempty",
+ "nonempty 0.11.0",
  "orchard",
  "proptest",
  "rand_core 0.10.1",
